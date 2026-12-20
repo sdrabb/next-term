@@ -16,6 +16,7 @@ use ignore::WalkState;
 use regex::{Regex, RegexBuilder};
 
 use crate::files::{to_slash_path, walker};
+use crate::path_filter::PathFilter;
 
 /// Files bigger than this are skipped (generated data, logs...).
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -62,11 +63,13 @@ pub fn build_query(query: &str) -> Option<Regex> {
         .ok()
 }
 
-/// Searches every file under `root` for `query`, returning at most `limit`
-/// matching lines. Stops early, with what it has, once `cancel` is set.
+/// Searches every file under `root` that `filter` allows for `query`,
+/// returning at most `limit` matching lines. Stops early, with what it
+/// has, once `cancel` is set.
 pub fn search_project(
     root: &Path,
     query: &Regex,
+    filter: &PathFilter,
     limit: usize,
     cancel: &AtomicBool,
 ) -> SearchResults {
@@ -80,6 +83,16 @@ pub fn search_project(
             let Ok(entry) = entry else {
                 return WalkState::Continue;
             };
+            if !filter.is_empty() {
+                let relative = to_slash_path(entry.path().strip_prefix(root).unwrap_or(entry.path()));
+                let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+                if is_folder && !relative.is_empty() && filter.skips_folder(&relative) {
+                    return WalkState::Skip;
+                }
+                if !is_folder && !filter.allows_file(&relative) {
+                    return WalkState::Continue;
+                }
+            }
             let is_small_file = entry.file_type().is_some_and(|kind| kind.is_file())
                 && entry
                     .metadata()
@@ -177,7 +190,7 @@ mod tests {
         let never = AtomicBool::new(false);
 
         let query = build_query("hello").unwrap();
-        let results = search_project(dir.path(), &query, 100, &never);
+        let results = search_project(dir.path(), &query, &PathFilter::default(), 100, &never);
         let lines: Vec<_> = results
             .matches
             .iter()
@@ -188,7 +201,7 @@ mod tests {
 
         // An uppercase letter makes the search case-sensitive.
         let query = build_query("Hello").unwrap();
-        let results = search_project(dir.path(), &query, 100, &never);
+        let results = search_project(dir.path(), &query, &PathFilter::default(), 100, &never);
         assert_eq!(results.matches.len(), 1);
     }
 
@@ -198,8 +211,32 @@ mod tests {
         let never = AtomicBool::new(false);
         assert!(build_query("(").is_some());
         let query = build_query("hello").unwrap();
-        let results = search_project(dir.path(), &query, 1, &never);
+        let results = search_project(dir.path(), &query, &PathFilter::default(), 1, &never);
         assert_eq!(results.matches.len(), 1);
         assert!(results.truncated);
+    }
+
+    #[test]
+    fn include_and_exclude() {
+        let dir = project();
+        std::fs::create_dir_all(dir.path().join("src/gen")).unwrap();
+        std::fs::write(dir.path().join("src/x.rs"), "hello rust\n").unwrap();
+        std::fs::write(dir.path().join("src/gen/y.rs"), "hello generated\n").unwrap();
+        let never = AtomicBool::new(false);
+        let query = build_query("hello").unwrap();
+        let paths = |include: &str, exclude: &str| {
+            let filter = PathFilter::new(include, exclude).unwrap();
+            let mut paths: Vec<String> = search_project(dir.path(), &query, &filter, 100, &never)
+                .matches
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+            paths.dedup();
+            paths
+        };
+        assert_eq!(paths("*.rs", ""), ["src/gen/y.rs", "src/x.rs"]);
+        assert_eq!(paths("*.rs", "gen"), ["src/x.rs"]);
+        assert_eq!(paths("", "src"), ["a.txt"]);
+        assert_eq!(paths("src/gen", ""), ["src/gen/y.rs"]);
     }
 }

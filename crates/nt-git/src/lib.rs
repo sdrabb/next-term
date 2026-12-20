@@ -121,6 +121,57 @@ impl Repository {
         }
     }
 
+    /// Stages the unstaged changes of `path` (relative to the repository)
+    /// that touch its lines `first..=last` (1-based; for a deletion, the
+    /// line after it). Returns how many hunks were staged.
+    pub fn stage_lines_of_file(&self, path: &str, first: usize, last: usize) -> anyhow::Result<usize> {
+        let status = self.status()?;
+        let Some(entry) = status.unstaged.iter().find(|entry| entry.path == path) else {
+            anyhow::bail!("{path} has no unstaged changes (already staged?)");
+        };
+        if entry.kind == ChangeKind::Untracked {
+            self.stage_file(path)?;
+            return Ok(1);
+        }
+        let diff = self.diff(entry, false)?;
+        // The hunks touching the lines (their new side, or for a deletion
+        // the line after it).
+        let touching: Vec<usize> = diff
+            .hunks
+            .iter()
+            .enumerate()
+            .filter(|(_, hunk)| {
+                let numbers: Vec<usize> = hunk
+                    .lines
+                    .iter()
+                    .filter(|line| line.kind != LineKind::Context)
+                    .filter_map(|line| line.new_line)
+                    .collect();
+                let changed_after = hunk
+                    .lines
+                    .iter()
+                    .skip_while(|line| line.kind != LineKind::Removed)
+                    .find_map(|line| line.new_line);
+                let range = first..=last.max(first);
+                numbers.iter().any(|n| range.contains(n))
+                    || changed_after.is_some_and(|n| range.contains(&n))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if touching.is_empty() {
+            anyhow::bail!("this change is already staged (or not saved)");
+        }
+        // Apply from the bottom, so earlier hunks' line numbers still hold.
+        for &index in touching.iter().rev() {
+            let fresh = self.diff(entry, false)?;
+            let Some(position) = fresh.hunks.iter().position(|hunk| *hunk == diff.hunks[index]) else {
+                continue;
+            };
+            self.stage_hunk(&fresh, position)?;
+        }
+        Ok(touching.len())
+    }
+
     /// Stages one hunk of `diff` (an unstaged diff).
     pub fn stage_hunk(&self, diff: &FileDiff, hunk: usize) -> anyhow::Result<()> {
         self.apply_to_index(&diff.patch_for(hunk)?, false)
@@ -406,6 +457,25 @@ mod tests {
         run(&["commit", "-qm", "first"]).unwrap();
         let repository = Repository::discover(folder.path())?;
         Some((folder, repository))
+    }
+
+    #[test]
+    fn stages_only_the_change_at_the_lines() {
+        let Some((folder, repo)) = repository(&lines()) else { return };
+        // Change line 2 and line 18 (two hunks).
+        let changed = lines().replace("line 2\n", "TWO\n").replace("line 18\n", "EIGHTEEN\n");
+        std::fs::write(folder.path().join("file.txt"), changed).unwrap();
+        assert_eq!(repo.stage_lines_of_file("file.txt", 18, 18).unwrap(), 1);
+        let staged = repo.git(&["diff", "--cached"]).unwrap();
+        assert!(staged.contains("EIGHTEEN") && !staged.contains("TWO"), "{staged}");
+        // Again: nothing left there.
+        assert!(repo.stage_lines_of_file("file.txt", 18, 18).is_err());
+        // A deletion, by the line after it.
+        let removed = lines().replace("line 2\n", "TWO\n").replace("line 18\n", "EIGHTEEN\n").replace("line 10\n", "");
+        std::fs::write(folder.path().join("file.txt"), removed).unwrap();
+        assert_eq!(repo.stage_lines_of_file("file.txt", 10, 10).unwrap(), 1);
+        let staged = repo.git(&["diff", "--cached"]).unwrap();
+        assert!(staged.contains("-line 10") && !staged.contains("TWO"), "{staged}");
     }
 
     /// Twenty numbered lines.

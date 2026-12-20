@@ -114,10 +114,26 @@ Ctrl+` (on layouts with a backtick key), Cmd+1 / Cmd+2 on macOS, `SPC '` in the 
 file tree, or a click on the view names in the bar at the top.
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
+**Click a git mark** (the coloured bar left of the line numbers) to see
+the change, as in VS Code: what the lines were (red) and are now
+(green), with **Revert** (puts the committed lines back; undo with `u`
+/ Ctrl+Z), **Stage** (saves, then stages just this change), **Commit…**
+(opens Changes), ↑ / ↓ for the previous / next change, and × or Escape
+to close.
+
+**Search in the project** (`SPC /`, Ctrl+Shift+F) has **files to
+include** and **files to exclude** lines, as in VS Code: Tab moves
+between the query and them. Comma-separated: a name matches anywhere
+(`*.rs`, `tests`, `target`), a path from the project folder (`src/ui`,
+`crates/*/src`, `docs/**/*.md`), and `!pattern` in the include line
+excludes. They're kept for the next search.
+
 **Where you are in a file:** a scrollbar on the right of the editor
 shows the part on screen; drag it, or click the track to jump. Marks on
 it show the changed lines (green added, yellow modified, red deleted),
-the selection and the cursor. The status line shows the line out of the
+the selection and the cursor; a file git doesn't track yet is all
+green. They follow commits, checkouts and stashes within a few seconds.
+The status line shows the line out of the
 total and Top / Bot / All / a percentage, as in Vim.
 
 **Working with files:** right-click a file, a folder or empty space in
@@ -225,7 +241,10 @@ Changes view; F9 or `q` goes back.
 - **Commit:** `c` (or a click) goes to the commit message, and Ctrl+Enter
   (Cmd+Enter) commits. `a` or the Amend box amends the last commit (its
   message is loaded to edit).
-- `o` opens the file in the editor; `r` or F5 refreshes (it also
+- **Edit a changed file:** `o` or `e`, the **Open in Code** button over
+  the diff, or a double-click on a diff line opens the file in the Code
+  view, with the cursor on that change (on the first change if you
+  haven't moved into the diff). `r` or F5 refreshes (it also
   refreshes on its own every few seconds).
 
 Git runs as the `git` command, so your settings, hooks and commit signing
@@ -368,7 +387,7 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC p '` / `SPC p $` | New terminal tab at the project's top folder |
 | `SPC p k` | Close this project's files (unsaved ones stay open) |
 | `SPC p I` | Re-read the project's folders |
-| `SPC /` / `SPC s p` | Search text in the project (regex, smart case) — also Cmd+Shift+F |
+| `SPC /` / `SPC s p` | Search text in the project (regex, smart case; Tab: files to include / exclude) — also Cmd+Shift+F |
 | `SPC s s` | Search lines in the current file |
 | `SPC b b` | Jump to an open file |
 | `SPC TAB` | Back to the previous file; again to come back (reopens it if it was closed) |

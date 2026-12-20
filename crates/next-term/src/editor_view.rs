@@ -24,6 +24,8 @@
 //! - **Analyze mode** (`SPC t a` or Ctrl+Shift+A): the file read-only,
 //!   narrowed by `grep` commands (see `analyze.rs`).
 
+mod peek;
+
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -217,11 +219,16 @@ pub struct EditorView {
     scroll: UniformListScrollHandle,
     /// Where the scrollbar's thumb was grabbed.
     scrollbar_grab: crate::scrollbar::Grab,
+    /// The change shown after a click on a gutter mark (see `peek.rs`).
+    peek: Option<peek::Peek>,
     font: FontSettings,
     /// Top-left corner of the text area in window coordinates (written
     /// while painting, read to turn clicks into positions).
     origin: Rc<Cell<Point<Pixels>>>,
     _load_task: Task<()>,
+    /// Re-reads the git version now and then (a commit, a checkout or a
+    /// stash changes what the file is compared with).
+    _git_watcher: Task<()>,
 }
 
 impl EventEmitter<EditorViewEvent> for EditorView {}
@@ -246,6 +253,7 @@ impl EditorView {
     ) -> Self {
         Self {
             _load_task: Self::load(path.clone(), cx),
+            _git_watcher: Self::watch_git_base(cx),
             language: nt_syntax::detect(&path),
             path,
             display_path,
@@ -273,6 +281,7 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             scrollbar_grab: Default::default(),
+            peek: None,
             font,
             origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
         }
@@ -420,6 +429,39 @@ impl EditorView {
         })
     }
 
+    /// Every few seconds, reads the file's git version again (in the
+    /// background) and re-marks the changed lines if it differs.
+    fn watch_git_base(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(GIT_BASE_INTERVAL).await;
+                let Ok(path) = this.update(cx, |view, _| view.path.clone()) else {
+                    break; // The view is gone.
+                };
+                let base = cx
+                    .background_executor()
+                    .spawn(async move { git_head_text(&path) })
+                    .await;
+                let gone = this
+                    .update(cx, |view, cx| {
+                        if view.git_base.as_deref() != base.as_ref() {
+                            view.git_base = base.map(Arc::new);
+                            if view.git_base.is_none() {
+                                view.line_changes = LineChanges::default();
+                            }
+                            view.changes_version = None;
+                            view.refresh_line_changes(cx);
+                            cx.notify();
+                        }
+                    })
+                    .is_err();
+                if gone {
+                    break;
+                }
+            }
+        })
+    }
+
     /// Starts re-highlighting and re-diffing if the text changed since the
     /// last run (and no run is in progress).
     fn refresh_background_work(&mut self, cx: &mut Context<Self>) {
@@ -500,6 +542,12 @@ impl EditorView {
             return;
         };
         self.transient_message = None;
+
+        if self.peek.is_some() && press.key == Key::Escape && !press.ctrl {
+            self.close_peek(cx);
+            cx.stop_propagation();
+            return;
+        }
 
         if self.analyze.is_some() {
             self.analyze_key(press, window, cx);
@@ -1252,11 +1300,25 @@ impl EditorView {
                     .flex_shrink_0()
                     .w(gutter)
                     .h_full()
+                    // The git mark: a click shows the change (revert, stage).
                     .child(
                         div()
+                            .id(("change-mark", line))
                             .w(MARKER_WIDTH)
                             .h_full()
-                            .when_some(marker, |d, color| d.bg(color)),
+                            .flex()
+                            .when_some(marker, |d, color| {
+                                d.child(div().w(px(3.0)).h_full().bg(color))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            window.focus(&this.focus_handle, cx);
+                                            this.open_peek(line, cx);
+                                        }),
+                                    )
+                            }),
                     )
                     .child(div().text_color(number_color).child(if show_numbers {
                         format!(" {:>digits$} ", line + 1)
@@ -1571,11 +1633,15 @@ impl EditorView {
     }
 }
 
+/// How often the file's git version is read again.
+const GIT_BASE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// How long typing must pause before the typed grep runs.
 const PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// Width of the git change marker at the left of the gutter.
-const MARKER_WIDTH: Pixels = px(3.0);
+/// (The mark is 3 px; the rest makes it easier to click.)
+const MARKER_WIDTH: Pixels = px(7.0);
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1690,7 +1756,12 @@ impl Render for EditorView {
                 .child(body)
                 .children(scrollbar),
         );
-        root.child(self.render_status_line())
+        let peek = if self.analyze.is_none() && self.diff_view.is_none() {
+            self.render_peek(window, cx)
+        } else {
+            None
+        };
+        root.child(self.render_status_line()).children(peek)
     }
 }
 

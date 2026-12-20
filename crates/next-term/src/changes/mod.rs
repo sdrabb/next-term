@@ -19,7 +19,9 @@
 //! - `d`: discard the file's unstaged changes (delete it, if new); in the
 //!   staged list: reset it to the last commit. Always asks first;
 //! - Tab or `l`: into the diff (see below); Tab, `h` or Escape come back;
-//! - `o`: open the file in the editor; `c`: write the commit message
+//! - `o` or `e`: open the file in the Code view, at the diff cursor's
+//!   change (also the "Open in Code" button, or double-click a diff
+//!   line); `c`: write the commit message
 //!   (Ctrl/Cmd+Enter commits); `a`: amend; `r` or F5: refresh;
 //! - `f` fetch, `F` pull, `P` push; Escape or `q`: leave.
 //!
@@ -53,8 +55,8 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 /// What the Changes view asks the workspace to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangesEvent {
-    /// Open this file in the editor.
-    OpenFile(PathBuf),
+    /// Open this file in the editor, at this line (0-based) if given.
+    OpenFile(PathBuf, Option<usize>),
     /// Leave the view.
     Close,
 }
@@ -775,9 +777,42 @@ impl ChangesView {
 
     /// Asks the workspace to open the selected file in the editor.
     fn open_selected(&mut self, cx: &mut Context<Self>) {
-        if let (Some(repo), Some(selection)) = (&self.repo, &self.selection) {
-            cx.emit(ChangesEvent::OpenFile(repo.root().join(&selection.path)));
+        let (Some(repo), Some(selection)) = (&self.repo, &self.selection) else {
+            return;
+        };
+        let path = repo.root().join(&selection.path);
+        if !path.is_file() {
+            self.message = Some((format!("{} is deleted: nothing to open", selection.path), true));
+            cx.notify();
+            return;
         }
+        let line = self.cursor_file_line();
+        cx.emit(ChangesEvent::OpenFile(path, line));
+    }
+
+    /// The file's line (0-based) at the diff cursor: the line itself, the
+    /// next line still in the file for a removed one, the first change for
+    /// a hunk's header. `None` without a diff for the selected file.
+    fn cursor_file_line(&self) -> Option<usize> {
+        let shown = self.shown.as_ref()?;
+        if Some(&shown.selection) != self.selection.as_ref() {
+            return None;
+        }
+        let (hunk_index, line) = render::row_at(&shown.diff, self.cursor)?;
+        let lines = &shown.diff.hunks[hunk_index].lines;
+        let start = match line {
+            Some(line) => line,
+            // A header: its first added or removed line.
+            None => lines
+                .iter()
+                .position(|line| matches!(line.kind, LineKind::Added | LineKind::Removed))
+                .unwrap_or(0),
+        };
+        let new_line = lines[start..]
+            .iter()
+            .find_map(|line| line.new_line)
+            .or_else(|| lines[..start].iter().rev().find_map(|line| line.new_line))?;
+        Some(new_line.saturating_sub(1))
     }
 
     // ----- Keys ---------------------------------------------------------------------
@@ -812,7 +847,7 @@ impl ChangesView {
             // Anywhere in the lists and diff.
             (_, "r") | (_, "f5") => self.refresh(cx),
             (_, "c") => window.focus(&self.commit_box.focus_handle(cx), cx),
-            (_, "o") => self.open_selected(cx),
+            (_, "o") | (_, "e") => self.open_selected(cx),
             (_, "S") => self.all_files(true, cx),
             (_, "U") => self.all_files(false, cx),
             (_, "a") => self.toggle_amend(cx),

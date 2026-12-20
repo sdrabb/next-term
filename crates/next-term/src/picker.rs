@@ -30,7 +30,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, StyledText, Task, UniformListScrollHandle,
     Window, div, px, uniform_list,
 };
-use nt_project::{build_query, fuzzy_filter, list_files, search_project};
+use nt_project::{PathFilter, build_query, fuzzy_filter, list_files, search_project};
 
 use crate::chrome;
 use crate::syntax_theme;
@@ -143,10 +143,30 @@ struct Row {
     highlights: Vec<usize>,
 }
 
+/// Which line of the search popup typing goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Query,
+    Include,
+    Exclude,
+}
+
+/// The include / exclude boxes as last typed, so the next search starts
+/// with them (as VS Code keeps them).
+static LAST_PATH_FILTER: std::sync::Mutex<(String, String)> =
+    std::sync::Mutex::new((String::new(), String::new()));
+
 /// The picker popup.
 pub struct Picker {
     kind: PickerKind,
     query: String,
+    /// For Search: "files to include" / "files to exclude" (comma-separated
+    /// globs, see `nt_project::path_filter`), which one typing goes to, and
+    /// a mistake in them.
+    include: String,
+    exclude: String,
+    field: Field,
+    filter_error: Option<String>,
     /// For fuzzy kinds: everything that can be listed.
     candidates: Arc<Vec<PickerItem>>,
     /// For Lines: the text searched.
@@ -189,6 +209,10 @@ impl Picker {
         Self {
             kind,
             query: String::new(),
+            include: LAST_PATH_FILTER.lock().map(|last| last.0.clone()).unwrap_or_default(),
+            exclude: LAST_PATH_FILTER.lock().map(|last| last.1.clone()).unwrap_or_default(),
+            field: Field::Query,
+            filter_error: None,
             candidates: Arc::new(Vec::new()),
             text: Arc::new(String::new()),
             root: PathBuf::new(),
@@ -436,12 +460,28 @@ impl Picker {
             PickerKind::Search => {
                 let root = self.root.clone();
                 let cancel = self.cancel_search.clone();
+                if let Ok(mut last) = LAST_PATH_FILTER.lock() {
+                    *last = (self.include.clone(), self.exclude.clone());
+                }
+                let filter = match PathFilter::new(&self.include, &self.exclude) {
+                    Ok(filter) => {
+                        self.filter_error = None;
+                        filter
+                    }
+                    Err(error) => {
+                        // Keep the last results until the pattern is fixed.
+                        self.filter_error = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                };
                 self.busy = !query.is_empty();
                 cx.background_executor().spawn(async move {
                     let Some(regex) = build_query(&query) else {
                         return (Vec::new(), false);
                     };
-                    let results = search_project(&root, &regex, MAX_SEARCH_MATCHES, &cancel);
+                    let results =
+                        search_project(&root, &regex, &filter, MAX_SEARCH_MATCHES, &cancel);
                     let rows = results
                         .matches
                         .iter()
@@ -509,6 +549,17 @@ impl Picker {
             return; // App shortcuts (Cmd+...) keep working.
         }
         let key = keystroke.key.as_str();
+        // Search: Tab / Shift+Tab move between the query and the
+        // include / exclude boxes.
+        if self.kind == PickerKind::Search && key == "tab" {
+            self.field = match (self.field, modifiers.shift) {
+                (Field::Query, false) | (Field::Exclude, true) => Field::Include,
+                (Field::Include, false) | (Field::Query, true) => Field::Exclude,
+                (Field::Exclude, false) | (Field::Include, true) => Field::Query,
+            };
+            cx.stop_propagation();
+            return cx.notify();
+        }
         match (modifiers.control, key) {
             (_, "escape") | (true, "g") => cx.emit(PickerEvent::Dismissed),
             (_, "enter") => self.pick(self.selected, cx),
@@ -517,11 +568,11 @@ impl Picker {
             (_, "pagedown") => self.move_selection(VISIBLE_ROWS as isize, cx),
             (_, "pageup") => self.move_selection(-(VISIBLE_ROWS as isize), cx),
             (true, "u") => {
-                self.query.clear();
+                self.typed().clear();
                 self.refresh(cx);
             }
             (_, "backspace") => {
-                if self.query.pop().is_some() {
+                if self.typed().pop().is_some() {
                     self.refresh(cx);
                 }
             }
@@ -529,12 +580,66 @@ impl Picker {
                 let Some(text) = keystroke.key_char.as_deref() else {
                     return;
                 };
-                self.query.push_str(text);
+                self.typed().push_str(text);
                 self.refresh(cx);
             }
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// The text typing goes to.
+    fn typed(&mut self) -> &mut String {
+        match self.field {
+            Field::Query => &mut self.query,
+            Field::Include => &mut self.include,
+            Field::Exclude => &mut self.exclude,
+        }
+    }
+
+    /// The include / exclude lines under a project search's query.
+    fn render_path_filters(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let line = |field: Field, label: &'static str, text: &str, placeholder: &'static str| {
+            let active = self.field == field;
+            div()
+                .id(label)
+                .flex()
+                .items_center()
+                .px_3()
+                .h(px(24.0))
+                .text_xs()
+                .cursor_text()
+                .when(active, |line| line.bg(chrome::divider()))
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .flex_shrink_0()
+                        .text_color(if active { chrome::accent() } else { chrome::hint_text() })
+                        .child(label),
+                )
+                .child(div().text_color(syntax_theme::text()).child(text.to_string()))
+                .when(active, |line| {
+                    line.child(div().w(px(2.0)).h(px(14.0)).bg(syntax_theme::cursor()))
+                })
+                .when(text.is_empty() && !active, |line| {
+                    line.child(div().text_color(chrome::hint_text()).child(placeholder))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.field = field;
+                    cx.notify();
+                }))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(chrome::divider())
+            .child(line(Field::Include, "files to include", &self.include, "e.g. *.rs, src/ui  (Tab)"))
+            .child(line(Field::Exclude, "files to exclude", &self.exclude, "e.g. tests, *.min.js, target"))
+            .when_some(self.filter_error.clone(), |list, error| {
+                list.child(div().px_3().text_xs().text_color(chrome::error_text()).child(error))
+            })
+            .into_any_element()
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -647,9 +752,14 @@ impl Render for Picker {
                     .text_color(syntax_theme::text())
                     .child(div().text_color(chrome::accent()).child("› "))
                     .child(self.query.clone())
-                    .child(div().w(px(2.0)).h(px(16.0)).bg(syntax_theme::cursor()))
+                    .when(self.field == Field::Query, |line| {
+                        line.child(div().w(px(2.0)).h(px(16.0)).bg(syntax_theme::cursor()))
+                    })
                     .child(div().pl_3().text_color(chrome::hint_text()).child(hint)),
             )
+            .when(self.kind == PickerKind::Search, |picker| {
+                picker.child(self.render_path_filters(cx))
+            })
             .child(
                 uniform_list(
                     "picker-rows",

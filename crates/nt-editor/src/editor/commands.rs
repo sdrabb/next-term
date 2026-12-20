@@ -120,6 +120,53 @@ impl Editor {
         self.buffer.insert(start, &lines.join(self.line_ending()));
     }
 
+    /// Puts `lines` where buffer lines `start..start + count` are (count 0:
+    /// inserts them above line `start`; no `lines`: deletes the lines), as
+    /// one undo step; the cursor goes to the first line. For "revert this
+    /// change" from the gutter.
+    pub fn restore_lines(&mut self, start: usize, count: usize, lines: &[String]) {
+        let line_count = self.buffer.line_count();
+        if start > line_count || (count > 0 && start + count > line_count) {
+            return;
+        }
+        self.checkpoint();
+        self.last_edit = None;
+        let eol = self.line_ending();
+        match (count, lines.is_empty()) {
+            (0, true) => {}
+            (0, false) => {
+                let text: String = lines.iter().map(|line| format!("{line}{eol}")).collect();
+                if start >= line_count {
+                    // After the last line (which has no line break).
+                    let end = self.buffer.len_chars();
+                    let text = format!("{eol}{}", lines.join(eol));
+                    self.buffer.insert(end, &text);
+                } else {
+                    self.buffer.insert(self.buffer.line_start(start), &text);
+                }
+            }
+            (_, false) => self.replace_lines(start, start + count - 1, lines),
+            (_, true) => {
+                let from = self.buffer.line_start(start);
+                if start + count < line_count {
+                    let to = self.buffer.line_start(start + count);
+                    self.buffer.remove(from, to);
+                } else if start > 0 {
+                    // The last lines: take the line break before them.
+                    let end = self.buffer.len_chars();
+                    let before = self.buffer.line_start(start - 1) + self.buffer.line_len(start - 1);
+                    self.buffer.remove(before, end);
+                } else {
+                    let end = self.buffer.len_chars();
+                    self.buffer.remove(from, end);
+                }
+            }
+        }
+        self.selection_anchor = None;
+        self.cursor = Position::new(start.min(self.buffer.line_count().saturating_sub(1)), 0);
+        self.clamp_cursor();
+    }
+
     /// Moves the cursor and the selection's other end down by `delta`
     /// lines (up if negative), after lines were moved.
     fn shift_lines(&mut self, delta: isize) {
@@ -481,6 +528,29 @@ mod tests {
     use crate::buffer::Buffer;
     use crate::editor::{Editor, Keymap, Mode};
     use crate::motion::Position;
+
+    #[test]
+    fn restore_lines_reverts_changes() {
+        let lines = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Modified line back.
+        let mut e = editor("a\nB\nc\n", Keymap::Vim);
+        e.restore_lines(1, 1, &lines(&["b"]));
+        assert_eq!(e.buffer().to_text(), "a\nb\nc\n");
+        e.undo();
+        assert_eq!(e.buffer().to_text(), "a\nB\nc\n");
+        // Added lines removed.
+        let mut e = editor("a\nnew\nmore\nc\n", Keymap::Vim);
+        e.restore_lines(1, 2, &[]);
+        assert_eq!(e.buffer().to_text(), "a\nc\n");
+        // Deleted lines put back.
+        let mut e = editor("a\nc\n", Keymap::Vim);
+        e.restore_lines(1, 0, &lines(&["b1", "b2"]));
+        assert_eq!(e.buffer().to_text(), "a\nb1\nb2\nc\n");
+        // Added at the end, without a final line break.
+        let mut e = editor("a\nnew", Keymap::Vim);
+        e.restore_lines(1, 1, &[]);
+        assert_eq!(e.buffer().to_text(), "a");
+    }
 
     fn editor(text: &str, keymap: Keymap) -> Editor {
         let mut editor = Editor::new(Buffer::from_text(text, "test.rs"));

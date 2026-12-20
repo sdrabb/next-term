@@ -369,7 +369,13 @@ impl ChangesView {
                 .child(
                     div()
                         .text_color(chrome::hint_text())
-                        .child("v select lines · ] [ hunks"),
+                        .child("v select lines · ] [ hunks · double-click: edit"),
+                )
+                .child(
+                    button("diff-open", "Open in Code (o)")
+                        .bg(chrome::accent())
+                        .text_color(chrome::text_on_accent())
+                        .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
                 )
                 .when(!shown.diff.is_empty(), |bar| {
                     bar.child(button("diff-toggle", toggle_label).on_click(
@@ -470,6 +476,13 @@ impl ChangesView {
                             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                 window.focus(&this.focus_handle, cx);
                                 this.focus = Focus::Diff;
+                                // Double-click: edit the file there.
+                                if event.click_count == 2 && !event.modifiers.shift {
+                                    this.move_cursor(row, false);
+                                    this.dragging = false;
+                                    this.open_selected(cx);
+                                    return;
+                                }
                                 this.move_cursor(row, event.modifiers.shift);
                                 this.dragging = true;
                                 cx.notify();

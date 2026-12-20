@@ -35,6 +35,45 @@ pub struct LineChanges {
     /// `deleted_before[i]` is true if lines of the base were deleted just
     /// above buffer line `i` (one extra entry for "after the last line").
     pub deleted_before: Vec<bool>,
+    /// The changes as groups of lines, in order (what a click on a gutter
+    /// mark shows, reverts or stages).
+    pub hunks: Vec<ChangeHunk>,
+}
+
+/// One change: buffer lines `new_start..new_start + new_len` stand where
+/// the git version had `old_lines` (from its line `old_start`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeHunk {
+    /// First buffer line (0-based); for a pure deletion, the line the
+    /// deleted lines were above.
+    pub new_start: usize,
+    /// How many buffer lines (0 for a deletion).
+    pub new_len: usize,
+    /// First line in the git version (0-based).
+    pub old_start: usize,
+    /// The git version's lines (without line breaks); empty for an
+    /// addition.
+    pub old_lines: Vec<String>,
+}
+
+impl ChangeHunk {
+    /// Whether a gutter mark on buffer line `line` belongs to this change.
+    pub fn touches(&self, line: usize) -> bool {
+        if self.new_len == 0 {
+            line == self.new_start
+        } else {
+            (self.new_start..self.new_start + self.new_len).contains(&line)
+        }
+    }
+
+    /// What kind of change it is, for colouring.
+    pub fn status(&self) -> LineStatus {
+        match (self.old_lines.is_empty(), self.new_len) {
+            (true, _) => LineStatus::Added,
+            (false, 0) => LineStatus::Unchanged, // A deletion.
+            _ => LineStatus::Modified,
+        }
+    }
 }
 
 impl LineChanges {
@@ -44,9 +83,27 @@ impl LineChanges {
         let mut statuses = vec![LineStatus::Unchanged; line_count];
         let mut deleted_before = vec![false; line_count + 1];
 
+        let base_lines: Vec<&str> = base
+            .split_inclusive('\n')
+            .map(|line| line.trim_end_matches('\n').trim_end_matches('\r'))
+            .collect();
+        let mut hunks = Vec::new();
         let diff = TextDiff::from_lines(base, current);
         for operation in diff.ops() {
-            let (tag, _old, new) = operation.as_tag_tuple();
+            let (tag, old, new) = operation.as_tag_tuple();
+            if tag != DiffTag::Equal {
+                hunks.push(ChangeHunk {
+                    new_start: new.start,
+                    new_len: new.len(),
+                    old_start: old.start,
+                    old_lines: base_lines
+                        .get(old.clone())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|line| line.to_string())
+                        .collect(),
+                });
+            }
             match tag {
                 DiffTag::Equal => {}
                 DiffTag::Insert => mark(&mut statuses, new, LineStatus::Added),
@@ -61,7 +118,13 @@ impl LineChanges {
         Self {
             statuses,
             deleted_before,
+            hunks,
         }
+    }
+
+    /// The change a gutter mark on buffer line `line` shows, by index.
+    pub fn hunk_at(&self, line: usize) -> Option<usize> {
+        self.hunks.iter().position(|hunk| hunk.touches(line))
     }
 
     /// Status of buffer line `line` (unchanged if out of range).
@@ -141,6 +204,28 @@ pub fn diff_rows(base: &str, current: &str) -> Vec<DiffRow> {
 pub fn git_head_text(path: &Path) -> Option<String> {
     let folder = path.parent()?;
     let file_name = path.file_name()?.to_str()?;
+    if let Some(text) = committed_text(folder, file_name) {
+        return Some(text);
+    }
+    // Not in HEAD: a file git doesn't know yet (or a repository without
+    // commits) is all new, so it's compared with nothing. An ignored file,
+    // or one outside a repository, has no git version.
+    let quiet = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let in_repository = quiet(&["rev-parse", "--is-inside-work-tree"]);
+    (in_repository && !quiet(&["check-ignore", "-q", "--", file_name])).then(String::new)
+}
+
+/// The file's text in HEAD, if it's there.
+fn committed_text(folder: &Path, file_name: &str) -> Option<String> {
     // `HEAD:./name` resolves `name` relative to the folder git runs in.
     let output = Command::new("git")
         .arg("-C")
@@ -198,10 +283,48 @@ mod tests {
     }
 
     #[test]
+    fn hunks_hold_the_old_lines() {
+        let base = "a\nb\nc\nd\ne\n";
+        let current = "a\nB\nc\ne\nnew\n";
+        let changes = LineChanges::compute(base, current);
+        let hunks = &changes.hunks;
+        assert_eq!(hunks.len(), 3, "{hunks:?}");
+        // b -> B
+        assert_eq!((hunks[0].new_start, hunks[0].new_len), (1, 1));
+        assert_eq!(hunks[0].old_lines, ["b"]);
+        assert_eq!(hunks[0].status(), LineStatus::Modified);
+        // d deleted above "e" (line 3)
+        assert_eq!((hunks[1].new_start, hunks[1].new_len), (3, 0));
+        assert_eq!(hunks[1].old_lines, ["d"]);
+        assert_eq!(changes.hunk_at(3), Some(1));
+        // "new" added
+        assert_eq!(hunks[2].old_lines, Vec::<String>::new());
+        assert_eq!(hunks[2].status(), LineStatus::Added);
+        assert_eq!(changes.hunk_at(4), Some(2));
+        assert_eq!(changes.hunk_at(0), None);
+    }
+
+    #[test]
     fn files_outside_git_have_no_head_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, "x").unwrap();
         assert_eq!(git_head_text(&path), None);
+    }
+
+    #[test]
+    fn new_files_in_git_are_all_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join(".gitignore"), "skip.txt\n").unwrap();
+        std::fs::write(dir.path().join("new.txt"), "x\n").unwrap();
+        std::fs::write(dir.path().join("skip.txt"), "x\n").unwrap();
+        assert_eq!(git_head_text(&dir.path().join("new.txt")).as_deref(), Some(""));
+        assert_eq!(git_head_text(&dir.path().join("skip.txt")), None);
+        let changes = LineChanges::compute("", "x\ny\n");
+        assert_eq!(changes.status(0), LineStatus::Added);
     }
 }

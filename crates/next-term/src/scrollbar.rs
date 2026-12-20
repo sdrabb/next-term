@@ -20,7 +20,7 @@ use gpui::{
 use crate::chrome;
 
 /// Width of the track.
-pub const WIDTH: f32 = 12.0;
+pub const WIDTH: f32 = 14.0;
 /// The thumb is never shorter than this.
 const MIN_THUMB: f32 = 24.0;
 
@@ -108,8 +108,10 @@ pub fn scrollbar(
             let width = f32::from(bounds.size.width);
             for mark in &marks {
                 let top = mark.at.clamp(0.0, 1.0) * height;
-                let length = (mark.length * height).max(2.0);
-                let (x, w) = if mark.wide { (0.0, width) } else { (2.0, width / 2.0 - 1.0) };
+                let length = (mark.length * height).max(if mark.wide { 2.0 } else { 3.0 });
+                // Changes on the left two thirds, as VS Code; the cursor
+                // and selection across.
+                let (x, w) = if mark.wide { (0.0, width) } else { (1.0, width * 2.0 / 3.0) };
                 window.paint_quad(fill(
                     Bounds::new(
                         bounds.origin + point(px(x), px(top)),
@@ -174,8 +176,9 @@ pub fn scrollbar(
                 scroll_thumb_to(&drag_handle, y - grab_on_move.get());
                 window.refresh();
             })
-            .child(marks_layer)
+            // The marks over the (see-through) thumb, so they always show.
             .child(thumb_element)
+            .child(marks_layer)
             .into_any_element(),
     )
 }

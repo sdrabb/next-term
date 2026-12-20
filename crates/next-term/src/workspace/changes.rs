@@ -5,6 +5,7 @@
 //! returns to the Terminals or Code view as it was.
 
 use gpui::{App, Context, Entity, Focusable as _, Window};
+use nt_editor::Position;
 
 use super::{PaneView, Workspace};
 use crate::actions::ShowChanges;
@@ -81,9 +82,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ChangesEvent::OpenFile(path) => {
+            ChangesEvent::OpenFile(path, line) => {
                 self.hide_changes(window, cx);
-                self.open_file(path.clone(), window, cx);
+                let editor = self.open_file(path.clone(), window, cx);
+                if let (Some(editor), Some(line)) = (editor, *line) {
+                    editor.update(cx, |editor, cx| editor.go_to(Position::new(line, 0), cx));
+                }
             }
             ChangesEvent::Close => self.hide_changes(window, cx),
         }
