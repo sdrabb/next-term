@@ -90,6 +90,10 @@ impl Workspace {
                 let entries = self.notes.read(cx).tree_menu(page.as_deref());
                 self.show_menu(None, entries, *position, window, cx);
             }
+            NotesEvent::NotebookMenu(position) => {
+                let entries = self.notes.read(cx).notebook_menu();
+                self.show_menu(None, entries, *position, window, cx);
+            }
             NotesEvent::Close => self.hide_changes(window, cx),
         }
     }
@@ -156,17 +160,45 @@ impl Workspace {
         let lines = text.trim_end().lines().count();
         self.pending_note = Some((notebook::note(&time, &source, &text), lines));
 
-        // The open page first: notes on one subject tend to come together.
+        self.show_notes_pages(PickerKind::NotesPages, window, cx);
+    }
+
+    /// Ctrl+P / `SPC p f` in Notes: go to a page (a new name makes it).
+    pub(super) fn find_notes_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_note = None;
+        self.show_notes_pages(PickerKind::NotesGoTo, window, cx);
+    }
+
+    /// The pages to pick from: the open one first (notes on one subject
+    /// tend to come together), then the tabs, then the rest.
+    fn show_notes_pages(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
         let notes = self.notes.read(cx);
         let open = notes.page().map(str::to_string);
+        let rank = |name: &str| match notes.tabs().iter().position(|tab| tab == name) {
+            _ if open.as_deref() == Some(name) => 0,
+            Some(index) => 1 + index,
+            None => usize::MAX,
+        };
         let mut items: Vec<PickerItem> = notes
             .pages()
             .iter()
             .map(|page| PickerItem { label: page.name.clone(), detail: String::new(), target: PickTarget::NotesPage(page.name.clone()) })
             .collect();
-        items.sort_by_key(|item| Some(&item.label) != open.as_ref());
-        let picker = cx.new(|cx| Picker::items(PickerKind::NotesPages, items, cx));
+        items.sort_by_key(|item| rank(&item.label));
+        let picker = cx.new(|cx| Picker::items(kind, items, cx));
         self.show_picker_entity(picker, window, cx);
+    }
+
+    /// A page was picked: the waiting note goes there, or it's opened.
+    pub(super) fn notes_page_picked(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_note.is_some() {
+            self.focus_active_pane(window, cx);
+            return self.add_note_to(page, cx);
+        }
+        if let Err(error) = notebook::clean_name(page) {
+            return self.show_toast(Toast::failed(format!("{error:#}")), cx);
+        }
+        self.notes.update(cx, |notes, cx| notes.open_page(page, None, window, cx));
     }
 
     /// A page was picked for the waiting note.

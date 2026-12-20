@@ -181,10 +181,9 @@ impl NotesView {
     /// The page, rendered.
     pub(super) fn render_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = &self.editor else { return div().into_any_element() };
-        let Some(text) = editor.read(cx).text() else {
-            return div().p_4().text_color(chrome::hint_text()).child("Loading…").into_any_element();
-        };
-        let blocks = zim_markup::parse(&text);
+        // (Still loading: nothing yet, but it has the keyboard all the same.)
+        let text = editor.read(cx).text();
+        let blocks = text.as_deref().map(zim_markup::parse).unwrap_or_default();
         // Scroll to a line asked for (a search result, the line edited).
         if let Some(line) = self.scroll_to_line.take() {
             let index = blocks.iter().rposition(|block| block.line() <= line).unwrap_or(0);

@@ -732,12 +732,24 @@ the file tree, or its tab, and choose **Copy file name**.
 **Notes (a Zim notebook):** **Notes** in the bar (`SPC n n`) shows your
 notebook: its pages as a tree on the left, the open page on the right.
 Pages are plain text in [Zim](https://zim-wiki.org)'s own format, one file
-each in the notebook Zim opens (its default in Zim's notebook list, else
-`~/Notebooks/Notes`; set another with `notebook = "~/Notebooks/Work"`), so
-Zim and next-term share the same pages. Page
+each in a notebook folder, so Zim and next-term share the same pages. Page
 `Projects:Next Term` is `Projects/Next_Term.txt`. Changes are saved by
 themselves as you type, as in Zim.
 
+- **Notebooks:** the notebook's name at the top of the tree lists your
+  notebooks (the ones you chose before and Zim's), with **New notebook…**
+  (a folder made where you choose, which Zim can open too), **Open a
+  folder as a notebook…** and **Remove … from this list** (its files
+  stay). The one you choose is shown next time, in every project. At
+  first it's the notebook Zim opens (its default), else
+  `~/Notebooks/Notes`, or the `notebook` setting. With none there yet (no
+  Zim), Notes offers to make it, make one elsewhere, or open a folder.
+- **Tabs:** pages you open get a tab above the page, like Zim's bar of
+  recent pages: click one to go back to it, × or a middle-click closes it,
+  Ctrl+PageDown / Ctrl+PageUp go to the next / previous. Each notebook
+  keeps its tabs and its open page.
+- **Ctrl+P** (or `SPC p f`) in Notes goes to a page by name (fuzzy: `wplan`
+  finds `Work:Plan`); type a new name to make that page.
 - In the tree: sub-pages fold like Zim's (▸ / ▾, or `l` / `h`), and the
   open page's parents are unfolded. Drag its right edge to make it wider
   (double-click the edge: back to the default width; it's remembered).
@@ -852,7 +864,7 @@ stand out.
 Optional, in `~/.config/next-term/config.toml`:
 
 ```toml
-notebook = "~/Notebooks/Notes"  # the Notes view's Zim notebook (default: Zim's)
+notebook = "~/Notebooks/Notes"  # Notes' first notebook (default: Zim's); then the one chosen in Notes
 
 [font]
 family = "Menlo"

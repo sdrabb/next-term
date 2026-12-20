@@ -67,6 +67,8 @@ pub enum PickerKind {
     RecentFilesEverywhere,
     /// The notebook's pages, to add a note to (a new name makes a page).
     NotesPages,
+    /// Go to a notes page.
+    NotesGoTo,
 }
 
 impl PickerKind {
@@ -86,6 +88,7 @@ impl PickerKind {
             PickerKind::RecentFiles => "Recent files",
             PickerKind::RecentFilesEverywhere => "Recent files (all projects)",
             PickerKind::NotesPages => "Add to which page? (type a new name to make one; Parent:Child for a sub-page)",
+            PickerKind::NotesGoTo => "Go to page (type a new name to make one; Parent:Child for a sub-page)",
         }
     }
 
@@ -570,7 +573,7 @@ impl Picker {
                         .collect();
                     // Notes: a name no page has makes a new page.
                     let name = query.trim();
-                    if kind == PickerKind::NotesPages
+                    if matches!(kind, PickerKind::NotesPages | PickerKind::NotesGoTo)
                         && !name.is_empty()
                         && !labels.iter().any(|label| label.eq_ignore_ascii_case(name))
                     {

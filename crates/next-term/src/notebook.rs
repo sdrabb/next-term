@@ -69,9 +69,18 @@ impl Notebook {
     /// makes its first).
     pub fn default_root() -> PathBuf {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let list = dirs::config_dir()
-            .and_then(|config| std::fs::read_to_string(config.join("zim").join("notebooks.list")).ok());
-        list.and_then(|list| zim_default(&list, &home)).unwrap_or_else(|| home.join("Notebooks").join("Notes"))
+        zim_list().and_then(|list| zim_default(&list, &home)).unwrap_or_else(|| home.join("Notebooks").join("Notes"))
+    }
+
+    /// The notebooks Zim knows (its `notebooks.list`).
+    pub fn zims() -> Vec<PathBuf> {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        zim_list().map(|list| zim_notebooks(&list, &home)).unwrap_or_default()
+    }
+
+    /// The notebook's name: its folder's.
+    pub fn name(&self) -> String {
+        self.root.file_name().map_or_else(|| self.root.display().to_string(), |name| name.to_string_lossy().into_owned())
     }
 
     pub fn root(&self) -> &Path {
@@ -303,13 +312,45 @@ fn zim_default(list: &str, home: &Path) -> Option<PathBuf> {
             .filter(|value| !value.is_empty() && *value != "None")
     };
     let entry = value("Default=").or_else(|| value("1="))?;
+    Some(zim_path(entry, home))
+}
+
+/// Every notebook in Zim's `notebooks.list` (`1=`, `2=`, … of its
+/// `[NotebookList]`), in order.
+fn zim_notebooks(list: &str, home: &Path) -> Vec<PathBuf> {
+    let mut notebooks = Vec::new();
+    let mut in_list = false;
+    for line in list.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_list = line == "[NotebookList]";
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        if in_list && key.trim().parse::<u32>().is_ok() && !value.is_empty() && value != "None" {
+            let path = zim_path(value, home);
+            if !notebooks.contains(&path) {
+                notebooks.push(path);
+            }
+        }
+    }
+    notebooks
+}
+
+fn zim_list() -> Option<String> {
+    dirs::config_dir().and_then(|config| std::fs::read_to_string(config.join("zim").join("notebooks.list")).ok())
+}
+
+/// A path as Zim writes it: `~/…`, absolute, or a `file://` URI.
+fn zim_path(entry: &str, home: &Path) -> PathBuf {
     let path = entry.strip_prefix("file://").unwrap_or(entry);
-    let path = match path.strip_prefix("~/") {
+    // `%20` and the like (in URIs); `_` stays.
+    let path = path.split('_').map(decode).collect::<Vec<_>>().join("_");
+    match path.strip_prefix("~/") {
         Some(rest) => home.join(rest),
         None if path == "~" => home.to_path_buf(),
         None => PathBuf::from(path),
-    };
-    Some(path)
+    }
 }
 
 /// The pictures a page's text shows: (line, link) for each `{{link}}`,
@@ -449,6 +490,8 @@ mod tests {
         let list = "[NotebookList]\nDefault=file:///data/Work\n1=~/Notebooks\n";
         assert_eq!(zim_default(list, home), Some(PathBuf::from("/data/Work")));
         assert_eq!(zim_default("[NotebookList]\nDefault=\n", home), None);
+        let list = "[NotebookList]\nDefault=~/A\n1=~/A\n2=file:///data/My%20Work\n\n[Notebook 1]\nuri=~/A\n3=x\n";
+        assert_eq!(zim_notebooks(list, home), [PathBuf::from("/home/me/A"), PathBuf::from("/data/My Work")]);
     }
 
     #[test]

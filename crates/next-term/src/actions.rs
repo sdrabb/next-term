@@ -292,6 +292,7 @@ pub fn register(cx: &mut App) {
         // In a notes page, Ctrl+D inserts the date and time, as in Zim.
         KeyBinding::new("ctrl-d", InsertDateTime, Some("NotesPage > Editor")),
         KeyBinding::new("ctrl-e", ToggleNotesEdit, Some("NotesPage")),
+        KeyBinding::new("ctrl-p", FindFile, Some("Notes")),
         KeyBinding::new("ctrl-v", Paste, Some("NotesView")),
         KeyBinding::new("ctrl-shift-v", Paste, Some("NotesView")),
         // The file's path, as VS Code: Alt+Shift+C full, with Ctrl relative

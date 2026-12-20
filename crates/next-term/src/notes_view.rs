@@ -36,7 +36,10 @@ use gpui::{
 use nt_editor::{Keymap, Position};
 use nt_syntax::SyntaxSet;
 
+mod notebooks;
 mod page_view;
+
+pub use notebooks::starting_root;
 
 use crate::actions::{Copy, Paste};
 use crate::editor_view::{EditorView, EditorViewEvent};
@@ -91,6 +94,8 @@ pub enum NotesEvent {
     ContextMenu(Point<Pixels>),
     /// Right-click in the tree, on this page (or below the pages).
     TreeMenu(Point<Pixels>, Option<String>),
+    /// A click on the notebook's name (the sidebar's title), here.
+    NotebookMenu(Point<Pixels>),
     /// Leave the view.
     Close,
 }
@@ -149,6 +154,10 @@ pub struct NotesView {
     sidebar_width: f32,
     /// The open page's pictures: (line, file), from its text.
     images: Vec<(usize, PathBuf)>,
+    /// The pages opened, as tabs above the page; where the notebooks
+    /// (and their tabs) are kept.
+    tabs: Vec<String>,
+    state_path: Option<PathBuf>,
 }
 
 impl EventEmitter<NotesEvent> for NotesView {}
@@ -166,7 +175,7 @@ impl Focusable for NotesView {
 
 impl NotesView {
     pub fn new(notebook: Notebook, settings: EditorSettings, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut view = Self {
             notebook,
             settings,
             pages: Vec::new(),
@@ -192,7 +201,11 @@ impl NotesView {
             scroll: UniformListScrollHandle::new(),
             sidebar_width: SIDEBAR_WIDTH,
             images: Vec::new(),
-        }
+            tabs: Vec::new(),
+            state_path: nt_session::notebooks_path(),
+        };
+        view.tabs = view.saved_tabs();
+        view
     }
 
     pub fn notebook(&self) -> &Notebook {
@@ -229,14 +242,16 @@ impl NotesView {
         });
         let unsaved = self.editor.as_ref().is_some_and(|editor| editor.read(cx).is_modified());
         match self.page.clone() {
-            Some(page) if changed_on_disk && !unsaved => self.open_page(&page, None, window, cx),
+            // Gone (renamed or deleted elsewhere): not made again.
             Some(page) if !self.pages.iter().any(|entry| entry.name == page) && !unsaved => {
                 self.close_page();
             }
+            Some(page) if changed_on_disk && !unsaved => self.open_page(&page, None, window, cx),
             _ => {}
         }
+        // The page open last time, else the one changed last.
         if self.page.is_none()
-            && let Some(page) = self.last_changed_page()
+            && let Some(page) = self.saved_open_page().or_else(|| self.last_changed_page())
         {
             self.open_page(&page, None, window, cx);
         }
@@ -256,6 +271,7 @@ impl NotesView {
             self.hits = self.notebook.search(self.search.text());
         }
         self.selected = self.selected.min(self.row_count().saturating_sub(1));
+        self.drop_missing_tabs();
     }
 
     fn last_changed_page(&self) -> Option<String> {
@@ -316,6 +332,7 @@ impl NotesView {
         }));
         self.editor = Some(editor);
         self.page = Some(name.to_string());
+        self.add_tab(name);
         self.scroll_to_line = Some(line);
         self.focus_page(window, cx);
         self.page_modified = modified_time(&path);
@@ -601,6 +618,7 @@ impl NotesView {
                         let new = self.notebook.page_of(&path).unwrap_or(name);
                         // The open page, or one under it, moved.
                         let open = self.page.clone();
+                        self.rename_tabs(&old, &new);
                         self.reload_pages();
                         if let Some(open) = open {
                             if open == old {
@@ -1038,7 +1056,7 @@ impl NotesView {
                     .h(px(32.0))
                     .border_b_1()
                     .border_color(chrome::divider())
-                    .child(div().flex_1().font_weight(FontWeight::BOLD).text_color(chrome::bar_text()).child("Notebook"))
+                    .child(self.render_notebook_title(cx))
                     .child(
                         div()
                             .id("notes-new-page")
@@ -1085,7 +1103,7 @@ impl NotesView {
                     .border_color(chrome::divider())
                     .text_xs()
                     .text_color(chrome::hint_text())
-                    .child("n new · r rename · d delete · / search · h/l fold · Tab page"),
+                    .child("n new · r rename · d delete · / search · Ctrl+P go to · h/l fold · Tab page"),
             )
             .into_any_element()
     }
@@ -1115,10 +1133,12 @@ impl Render for NotesView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .children(self.render_tabs(cx))
                     .child(self.render_page_bar(cx))
                     .child(body)
                     .into_any_element()
             }
+            None if !self.notebook.root().is_dir() => self.render_no_notebook(cx),
             None => div()
                 .flex_1()
                 .p_4()
@@ -1130,8 +1150,10 @@ impl Render for NotesView {
                 .into_any_element(),
         };
         div()
+            .key_context("Notes")
             // The tree's menu commands, wherever the keyboard is.
             .on_action(cx.listener(Self::page_command))
+            .on_action(cx.listener(Self::notebook_command))
             .flex()
             .size_full()
             .bg(chrome::window_background())

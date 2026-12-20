@@ -294,7 +294,7 @@ impl Workspace {
                 show_whitespace: config.editor.render_whitespace,
                 keymap: Keymap::parse(&config.editor.keymap).unwrap_or(Keymap::VsCode),
             };
-            let notebook = crate::notebook::Notebook::new(crate::notes_view::notebook_root(config.notebook.as_deref()));
+            let notebook = crate::notebook::Notebook::new(crate::notes_view::starting_root(config.notebook.as_deref()));
             cx.new(|cx| crate::notes_view::NotesView::new(notebook, settings, cx))
         };
         let notes_subscription = cx.subscribe_in(&notes, window, Self::on_notes_event);
@@ -1122,6 +1122,10 @@ impl Workspace {
 
     /// `SPC p f`: fuzzy-find a file in the project.
     fn find_file(&mut self, _: &FindFile, window: &mut Window, cx: &mut Context<Self>) {
+        // In the notebook: its pages.
+        if self.showing_notes {
+            return self.find_notes_page(window, cx);
+        }
         let root = self.project_root.clone();
         let picker = cx.new(|cx| Picker::files(root, cx));
         self.show_picker_entity(picker, window, cx);
@@ -1235,10 +1239,7 @@ impl Workspace {
                     });
                 }
                 PickerEvent::Picked(PickTarget::Agent(pane)) => this.send_to_agent_in(*pane, window, cx),
-                PickerEvent::Picked(PickTarget::NotesPage(page)) => {
-                    this.focus_active_pane(window, cx);
-                    this.add_note_to(&page.clone(), cx);
-                }
+                PickerEvent::Picked(PickTarget::NotesPage(page)) => this.notes_page_picked(&page.clone(), window, cx),
                 PickerEvent::Picked(PickTarget::Folder(folder)) => {
                     this.reveal_in_tree(&folder.clone(), window, cx);
                 }
@@ -1392,10 +1393,16 @@ impl Workspace {
     }
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_notes {
+            return self.notes.update(cx, |notes, cx| notes.cycle_tab(1, window, cx));
+        }
         self.update_tabs(window, cx, |tabs| tabs.select_next());
     }
 
     fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_notes {
+            return self.notes.update(cx, |notes, cx| notes.cycle_tab(-1, window, cx));
+        }
         self.update_tabs(window, cx, |tabs| tabs.select_previous());
     }
 

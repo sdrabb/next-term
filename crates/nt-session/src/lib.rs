@@ -310,20 +310,81 @@ pub fn load(path: &Path) -> Option<Session> {
 /// Saves `session` to `path`. Writes a temporary file first and renames
 /// it, so a crash mid-write never leaves a broken session.
 pub fn save(path: &Path, session: &Session) -> anyhow::Result<()> {
+    write_json(path, session)
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)
             .with_context(|| format!("creating {}", folder.display()))?;
     }
-    let text = serde_json::to_string_pretty(session)?;
+    let text = serde_json::to_string_pretty(value)?;
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, text).with_context(|| format!("writing {}", temporary.display()))?;
     std::fs::rename(&temporary, path).with_context(|| format!("saving {}", path.display()))?;
     Ok(())
 }
 
+// ----- Notebooks ----------------------------------------------------------------------
+
+/// The Notes view's notebooks, shared by every project and window: the
+/// one shown, the ones chosen before, and each one's open page tabs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Notebooks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<PathBuf>,
+    #[serde(default)]
+    pub known: Vec<PathBuf>,
+    #[serde(default)]
+    pub tabs: std::collections::BTreeMap<PathBuf, Vec<String>>,
+    /// Each notebook's open page.
+    #[serde(default)]
+    pub open: std::collections::BTreeMap<PathBuf, String>,
+}
+
+/// Where [`Notebooks`] is kept.
+pub fn notebooks_path() -> Option<PathBuf> {
+    let base = dirs::state_dir().or_else(dirs::data_local_dir)?;
+    Some(base.join("next-term").join("notebooks.json"))
+}
+
+/// The notebooks saved at `path` (none if it's missing or broken).
+pub fn load_notebooks(path: &Path) -> Notebooks {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Changes the notebooks saved at `path` (read again first, so other
+/// windows' changes stay) and returns them.
+pub fn update_notebooks(path: &Path, change: impl FnOnce(&mut Notebooks)) -> anyhow::Result<Notebooks> {
+    let mut notebooks = load_notebooks(path);
+    change(&mut notebooks);
+    write_json(path, &notebooks)?;
+    Ok(notebooks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notebooks_are_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("state/notebooks.json");
+        assert_eq!(load_notebooks(&path), Notebooks::default());
+        update_notebooks(&path, |notebooks| {
+            notebooks.current = Some(PathBuf::from("/n/Work"));
+            notebooks.known.push(PathBuf::from("/n/Work"));
+            notebooks.tabs.insert(PathBuf::from("/n/Work"), vec!["A".into(), "A:B".into()]);
+        })
+        .unwrap();
+        let notebooks = update_notebooks(&path, |notebooks| notebooks.known.push(PathBuf::from("/n/Home"))).unwrap();
+        assert_eq!(load_notebooks(&path), notebooks);
+        assert_eq!(notebooks.known.len(), 2);
+        assert_eq!(notebooks.tabs[Path::new("/n/Work")], ["A", "A:B"]);
+    }
 
     fn terminal(cwd: &str) -> PaneState {
         PaneState::Terminal {
