@@ -15,6 +15,16 @@
 //! editor beside the focused pane. The tab's existing editor is reused if
 //! it has no unsaved changes, and a file that's already open is focused.
 //!
+//! Switching from Terminals to Code follows the terminal: the file tree
+//! opens at the folder the terminal is in (`cd` somewhere, press F8). A
+//! folder outside the project makes its own project (git root) the tree's.
+//!
+//! The workspace also owns:
+//! - the Spacemacs-style **leader** (`Space` in an editor's Normal mode or
+//!   in the file tree), with its which-key hints (see `leader.rs`);
+//! - the **picker** popup: find file, search project, open files, search
+//!   in file (see `picker.rs`).
+//!
 //! Who does what:
 //! - `nt_workspace` decides *where* panes go (pure logic, unit-tested);
 //! - this file maps pane ids to views and draws the result;
@@ -31,23 +41,27 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, KeystrokeEvent, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use nt_config::Config;
+use nt_editor::Position;
+use nt_project::project_root_of;
 use nt_syntax::SyntaxSet;
 use nt_workspace::{Axis, Direction, Node, PaneId, Tabs, ViewKind, Views};
 
 use crate::actions::{
-    BroadcastAll, BroadcastOff, ClosePane, FocusDown, FocusLeft, FocusNextPane, FocusPreviousPane,
-    FocusRight, FocusUp, NewTab, NextTab, PreviousTab, ResizeDown, ResizeLeft, ResizeRight,
-    ResizeUp, SplitHorizontally, SplitVertically, SwitchView, ToggleFileTree, ToggleFullScreen,
-    ToggleMaximize,
+    BroadcastAll, BroadcastOff, ClosePane, FindFile, FocusDown, FocusLeft, FocusNextPane,
+    FocusPreviousPane, FocusRight, FocusUp, NewTab, NextTab, PreviousTab, ResizeDown, ResizeLeft,
+    ResizeRight, ResizeUp, SearchBuffer, SearchProject, SplitHorizontally, SplitVertically,
+    SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen, ToggleMaximize,
 };
 use crate::chrome;
 use crate::editor_view::{EditorView, EditorViewEvent};
 use crate::file_tree_view::{FileTreeEvent, FileTreeView};
 use crate::font::FontSettings;
+use crate::leader::{self, Step};
+use crate::picker::{PickTarget, Picker, PickerEvent, PickerItem, PickerKind};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 
 /// Title used when the program in a pane hasn't set one.
@@ -122,6 +136,15 @@ pub struct Workspace {
     /// Syntax highlighting setup, shared by all editors (built lazily per
     /// language, so sharing avoids rebuilding it for every file).
     syntax: Arc<SyntaxSet>,
+    /// The open picker popup, and our subscription to its events.
+    picker: Option<(Entity<Picker>, Subscription)>,
+    /// Keys typed after `Space`, while a leader sequence is in progress.
+    leader: Option<String>,
+    /// The terminal folder the file tree last followed (so switching views
+    /// without a `cd` in between doesn't move the tree again).
+    last_synced_dir: Option<PathBuf>,
+    /// Keeps our keystroke interceptor (the leader) registered.
+    _keystroke_interceptor: Subscription,
 }
 
 impl Workspace {
@@ -136,6 +159,16 @@ impl Workspace {
         let file_tree = cx.new(|cx| FileTreeView::new(&project_root, cx));
         let file_tree_subscription = cx.subscribe_in(&file_tree, window, Self::on_file_tree_event);
 
+        // Sees every keystroke before key bindings do, for the leader.
+        let this = cx.entity().downgrade();
+        let keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |workspace, cx| {
+                    workspace.on_keystroke(event, window, cx)
+                });
+            }
+        });
+
         let mut workspace = Self {
             config: config.clone(),
             project_root,
@@ -146,6 +179,10 @@ impl Workspace {
             file_tree,
             file_tree_visible: true,
             syntax: Arc::new(SyntaxSet::new()),
+            picker: None,
+            leader: None,
+            last_synced_dir: None,
+            _keystroke_interceptor: keystroke_interceptor,
             error: None,
             _file_tree_subscription: file_tree_subscription,
         };
@@ -216,7 +253,6 @@ impl Workspace {
                     EditorViewEvent::Focused => this.on_pane_clicked(id, cx),
                     EditorViewEvent::TitleChanged => cx.notify(),
                     EditorViewEvent::Close => this.close_pane(id, window, cx),
-                    EditorViewEvent::ToggleFileTree => this.toggle_file_tree_visibility(window, cx),
                 },
             );
         self.panes.insert(
@@ -283,70 +319,99 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            FileTreeEvent::OpenFile(path) => self.open_file(path.clone(), window, cx),
+            FileTreeEvent::OpenFile(path) => {
+                self.open_file(path.clone(), window, cx);
+            }
             FileTreeEvent::Dismiss => self.focus_active_pane(window, cx),
         }
     }
 
-    /// Shows `path` in the Code view's active tab:
-    /// - if an editor in the tab already shows it, focus that editor;
-    /// - else, if the tab has an editor without unsaved changes, replace
-    ///   its file;
+    /// Shows `path` in the Code view and returns its editor:
+    /// - if an editor (in any Code tab) already shows it, focus that one;
+    /// - if the Code view has no panes, the editor becomes its first tab;
+    /// - else, if the active tab has an editor without unsaved changes,
+    ///   replace it;
     /// - else, open a new editor to the right of the focused pane.
-    ///
-    /// If the Code view has no panes yet, the editor becomes its first tab.
-    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorView>> {
         self.views.show(ViewKind::Code);
+
+        if let Some((id, view)) = self.find_editor(&path, cx) {
+            if let Some(tabs) = self.views.tabs_mut(ViewKind::Code)
+                && let Some(index) = tabs.tab_of(id)
+            {
+                tabs.select(index);
+                tabs.active_mut().focus(id);
+            }
+            self.focus_active_pane(window, cx);
+            return Some(view);
+        }
+
         let Some(tabs) = self.views.tabs(ViewKind::Code) else {
             let id = self.spawn_editor(path, window, cx);
             self.views.open_tab(ViewKind::Code, id);
-            return self.focus_active_pane(window, cx);
+            self.focus_active_pane(window, cx);
+            return self.editor(id);
         };
-        let editors: Vec<(PaneId, Entity<EditorView>)> = tabs
-            .active()
-            .tree
-            .panes()
-            .into_iter()
-            .filter_map(|id| match self.panes.get(&id).map(|pane| &pane.view) {
-                Some(PaneView::Editor(view)) => Some((id, view.clone())),
-                _ => None,
-            })
-            .collect();
+        let reusable = tabs.active().tree.panes().into_iter().find(|id| {
+            matches!(self.panes.get(id).map(|pane| &pane.view),
+                Some(PaneView::Editor(view)) if !view.read(cx).is_modified())
+        });
 
-        let already_open = editors
-            .iter()
-            .find(|(_, view)| view.read(cx).path() == path);
-        let reusable = editors
-            .iter()
-            .find(|(_, view)| !view.read(cx).is_modified());
-
-        let target = match (already_open, reusable) {
-            (Some((id, _)), _) => *id,
-            (None, Some((old_id, _))) => {
-                // Replace the unmodified editor with a new one for `path`.
-                let old_id = *old_id;
-                let new_id = self.spawn_editor(path, window, cx);
-                if let Some(tabs) = self.views.tabs_mut(ViewKind::Code) {
-                    let tab = tabs.active_mut();
+        let new_id = self.spawn_editor(path, window, cx);
+        if let Some(tabs) = self.views.tabs_mut(ViewKind::Code) {
+            let tab = tabs.active_mut();
+            match reusable {
+                // Put the new editor where the old one was.
+                Some(old_id) => {
                     tab.focus(old_id);
                     tab.split_focused(Axis::Horizontal, new_id);
                     tab.remove(old_id);
                 }
-                self.panes.remove(&old_id);
-                new_id
+                None => tab.split_focused(Axis::Horizontal, new_id),
             }
-            (None, None) => {
-                let id = self.spawn_editor(path, window, cx);
-                if let Some(tabs) = self.views.tabs_mut(ViewKind::Code) {
-                    tabs.active_mut().split_focused(Axis::Horizontal, id);
-                }
-                id
-            }
-        };
-        if let Some(tabs) = self.views.tabs_mut(ViewKind::Code) {
-            tabs.active_mut().focus(target);
+            tab.focus(new_id);
+        }
+        if let Some(old_id) = reusable {
+            self.panes.remove(&old_id);
         }
         self.focus_active_pane(window, cx);
+        self.editor(new_id)
+    }
+
+    /// Opens a picked file, at its line if it has one.
+    fn open_target(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.open_file(target.path, window, cx) else {
+            return;
+        };
+        if let Some((line, column)) = target.position {
+            editor.update(cx, |editor, cx| {
+                editor.go_to(Position::new(line, column), cx)
+            });
+        }
+    }
+
+    /// The Code view's editor showing `path`, if any.
+    fn find_editor(&self, path: &Path, cx: &App) -> Option<(PaneId, Entity<EditorView>)> {
+        let tabs = self.views.tabs(ViewKind::Code)?;
+        tabs.all_panes()
+            .into_iter()
+            .find_map(|id| match self.editor(id) {
+                Some(view) if view.read(cx).path() == path => Some((id, view)),
+                _ => None,
+            })
+    }
+
+    /// The editor in pane `id`, if it is one.
+    fn editor(&self, id: PaneId) -> Option<Entity<EditorView>> {
+        match self.panes.get(&id).map(|pane| &pane.view) {
+            Some(PaneView::Editor(view)) => Some(view.clone()),
+            _ => None,
+        }
     }
 
     /// The terminal views of every pane except `id` (broadcast targets).
@@ -383,8 +448,10 @@ impl Workspace {
     }
 
     /// Shows view `kind`. An empty Terminals view gets a fresh terminal,
-    /// so switching to it always lands somewhere you can type.
+    /// so switching to it always lands somewhere you can type. Going from
+    /// Terminals to Code opens the file tree where the terminal is.
     fn show_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.views.active_kind();
         self.views.show(kind);
         if kind == ViewKind::Terminals
             && self.views.tabs(kind).is_none()
@@ -392,7 +459,57 @@ impl Workspace {
         {
             self.views.open_tab(kind, id);
         }
-        self.focus_active_pane(window, cx);
+        let followed_terminal = previous == ViewKind::Terminals
+            && kind == ViewKind::Code
+            && self.follow_terminal_directory(window, cx);
+        if !followed_terminal {
+            self.focus_active_pane(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens the file tree at the folder the Terminals view's focused
+    /// terminal is in, and focuses it there. If the folder is outside the
+    /// tree's project, the tree switches to the folder's own project (its
+    /// git root, or the folder itself).
+    ///
+    /// Returns false (changing nothing) if the folder is unknown or hasn't
+    /// changed since last time, so going back and forth doesn't lose your
+    /// place in the Code view.
+    fn follow_terminal_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let terminal = self
+            .views
+            .tabs(ViewKind::Terminals)
+            .map(|tabs| tabs.active().focused())
+            .and_then(|id| match self.panes.get(&id).map(|pane| &pane.view) {
+                Some(PaneView::Terminal(view)) => Some(view.clone()),
+                _ => None,
+            });
+        let Some(folder) = terminal.and_then(|view| view.read(cx).working_directory()) else {
+            return false;
+        };
+        if self.last_synced_dir.as_ref() == Some(&folder) {
+            return false;
+        }
+        self.last_synced_dir = Some(folder.clone());
+
+        let in_tree = self
+            .file_tree
+            .read(cx)
+            .root()
+            .is_some_and(|root| folder.starts_with(root));
+        if !in_tree {
+            let root = project_root_of(&folder);
+            self.file_tree
+                .update(cx, |tree, cx| tree.set_root(&root, cx));
+            self.project_root = root;
+        }
+        self.file_tree
+            .update(cx, |tree, cx| tree.reveal(&folder, cx));
+        self.file_tree_visible = true;
+        window.focus(&self.file_tree.focus_handle(cx), cx);
+        window.set_window_title(&self.display_path(&folder));
+        true
     }
 
     /// Removes pane `id`. When the last pane of both views goes, the app
@@ -409,6 +526,153 @@ impl Workspace {
             self.views.show(ViewKind::Code);
         }
         self.focus_active_pane(window, cx);
+    }
+
+    // ----- Leader keys ----------------------------------------------------------
+
+    /// Sees every keystroke before key bindings and views do. Collects
+    /// leader sequences (`Space`, then keys) where Space isn't text: in an
+    /// editor in Normal mode, or in the file tree.
+    fn on_keystroke(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        if keystroke.is_modifier_key() {
+            return;
+        }
+        let modifiers = keystroke.modifiers;
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+
+        let Some(sequence) = &mut self.leader else {
+            // Not in a sequence: only Space, where it's free, starts one.
+            let space_is_free = event
+                .context_stack
+                .iter()
+                .any(|context| context.contains("vim_normal") || context.contains("FileTree"));
+            if plain && keystroke.key == "space" && space_is_free && self.picker.is_none() {
+                self.leader = Some(String::new());
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        };
+
+        // In a sequence: every key belongs to it.
+        cx.stop_propagation();
+        let key = if keystroke.key == "space" {
+            Some(' ')
+        } else {
+            keystroke
+                .key_char
+                .as_deref()
+                .and_then(|text| text.chars().next())
+        };
+        let cancel = keystroke.key == "escape" || (modifiers.control && keystroke.key == "g");
+        if cancel {
+            self.leader = None;
+        } else if keystroke.key == "backspace" {
+            // Step back one key; at the start, leave the sequence.
+            if sequence.pop().is_none() {
+                self.leader = None;
+            }
+        } else if let Some(ch) = key.filter(|_| plain) {
+            sequence.push(ch);
+            match leader::lookup(sequence) {
+                Step::Pending => {}
+                Step::Run(binding) => {
+                    self.leader = None;
+                    // Goes to the focused view, then up to the workspace,
+                    // exactly like the action's shortcut would.
+                    window.dispatch_action((binding.action)(), cx);
+                }
+                Step::Unbound => {
+                    log::debug!("SPC {} is not bound", leader::spaced(sequence));
+                    self.leader = None;
+                }
+            }
+        } else {
+            // Any other combination (e.g. Ctrl+X) abandons the sequence.
+            self.leader = None;
+        }
+        cx.notify();
+    }
+
+    // ----- Picker ---------------------------------------------------------------
+
+    /// `SPC p f`: fuzzy-find a file in the project.
+    fn find_file(&mut self, _: &FindFile, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.project_root.clone();
+        let picker = cx.new(|cx| Picker::files(root, cx));
+        self.show_picker_entity(picker, window, cx);
+    }
+
+    /// `SPC /`: search text in every project file.
+    fn search_project(&mut self, _: &SearchProject, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.project_root.clone();
+        let picker = cx.new(|cx| Picker::search(root, cx));
+        self.show_picker_entity(picker, window, cx);
+    }
+
+    /// `SPC b b`: jump to one of the open files.
+    fn switch_buffer(&mut self, _: &SwitchBuffer, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items: Vec<PickerItem> = self
+            .panes
+            .values()
+            .filter_map(|pane| match &pane.view {
+                PaneView::Editor(view) => {
+                    let view = view.read(cx);
+                    Some(PickerItem {
+                        label: view.title(),
+                        detail: String::new(),
+                        target: PickTarget {
+                            path: view.path().to_path_buf(),
+                            position: None,
+                        },
+                    })
+                }
+                PaneView::Terminal(_) => None,
+            })
+            .collect();
+        items.sort_by(|a, b| a.label.cmp(&b.label));
+        let picker = cx.new(|cx| Picker::items(PickerKind::Buffers, items, cx));
+        self.show_picker_entity(picker, window, cx);
+    }
+
+    /// `SPC s s`: search the lines of the focused editor's file.
+    fn search_buffer(&mut self, _: &SearchBuffer, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.views.focused_pane().and_then(|id| self.editor(id)) else {
+            return;
+        };
+        let (path, text) = {
+            let view = view.read(cx);
+            (view.path().to_path_buf(), view.text())
+        };
+        let Some(text) = text else { return };
+        let picker = cx.new(|cx| Picker::lines(path, text, cx));
+        self.show_picker_entity(picker, window, cx);
+    }
+
+    /// Shows `picker` on top of everything and gives it the keyboard.
+    fn show_picker_entity(
+        &mut self,
+        picker: Entity<Picker>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
+            this.picker = None;
+            match event {
+                PickerEvent::Picked(target) => this.open_target(target.clone(), window, cx),
+                PickerEvent::Dismissed => this.focus_active_pane(window, cx),
+            }
+            cx.notify();
+        });
+        window.focus(&picker.focus_handle(cx), cx);
+        self.picker = Some((picker, subscription));
+        cx.notify();
     }
 
     // ----- Action handlers ----------------------------------------------------
@@ -808,6 +1072,52 @@ fn render_divider(axis: Axis) -> AnyElement {
     .into_any_element()
 }
 
+/// Spacemacs' "which-key": a panel at the bottom listing the keys that
+/// can follow the leader keys typed so far.
+fn render_leader_hints(sequence: &str) -> AnyElement {
+    let typed = format!("SPC {}", leader::spaced(sequence));
+    let mut grid = div().flex().flex_wrap().gap_x_6().gap_y_1();
+    for (key, description) in leader::hints(sequence) {
+        let is_group = description.starts_with('+');
+        grid = grid.child(
+            div()
+                .flex()
+                .gap_2()
+                .w(px(220.0))
+                .child(div().text_color(chrome::accent()).child(key.to_string()))
+                .child(
+                    div()
+                        .text_color(if is_group {
+                            chrome::view_active()
+                        } else {
+                            chrome::bar_text()
+                        })
+                        .child(description),
+                ),
+        );
+    }
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .bg(chrome::bar_background())
+        .border_t_1()
+        .border_color(chrome::accent())
+        .text_sm()
+        .child(
+            div()
+                .text_color(chrome::hint_text())
+                .child(format!("{typed}-  (Esc cancels, Backspace goes back)")),
+        )
+        .child(grid)
+        .into_any_element()
+}
+
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Top to bottom: the view bar, then the shown view. The Code view
@@ -840,6 +1150,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_full_screen))
             .on_action(cx.listener(Self::toggle_file_tree))
             .on_action(cx.listener(Self::switch_view))
+            .on_action(cx.listener(Self::find_file))
+            .on_action(cx.listener(Self::search_project))
+            .on_action(cx.listener(Self::switch_buffer))
+            .on_action(cx.listener(Self::search_buffer))
             .child(self.render_view_bar(cx));
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();
@@ -883,6 +1197,24 @@ impl Render for Workspace {
             None => self.render_empty_view(),
         };
         main = main.child(div().flex_1().min_h_0().child(content));
-        root.child(body.child(main))
+        let mut root = root.relative().child(body.child(main));
+
+        // Overlays: the which-key hints at the bottom, the picker on top.
+        if let Some(sequence) = &self.leader {
+            root = root.child(render_leader_hints(sequence));
+        }
+        if let Some((picker, _)) = &self.picker {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(60.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(picker.clone()),
+            );
+        }
+        root
     }
 }

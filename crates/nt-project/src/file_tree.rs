@@ -112,6 +112,32 @@ impl FileTree {
         self.entries.drain(index + 1..end);
     }
 
+    /// Shows `path` (a file or folder inside the project): expands every
+    /// folder on the way to it and returns its row. `None` if it isn't in
+    /// the tree (outside the project, ignored, or deleted).
+    pub fn reveal(&mut self, path: &Path) -> Option<usize> {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        let mut parent: Option<usize> = None;
+        for (depth, part) in relative.components().enumerate() {
+            // Search the parent's children: the rows right after it, one
+            // level deeper (or the top level, for the first part).
+            let start = parent.map_or(0, |index| index + 1);
+            let index = self.entries[start..]
+                .iter()
+                .take_while(|row| row.depth >= depth)
+                .position(|row| {
+                    row.depth == depth && row.name == part.as_os_str().to_string_lossy()
+                })
+                .map(|offset| start + offset)?;
+            // Folders on the way (not the target itself) get expanded.
+            if has_more_parts(relative, depth) {
+                self.expand(index).ok()?;
+            }
+            parent = Some(index);
+        }
+        parent
+    }
+
     /// The row of the folder containing row `index`, if it isn't top-level.
     pub fn parent_index(&self, index: usize) -> Option<usize> {
         let depth = self.entries.get(index)?.depth;
@@ -122,6 +148,11 @@ impl FileTree {
             .iter()
             .rposition(|row| row.depth == depth - 1)
     }
+}
+
+/// True if component `depth` of `path` isn't its last one.
+fn has_more_parts(path: &Path, depth: usize) -> bool {
+    depth + 1 < path.components().count()
 }
 
 /// Lists one folder (not recursively), skipping ignored files, sorted with
@@ -199,6 +230,34 @@ mod tests {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect()
+    }
+
+    #[test]
+    fn reveal_expands_the_folders_on_the_way() {
+        let dir = sample_project();
+        let mut tree = FileTree::open(dir.path()).unwrap();
+        let row = tree.reveal(&dir.path().join("src/util/mod.rs")).unwrap();
+        assert_eq!(tree.entries()[row].name, "mod.rs");
+        assert_eq!(
+            names(&tree),
+            vec![
+                "src",
+                "util",
+                "mod.rs",
+                "main.rs",
+                ".gitignore",
+                "README.md"
+            ]
+        );
+        // A folder itself is selected but not expanded.
+        let mut tree = FileTree::open(dir.path()).unwrap();
+        let row = tree.reveal(&dir.path().join("src")).unwrap();
+        assert_eq!((row, tree.entries()[row].expanded), (0, false));
+        // Outside the project, or ignored: not found.
+        assert_eq!(tree.reveal(Path::new("/")), None);
+        assert_eq!(tree.reveal(&dir.path().join("target")), None);
+        // The root itself has no row.
+        assert_eq!(tree.reveal(dir.path()), None);
     }
 
     #[test]

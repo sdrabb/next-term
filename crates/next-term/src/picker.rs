@@ -1,0 +1,526 @@
+//! A popup that lists things to jump to, filtered as you type (like
+//! Spacemacs' Helm/Ivy or VS Code's quick open).
+//!
+//! One view serves every list; only where the items come from differs
+//! ([`PickerKind`]):
+//! - **Files** (`SPC p f`): every file in the project, fuzzy-matched;
+//! - **Buffers** (`SPC b b`): the open files, fuzzy-matched;
+//! - **Lines** (`SPC s s`): lines of the current file matching a search;
+//! - **Search** (`SPC /`): lines of every project file matching a search.
+//!
+//! Filtering and searching run on background threads, so the list stays
+//! responsive on large projects; results of outdated queries are dropped.
+//!
+//! Keys: type to filter, Up/Down or Ctrl+N/Ctrl+P (also Ctrl+J/Ctrl+K) to
+//! move, Enter to open, Escape to close, Ctrl+U to clear the query.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Task, UniformListScrollHandle,
+    Window, div, px, uniform_list,
+};
+use nt_project::{build_query, fuzzy_filter, list_files, search_project};
+
+use crate::chrome;
+use crate::syntax_theme;
+
+/// Most files the finder lists (protects against enormous trees).
+const MAX_FILES: usize = 1_000_000;
+/// Most rows shown at once in the list.
+const MAX_RESULTS: usize = 500;
+/// Most matching lines a project search collects.
+const MAX_SEARCH_MATCHES: usize = 2_000;
+/// Height of one row, and how many rows the popup shows.
+const ROW_HEIGHT: f32 = 22.0;
+const VISIBLE_ROWS: usize = 16;
+
+/// Which list the picker shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKind {
+    Files,
+    Buffers,
+    Lines,
+    Search,
+}
+
+impl PickerKind {
+    fn title(self) -> &'static str {
+        match self {
+            PickerKind::Files => "Find file",
+            PickerKind::Buffers => "Open files",
+            PickerKind::Lines => "Search in file",
+            PickerKind::Search => "Search in project",
+        }
+    }
+
+    /// Files and buffers are fuzzy-matched; the others are text searches.
+    fn is_fuzzy(self) -> bool {
+        matches!(self, PickerKind::Files | PickerKind::Buffers)
+    }
+}
+
+/// Where choosing an item goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickTarget {
+    /// The file to open.
+    pub path: PathBuf,
+    /// Line and column (from 0) to put the cursor on, if any.
+    pub position: Option<(usize, usize)>,
+}
+
+/// What the picker tells its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerEvent {
+    /// The user chose this.
+    Picked(PickTarget),
+    /// The user closed the picker without choosing.
+    Dismissed,
+}
+
+/// Something that can be listed.
+#[derive(Debug, Clone)]
+pub struct PickerItem {
+    /// The main text (matched against the query, highlighted).
+    pub label: String,
+    /// Faint text shown before the label (e.g. `path:line`).
+    pub detail: String,
+    pub target: PickTarget,
+}
+
+/// A listed item with the char positions in its label to highlight.
+#[derive(Debug, Clone)]
+struct Row {
+    item: PickerItem,
+    highlights: Vec<usize>,
+}
+
+/// The picker popup.
+pub struct Picker {
+    kind: PickerKind,
+    query: String,
+    /// For fuzzy kinds: everything that can be listed.
+    candidates: Arc<Vec<PickerItem>>,
+    /// For Lines: the text searched.
+    text: Arc<String>,
+    /// For Search: the project folder.
+    root: PathBuf,
+    /// What's listed now.
+    rows: Vec<Row>,
+    /// More matched than are listed.
+    truncated: bool,
+    /// Still listing files or searching.
+    busy: bool,
+    selected: usize,
+    /// Bumped on every query change; results for older queries are dropped.
+    generation: u64,
+    /// Tells the running project search to stop (a newer query replaced it).
+    cancel_search: Arc<AtomicBool>,
+    /// Background work in progress (dropping it detaches nothing: it's
+    /// cancelled through `cancel_search` or simply ignored).
+    _work: Option<Task<()>>,
+    focus_handle: FocusHandle,
+    scroll: UniformListScrollHandle,
+}
+
+impl EventEmitter<PickerEvent> for Picker {}
+
+impl Focusable for Picker {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Picker {
+    fn empty(kind: PickerKind, cx: &mut Context<Self>) -> Self {
+        Self {
+            kind,
+            query: String::new(),
+            candidates: Arc::new(Vec::new()),
+            text: Arc::new(String::new()),
+            root: PathBuf::new(),
+            rows: Vec::new(),
+            truncated: false,
+            busy: false,
+            selected: 0,
+            generation: 0,
+            cancel_search: Arc::new(AtomicBool::new(false)),
+            _work: None,
+            focus_handle: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    /// The file finder for the project in `root`.
+    pub fn files(root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut picker = Self::empty(PickerKind::Files, cx);
+        picker.busy = true;
+        let listing = cx.background_executor().spawn({
+            let root = root.clone();
+            async move {
+                list_files(&root, MAX_FILES)
+                    .into_iter()
+                    .map(|relative| PickerItem {
+                        target: PickTarget {
+                            path: root.join(&relative),
+                            position: None,
+                        },
+                        label: relative,
+                        detail: String::new(),
+                    })
+                    .collect::<Vec<_>>()
+            }
+        });
+        picker._work = Some(cx.spawn(async move |this, cx| {
+            let items = listing.await;
+            let _ = this.update(cx, |picker, cx| {
+                picker.candidates = Arc::new(items);
+                picker.busy = false;
+                picker.refresh(cx);
+            });
+        }));
+        picker.root = root;
+        picker
+    }
+
+    /// A fuzzy list of fixed items (e.g. the open files).
+    pub fn items(kind: PickerKind, items: Vec<PickerItem>, cx: &mut Context<Self>) -> Self {
+        let mut picker = Self::empty(kind, cx);
+        picker.candidates = Arc::new(items);
+        picker.refresh(cx);
+        picker
+    }
+
+    /// Search in the lines of one file.
+    pub fn lines(path: PathBuf, text: String, cx: &mut Context<Self>) -> Self {
+        let mut picker = Self::empty(PickerKind::Lines, cx);
+        picker.root = path;
+        picker.text = Arc::new(text);
+        picker
+    }
+
+    /// Search in every file of the project in `root`.
+    pub fn search(root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut picker = Self::empty(PickerKind::Search, cx);
+        picker.root = root;
+        picker
+    }
+
+    // ----- Filtering ------------------------------------------------------------
+
+    /// Re-runs the filter or search for the current query.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        // Stop a project search for an older query.
+        self.cancel_search.store(true, Ordering::Relaxed);
+        self.cancel_search = Arc::new(AtomicBool::new(false));
+
+        let query = self.query.clone();
+        let kind = self.kind;
+        let work = match kind {
+            PickerKind::Files | PickerKind::Buffers => {
+                let candidates = self.candidates.clone();
+                cx.background_executor().spawn(async move {
+                    let labels: Vec<&str> =
+                        candidates.iter().map(|item| item.label.as_str()).collect();
+                    let matches = fuzzy_filter(&query, &labels, MAX_RESULTS + 1, true);
+                    let truncated = matches.len() > MAX_RESULTS;
+                    let rows = matches
+                        .into_iter()
+                        .take(MAX_RESULTS)
+                        .map(|found| Row {
+                            item: candidates[found.index].clone(),
+                            highlights: found.positions,
+                        })
+                        .collect();
+                    (rows, truncated)
+                })
+            }
+            PickerKind::Lines => {
+                let text = self.text.clone();
+                let path = self.root.clone();
+                cx.background_executor().spawn(async move {
+                    let Some(regex) = build_query(&query) else {
+                        return (Vec::new(), false);
+                    };
+                    let mut rows = Vec::new();
+                    let mut truncated = false;
+                    for (line, content) in text.lines().enumerate() {
+                        let ranges: Vec<_> = regex.find_iter(content).map(|m| m.range()).collect();
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        if rows.len() == MAX_RESULTS {
+                            truncated = true;
+                            break;
+                        }
+                        let column = content[..ranges[0].start].chars().count();
+                        rows.push(text_row(
+                            content,
+                            &ranges,
+                            format!("{:>5}  ", line + 1),
+                            PickTarget {
+                                path: path.clone(),
+                                position: Some((line, column)),
+                            },
+                        ));
+                    }
+                    (rows, truncated)
+                })
+            }
+            PickerKind::Search => {
+                let root = self.root.clone();
+                let cancel = self.cancel_search.clone();
+                self.busy = !query.is_empty();
+                cx.background_executor().spawn(async move {
+                    let Some(regex) = build_query(&query) else {
+                        return (Vec::new(), false);
+                    };
+                    let results = search_project(&root, &regex, MAX_SEARCH_MATCHES, &cancel);
+                    let rows = results
+                        .matches
+                        .iter()
+                        .map(|found| {
+                            let column = found.text[..found.ranges[0].start].chars().count();
+                            text_row(
+                                &found.text,
+                                &found.ranges,
+                                format!("{}:{}  ", found.path, found.line + 1),
+                                PickTarget {
+                                    path: root.join(&found.path),
+                                    position: Some((found.line, column)),
+                                },
+                            )
+                        })
+                        .collect();
+                    (rows, results.truncated)
+                })
+            }
+        };
+
+        self._work = Some(cx.spawn(async move |this, cx| {
+            let (rows, truncated) = work.await;
+            let _ = this.update(cx, |picker, cx| {
+                if picker.generation != generation {
+                    return; // A newer query is on its way.
+                }
+                picker.rows = rows;
+                picker.truncated = truncated;
+                picker.busy = false;
+                picker.selected = 0;
+                picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    // ----- Input ----------------------------------------------------------------
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.platform {
+            return; // App shortcuts (Cmd+...) keep working.
+        }
+        let key = keystroke.key.as_str();
+        match (modifiers.control, key) {
+            (_, "escape") | (true, "g") => cx.emit(PickerEvent::Dismissed),
+            (_, "enter") => self.pick(self.selected, cx),
+            (_, "down") | (true, "n") | (true, "j") => self.move_selection(1, cx),
+            (_, "up") | (true, "p") | (true, "k") => self.move_selection(-1, cx),
+            (_, "pagedown") => self.move_selection(VISIBLE_ROWS as isize, cx),
+            (_, "pageup") => self.move_selection(-(VISIBLE_ROWS as isize), cx),
+            (true, "u") => {
+                self.query.clear();
+                self.refresh(cx);
+            }
+            (_, "backspace") => {
+                if self.query.pop().is_some() {
+                    self.refresh(cx);
+                }
+            }
+            (false, _) => {
+                let Some(text) = keystroke.key_char.as_deref() else {
+                    return;
+                };
+                self.query.push_str(text);
+                self.refresh(cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() as isize - 1;
+        self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn pick(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.get(index) {
+            cx.emit(PickerEvent::Picked(row.item.target.clone()));
+        }
+    }
+
+    // ----- Rendering ------------------------------------------------------------
+
+    fn render_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        range
+            .filter_map(|index| self.rows.get(index).map(|row| (index, row)))
+            .map(|(index, row)| {
+                let is_selected = index == self.selected;
+                let label = highlighted(&row.item.label, &row.highlights);
+                div()
+                    .id(("picker-row", index))
+                    .flex()
+                    .items_center()
+                    .h(px(ROW_HEIGHT))
+                    .px_3()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .when(is_selected, |row| row.bg(chrome::divider()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(chrome::hint_text())
+                            .child(row.item.detail.clone()),
+                    )
+                    .child(div().text_color(syntax_theme::text()).child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx)))
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
+
+impl Render for Picker {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = if self.busy {
+            "…".to_string()
+        } else if self.truncated {
+            format!("{}+", self.rows.len())
+        } else {
+            self.rows.len().to_string()
+        };
+        let hint = match (self.kind.is_fuzzy(), self.query.is_empty()) {
+            (false, true) => "type to search (regex; lowercase ignores case)",
+            _ => "",
+        };
+
+        div()
+            .key_context("Picker")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .flex()
+            .flex_col()
+            .w(px(760.0))
+            .max_w_full()
+            .bg(chrome::bar_background())
+            .border_1()
+            .border_color(chrome::accent())
+            .rounded_md()
+            .shadow_lg()
+            .overflow_hidden()
+            .text_sm()
+            // Header: title and count.
+            .child(
+                div()
+                    .flex()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(chrome::hint_text())
+                    .child(div().flex_1().child(self.kind.title()))
+                    .child(status),
+            )
+            // The query, with a cursor bar after it.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .h(px(28.0))
+                    .border_b_1()
+                    .border_color(chrome::divider())
+                    .text_color(syntax_theme::text())
+                    .child(div().text_color(chrome::accent()).child("› "))
+                    .child(self.query.clone())
+                    .child(div().w(px(2.0)).h(px(16.0)).bg(syntax_theme::cursor()))
+                    .child(div().pl_3().text_color(chrome::hint_text()).child(hint)),
+            )
+            .child(
+                uniform_list(
+                    "picker-rows",
+                    self.rows.len(),
+                    cx.processor(Self::render_rows),
+                )
+                .track_scroll(&self.scroll)
+                .h(px(ROW_HEIGHT * VISIBLE_ROWS as f32)),
+            )
+    }
+}
+
+/// A row for a matching line: leading indentation removed (so results
+/// line up), match ranges turned into char positions for highlighting.
+fn text_row(
+    content: &str,
+    ranges: &[std::ops::Range<usize>],
+    detail: String,
+    target: PickTarget,
+) -> Row {
+    let trimmed = content.trim_start();
+    let offset = content.len() - trimmed.len();
+    let mut highlights = Vec::new();
+    for range in ranges {
+        let start = range.start.saturating_sub(offset);
+        let end = range.end.saturating_sub(offset);
+        let first_char = trimmed[..start.min(trimmed.len())].chars().count();
+        let count = trimmed[start.min(trimmed.len())..end.min(trimmed.len())]
+            .chars()
+            .count();
+        highlights.extend(first_char..first_char + count);
+    }
+    Row {
+        item: PickerItem {
+            label: trimmed.to_string(),
+            detail,
+            target,
+        },
+        highlights,
+    }
+}
+
+/// `text` with the chars at `positions` drawn in the accent colour.
+fn highlighted(text: &str, positions: &[usize]) -> StyledText {
+    let style = HighlightStyle {
+        color: Some(chrome::accent().into()),
+        ..HighlightStyle::default()
+    };
+    let mut ranges = Vec::new();
+    let mut wanted = positions.iter().peekable();
+    for (char_index, (byte, ch)) in text.char_indices().enumerate() {
+        while wanted.next_if(|&&p| p < char_index).is_some() {}
+        if wanted.next_if(|&&p| p == char_index).is_some() {
+            ranges.push((byte..byte + ch.len_utf8(), style));
+        }
+    }
+    StyledText::new(text.to_string()).with_highlights(ranges)
+}

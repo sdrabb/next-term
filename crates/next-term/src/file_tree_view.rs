@@ -77,6 +77,34 @@ impl FileTreeView {
         }
     }
 
+    /// The project folder shown, if it could be read.
+    pub fn root(&self) -> Option<&Path> {
+        self.tree.as_ref().map(|tree| tree.root())
+    }
+
+    /// Shows a different folder (e.g. the project a terminal moved to).
+    pub fn set_root(&mut self, root: &Path, cx: &mut Context<Self>) {
+        match FileTree::open(root) {
+            Ok(tree) => {
+                self.tree = Some(tree);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+        self.selected = 0;
+        cx.notify();
+    }
+
+    /// Expands the folders down to `path` and selects it. Returns false if
+    /// it isn't in the tree (outside the project, or ignored).
+    pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(row) = self.tree.as_mut().and_then(|tree| tree.reveal(path)) else {
+            return false;
+        };
+        self.select(row, cx);
+        true
+    }
+
     /// Number of visible rows.
     fn row_count(&self) -> usize {
         self.tree.as_ref().map_or(0, |tree| tree.entries().len())

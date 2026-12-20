@@ -18,7 +18,7 @@
 //! other terminals.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -152,6 +152,11 @@ impl TerminalView {
     /// coming from another pane.
     pub fn write_input(&self, bytes: Vec<u8>) {
         self.terminal.write(bytes);
+    }
+
+    /// The folder the terminal is in (follows `cd`), if the system says.
+    pub fn working_directory(&self) -> Option<PathBuf> {
+        self.terminal.working_directory()
     }
 
     /// Pastes text into the program. Used for broadcast pastes.

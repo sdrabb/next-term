@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 ignore.workspace = true
+nucleo-matcher = "0.3"
+regex = "1"
 
 [dev-dependencies]
 tempfile.workspace = true

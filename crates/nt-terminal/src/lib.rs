@@ -15,9 +15,11 @@
 //! - [`snapshot`]: a plain copy of the visible screen, ready to draw.
 //! - [`colors`]: the colour theme and how terminal colours map to RGB.
 //! - [`input`]: turn keystrokes into the bytes a terminal program expects.
+//! - [`process`]: which folder the program in a terminal is in.
 
 pub mod colors;
 pub mod input;
+pub mod process;
 pub mod snapshot;
 pub mod terminal;
 

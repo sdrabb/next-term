@@ -48,7 +48,11 @@ actions!(
         BroadcastAll,
         BroadcastOff,
         ToggleFileTree,
-        SwitchView, // F8: Terminals <-> Code
+        SwitchView,    // F8: Terminals <-> Code
+        FindFile,      // fuzzy file finder (SPC p f)
+        SearchProject, // search text in the project (SPC /)
+        SwitchBuffer,  // list of open files (SPC b b)
+        SearchBuffer,  // search lines of the current file (SPC s s)
     ]
 );
 
@@ -67,7 +71,7 @@ actions!(
 
 // Commands in the editor. (Most editing is Vim keys, handled by the
 // editor itself; these are the shortcuts that also work outside Vim.)
-actions!(editor, [Save, ToggleDiff]);
+actions!(editor, [Save, ToggleDiff, ToggleWhitespace]);
 
 // Commands handled by the focused terminal pane.
 actions!(
@@ -165,6 +169,9 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, workspace),
             KeyBinding::new("cmd-b", ToggleFileTree, workspace),
             KeyBinding::new("cmd-s", Save, editor),
+            // VS Code's finder and project search.
+            KeyBinding::new("cmd-p", FindFile, workspace),
+            KeyBinding::new("cmd-shift-f", SearchProject, workspace),
             KeyBinding::new("cmd-c", Copy, editor),
             KeyBinding::new("cmd-v", Paste, editor),
         ]);

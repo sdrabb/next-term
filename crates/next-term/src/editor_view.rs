@@ -6,8 +6,9 @@
 //! - **Loading**: the file and its last committed version (`git show
 //!   HEAD:<file>`) are read on a background thread.
 //! - **Keys** are translated into `nt_editor::KeyPress`es; the editor does
-//!   the rest. `Space` in Normal mode starts a Spacemacs-style *leader*
-//!   sequence (see [`LEADER_BINDINGS`]).
+//!   the rest. (`Space` in Normal mode starts a Spacemacs-style leader
+//!   sequence; the workspace handles those, see `leader.rs`. This view
+//!   tells it when Space is free through its key context, `vim_normal`.)
 //! - **Highlighting** and **git markers** are recomputed on a background
 //!   thread after each change, so typing never waits for them.
 //! - **Drawing** builds only the visible lines (`uniform_list`), so huge
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    InteractiveElement as _, IntoElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, Rgba, ScrollStrategy, Styled as _, StyledText, Task,
     UniformListScrollHandle, Window, canvas, div, point, px, uniform_list,
 };
@@ -33,21 +34,11 @@ use nt_editor::{
 };
 use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 
-use crate::actions::{Copy, Paste, Save, ToggleDiff};
+use crate::actions::{Copy, Paste, Save, ToggleDiff, ToggleWhitespace};
 use crate::chrome;
 use crate::editor_line::{DisplayLine, layout_line};
 use crate::font::{CellMetrics, FontSettings};
 use crate::syntax_theme;
-
-/// Spacemacs-style commands after `Space` in Normal mode: (keys, description).
-/// Shown as hints in the status line while a sequence is being typed.
-const LEADER_BINDINGS: &[(&str, &str)] = &[
-    ("fs", "save file"),
-    ("ft", "toggle file tree"),
-    ("gd", "toggle diff against HEAD"),
-    ("tw", "toggle whitespace marks"),
-    ("wd", "close this pane"),
-];
 
 /// What an editor pane asks its owner (the workspace) to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,10 +47,8 @@ pub enum EditorViewEvent {
     Focused,
     /// The title changed (e.g. the "modified" mark appeared).
     TitleChanged,
-    /// Close this pane (`:q`, `SPC w d`, ...).
+    /// Close this pane (`:q`, `:wq`, ...).
     Close,
-    /// Show/hide the file tree (`SPC f t`).
-    ToggleFileTree,
 }
 
 /// An editor pane.
@@ -97,8 +86,9 @@ pub struct EditorView {
     diff_view: Option<Vec<DiffRow>>,
     /// Draw spaces and tabs as faint `·` / `→` marks.
     show_whitespace: bool,
-    /// Keys typed after `Space`, while a leader sequence is in progress.
-    leader: Option<String>,
+    /// Where to put the cursor once the file has loaded (when opened at a
+    /// line, e.g. from a search result).
+    pending_cursor: Option<Position>,
     /// A message from this view (not the editor) for the status line,
     /// cleared by the next key.
     transient_message: Option<String>,
@@ -152,7 +142,7 @@ impl EditorView {
             changes_task: None,
             diff_view: None,
             show_whitespace,
-            leader: None,
+            pending_cursor: None,
             transient_message: None,
             close_warned: false,
             was_modified: false,
@@ -184,6 +174,40 @@ impl EditorView {
             .is_some_and(|editor| editor.buffer().is_modified())
     }
 
+    /// The whole text, if loaded (for searching in it).
+    pub fn text(&self) -> Option<String> {
+        self.editor.as_ref().map(|editor| editor.buffer().to_text())
+    }
+
+    /// Moves the cursor to `position` and scrolls it to the middle of the
+    /// view. If the file is still loading, this happens once it's loaded.
+    pub fn go_to(&mut self, position: Position, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
+            self.pending_cursor = Some(position);
+            return;
+        };
+        self.diff_view = None;
+        editor.set_cursor(position);
+        let line = editor.cursor().line;
+        self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    /// The key context: `Editor`, plus `vim_normal` while Space is free for
+    /// leader keys (Normal mode, nothing half typed).
+    fn key_context(&self) -> KeyContext {
+        let mut context = KeyContext::default();
+        context.add("Editor");
+        let space_is_free = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.mode() == Mode::Normal && !editor.is_awaiting_key());
+        if space_is_free {
+            context.add("vim_normal");
+        }
+        context
+    }
+
     /// Asks to close the pane. With unsaved changes the first request only
     /// shows a warning; asking again confirms. Returns whether to close.
     pub fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -211,7 +235,12 @@ impl EditorView {
             let (buffer, base) = read.await;
             let _ = this.update(cx, |view, cx| {
                 match buffer {
-                    Ok(buffer) => view.editor = Some(Editor::new(buffer)),
+                    Ok(buffer) => {
+                        view.editor = Some(Editor::new(buffer));
+                        if let Some(position) = view.pending_cursor.take() {
+                            view.go_to(position, cx);
+                        }
+                    }
                     Err(error) => view.load_error = Some(format!("{error:#}")),
                 }
                 view.git_base = base.map(Arc::new);
@@ -305,11 +334,6 @@ impl EditorView {
             return;
         }
 
-        if self.handle_leader(press, cx) {
-            cx.stop_propagation();
-            return;
-        }
-
         let Some(editor) = &mut self.editor else {
             return;
         };
@@ -320,63 +344,6 @@ impl EditorView {
         if editor.handle_key(press) {
             cx.stop_propagation();
             self.after_edit(cx);
-        }
-    }
-
-    /// Handles `Space` sequences in Normal mode. Returns true if the key
-    /// was part of one.
-    fn handle_leader(&mut self, press: KeyPress, cx: &mut Context<Self>) -> bool {
-        let in_normal_mode = self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.mode() == Mode::Normal);
-
-        let Some(sequence) = &mut self.leader else {
-            if in_normal_mode && press == KeyPress::plain(Key::Char(' ')) {
-                self.leader = Some(String::new());
-                cx.notify();
-                return true;
-            }
-            return false;
-        };
-
-        let Key::Char(ch) = press.key else {
-            // Escape (or any special key) cancels the sequence.
-            self.leader = None;
-            cx.notify();
-            return true;
-        };
-        sequence.push(ch);
-        let sequence = sequence.clone();
-
-        if LEADER_BINDINGS.iter().any(|(keys, _)| *keys == sequence) {
-            self.leader = None;
-            self.run_leader(&sequence, cx);
-        } else if !LEADER_BINDINGS
-            .iter()
-            .any(|(keys, _)| keys.starts_with(&sequence))
-        {
-            self.leader = None;
-            self.set_message(format!("SPC {} is not bound", spaced(&sequence)), cx);
-        }
-        cx.notify();
-        true
-    }
-
-    /// Runs a complete leader sequence.
-    fn run_leader(&mut self, sequence: &str, cx: &mut Context<Self>) {
-        match sequence {
-            "fs" => self.save_file(cx),
-            "ft" => cx.emit(EditorViewEvent::ToggleFileTree),
-            "gd" => self.toggle_diff_view(cx),
-            "tw" => {
-                self.show_whitespace = !self.show_whitespace;
-                let state = if self.show_whitespace { "on" } else { "off" };
-                self.set_message(format!("Whitespace marks {state}"), cx);
-            }
-            // Close, unless there are unsaved changes (then just warn).
-            "wd" if self.request_close(cx) => cx.emit(EditorViewEvent::Close),
-            _ => {}
         }
     }
 
@@ -459,7 +426,6 @@ impl EditorView {
         };
         let layout = layout_line(&editor.buffer().line(line), &[], None, None, false);
         editor.set_cursor(Position::new(line, layout.index_at(display_column)));
-        self.leader = None;
         cx.notify();
     }
 
@@ -471,6 +437,12 @@ impl EditorView {
 
     fn toggle_diff(&mut self, _: &ToggleDiff, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_diff_view(cx);
+    }
+
+    fn toggle_whitespace(&mut self, _: &ToggleWhitespace, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_whitespace = !self.show_whitespace;
+        let state = if self.show_whitespace { "on" } else { "off" };
+        self.set_message(format!("Whitespace marks {state}"), cx);
     }
 
     /// Copy: in Visual mode, yanks the selection (which also goes to the
@@ -717,8 +689,6 @@ impl EditorView {
         // Middle: command line, leader hints, a message, or nothing.
         let middle = if let Some((prompt, text)) = editor.command_line() {
             format!("{prompt}{text}")
-        } else if let Some(sequence) = &self.leader {
-            leader_hint(sequence)
         } else if self.diff_view.is_some() {
             "Diff against HEAD (Esc or q to close)".to_string()
         } else if let Some(message) = self.transient_message.as_deref().or(editor.message()) {
@@ -746,7 +716,7 @@ impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let origin = self.origin.clone();
         let mut root = div()
-            .key_context("Editor")
+            .key_context(self.key_context())
             .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
@@ -759,6 +729,7 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::toggle_whitespace))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste));
 
@@ -879,24 +850,4 @@ fn mode_color(mode: Mode) -> Rgba {
         Mode::Visual | Mode::VisualLine => syntax_theme::color(nt_syntax::HighlightKind::Keyword),
         Mode::CommandLine(_) => syntax_theme::color(nt_syntax::HighlightKind::Number),
     }
-}
-
-/// "fs" -> "f s", for messages.
-fn spaced(sequence: &str) -> String {
-    sequence
-        .chars()
-        .map(String::from)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// The which-key style hint for a partly typed leader sequence: the keys
-/// that can come next and what they do.
-fn leader_hint(sequence: &str) -> String {
-    let options: Vec<String> = LEADER_BINDINGS
-        .iter()
-        .filter(|(keys, _)| keys.starts_with(sequence))
-        .map(|(keys, description)| format!("{} {description}", spaced(&keys[sequence.len()..])))
-        .collect();
-    format!("SPC {} → {}", spaced(sequence), options.join(" · "))
 }

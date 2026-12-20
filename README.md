@@ -33,6 +33,35 @@ The window has two views, each with its own tabs and splits:
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
 
+The Code view follows your terminal: `cd` somewhere, press F8, and the file
+tree opens at that folder. A folder outside the current project switches
+the tree (and the finder and search) to that folder's git repository.
+
+## Leader keys (Spacemacs style)
+
+Press `Space` in an editor (Normal mode) or in the file tree, then a
+sequence. A panel at the bottom shows which keys can come next.
+
+| Keys | Does |
+|---|---|
+| `SPC p f` / `SPC f f` | Find a file in the project (fuzzy) — also Cmd+P |
+| `SPC /` / `SPC s p` | Search text in the project (regex, smart case) — also Cmd+Shift+F |
+| `SPC s s` | Search lines in the current file |
+| `SPC b b` | Jump to an open file |
+| `SPC b d` | Close the file |
+| `SPC f s` | Save |
+| `SPC f t` | Show/hide the file tree |
+| `SPC g d` | Diff against the last commit |
+| `SPC t w` | Show/hide whitespace marks |
+| `SPC w /` / `SPC w -` | Split right / below (with a terminal) |
+| `SPC w h j k l` / `SPC w w` | Move to the pane left/down/up/right / next |
+| `SPC w d` / `SPC w m` | Close / maximise the pane |
+| `SPC '` | Switch to the Terminals view |
+| `SPC q q` | Quit |
+
+In the finder: type to filter, Up/Down (or Ctrl+N/Ctrl+P) to move, Enter
+opens (at the matching line for searches), Escape closes.
+
 ## Shortcuts
 
 Terminator's defaults, on macOS and Linux alike.
@@ -74,7 +103,6 @@ Normal mode:
 | Commands | `:w`, `:q`, `:q!`, `:wq`, `:x`, `:<line>` |
 | Save | Ctrl+S (Cmd+S on macOS), `SPC f s` |
 | Diff against the last commit | Ctrl+Shift+D or `SPC g d` (Esc closes) |
-| Other leader keys | `SPC f t` file tree, `SPC t w` whitespace marks, `SPC w d` close pane |
 
 The gutter marks lines changed since the last git commit: green for added,
 blue for modified, red where lines were deleted. Spaces and tabs show as

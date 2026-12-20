@@ -281,6 +281,13 @@ impl Editor {
         })
     }
 
+    /// True while a command is half typed (a count, an operator like `d`,
+    /// or a key like `r` waiting for its character). The next key belongs
+    /// to that command, so the app shouldn't take it (e.g. as a leader key).
+    pub fn is_awaiting_key(&self) -> bool {
+        self.count.is_some() || self.operator.is_some() || self.prefix.is_some()
+    }
+
     /// Short mode name for the status line.
     pub fn mode_name(&self) -> &'static str {
         match self.mode {

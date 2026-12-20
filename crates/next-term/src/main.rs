@@ -20,6 +20,8 @@
 //! - [`editor_view`]: a pane editing a file (Vim keys, highlighting, git diff).
 //! - [`editor_line`]: lays out one editor line (tabs, colours, cursor).
 //! - [`syntax_theme`]: colours for syntax highlighting and diffs.
+//! - [`leader`]: Spacemacs-style `Space` key sequences and their commands.
+//! - [`picker`]: the find-file / search popup.
 
 mod actions;
 mod chrome;
@@ -27,6 +29,8 @@ mod editor_line;
 mod editor_view;
 mod file_tree_view;
 mod font;
+mod leader;
+mod picker;
 mod syntax_theme;
 mod terminal_paint;
 mod terminal_view;

@@ -23,6 +23,7 @@
 //! background thread, so the UI doesn't have to be involved.
 
 use std::borrow::Cow;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
@@ -40,6 +41,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use crate::colors::{Rgb, Theme};
 use crate::input::KeyModes;
+use crate::process;
 use crate::snapshot::Snapshot;
 
 /// Something that happened in a terminal that the UI may want to react to.
@@ -164,6 +166,11 @@ pub struct Terminal {
     size: Arc<Mutex<TerminalSize>>,
     /// Colours used to resolve the screen into a [`Snapshot`].
     theme: Theme,
+    /// A second handle on the PTY's master side, to ask which process
+    /// runs in the foreground (see [`Self::working_directory`]).
+    pty_file: Option<File>,
+    /// The process id of the shell (or program) we started.
+    shell_pid: u32,
 }
 
 impl Terminal {
@@ -207,6 +214,10 @@ impl Terminal {
         // the WINDOWID environment variable for X11 programs. We have none.
         let pty = tty::new(&pty_options, options.size.to_window_size(), 0)
             .context("starting the shell in a pseudo-terminal")?;
+        let shell_pid = pty.child().id();
+        // Duplicating the descriptor doesn't keep the session alive: the
+        // shell still ends when the I/O loop stops (it signals the shell).
+        let pty_file = pty.file().try_clone().ok();
 
         let event_loop = EventLoop::new(term.clone(), proxy, pty, false, false)
             .context("creating the terminal I/O loop")?;
@@ -220,8 +231,20 @@ impl Terminal {
             pty: pty_sender,
             size,
             theme: options.theme,
+            pty_file,
+            shell_pid,
         };
         Ok((terminal, event_rx))
+    }
+
+    /// The folder the terminal is in: the current directory of the program
+    /// in the foreground (e.g. after `cd`), or of the shell. `None` if the
+    /// system won't say.
+    pub fn working_directory(&self) -> Option<PathBuf> {
+        match &self.pty_file {
+            Some(file) => process::foreground_working_directory(file, self.shell_pid),
+            None => process::working_directory_of(self.shell_pid as libc::pid_t),
+        }
     }
 
     /// Sends bytes to the program, as if typed. Also jumps back to the
@@ -518,6 +541,14 @@ mod tests {
     fn program_output_appears_on_screen() {
         let (terminal, _events) = spawn_script("printf hello; sleep 1");
         assert!(wait_until(|| screen_rows(&terminal)[0] == "hello"));
+    }
+
+    #[test]
+    fn working_directory_follows_cd() {
+        let (terminal, _events) = spawn_script("cd / && sleep 2");
+        assert!(wait_until(
+            || terminal.working_directory() == Some(PathBuf::from("/"))
+        ));
     }
 
     #[test]
