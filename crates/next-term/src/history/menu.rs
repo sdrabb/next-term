@@ -21,6 +21,8 @@ pub(super) enum Op {
     Copy(String, &'static str),
     CopySelection,
     OpenFile(PathBuf),
+    /// Open this page in the browser (what it is, its address).
+    OpenPage(String, String),
     /// Show only this path's history (relative to the repository).
     FileHistory(String),
     /// Set the filter line to this.
@@ -83,8 +85,9 @@ pub(super) struct Prompt {
     pub op: Op,
 }
 
-/// The menu for a commit. `branch` is the branch checked out.
-pub(super) fn commit_menu(commit: &Commit, branch: &str) -> Vec<MenuItem> {
+/// The menu for a commit. `branch` is the branch checked out;
+/// `pull_request` is the one it merged, if any (number, web page).
+pub(super) fn commit_menu(commit: &Commit, branch: &str, pull_request: Option<(u64, String)>) -> Vec<MenuItem> {
     let short = commit.short_id().to_string();
     let id = commit.id.clone();
     let mut items = vec![
@@ -96,8 +99,13 @@ pub(super) fn commit_menu(commit: &Commit, branch: &str) -> Vec<MenuItem> {
             format!("Only commits by {}", commit.author),
             Op::Filter(format!("author:\"{}\"", regex_escape(&commit.author))),
         ),
-        MenuItem::separator(),
     ];
+    if let Some((number, url)) = pull_request {
+        let name = format!("PR {number}");
+        items.push(MenuItem::new(format!("Open {name} in the browser"), Op::OpenPage(name, url.clone())));
+        items.push(MenuItem::new(format!("Copy the link to PR {number}"), Op::Copy(url, "link")));
+    }
+    items.push(MenuItem::separator());
 
     // Checking out: its branches, remote branches (as local ones), the
     // commit itself.
@@ -284,6 +292,11 @@ impl HistoryView {
                 cx.emit(HistoryEvent::OpenFile(path.clone()));
                 return;
             }
+            Op::OpenPage(what, url) => {
+                crate::editor_view::open_in_browser(url);
+                self.message = Some((format!("Opened {what} in the browser"), false));
+                return;
+            }
             Op::Filter(text) => {
                 self.apply_filter(text, cx);
                 return;
@@ -445,7 +458,13 @@ mod tests {
             time: 0,
             subject: "Do it".into(),
         };
-        let items = commit_menu(&commit, "main");
+        let url = "https://github.com/a/b/pull/12".to_string();
+        let with_pr = commit_menu(&commit, "main", Some((12, url.clone())));
+        assert!(with_pr.iter().any(|item| {
+            item.label == "Open PR 12 in the browser" && item.op == Some(Op::OpenPage("PR 12".into(), url.clone()))
+        }));
+        let items = commit_menu(&commit, "main", None);
+        assert!(!items.iter().any(|item| item.label.contains("PR")));
         let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
         assert!(labels.contains(&"Check out branch feature"));
         assert!(labels.contains(&"Check out feature (tracking origin/feature)"));

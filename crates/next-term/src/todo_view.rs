@@ -1,5 +1,6 @@
-//! The TODO view: the project's tasks (`TODO.md`) and the TODO comments in
-//! its code, with dates (see `nt_project::todo`).
+//! The TODO view: your tasks (one list for every project, in
+//! `~/.config/next-term/TODO.md`) and the TODO comments in the project's
+//! code, with dates (see `nt_project::todo`).
 //!
 //! Two tabs (Tab switches):
 //! - **Tasks**: `TODO.md`'s tasks by due date (Overdue, Today, This week,
@@ -75,7 +76,10 @@ enum InputFor {
 }
 
 pub struct TodoView {
+    /// The project whose code is scanned.
     root: PathBuf,
+    /// The folder of the tasks' `TODO.md`, the same for every project.
+    tasks_dir: PathBuf,
     today: Date,
     tasks: Vec<TodoTask>,
     code: Vec<CodeTodo>,
@@ -111,6 +115,7 @@ impl TodoView {
     pub fn new(root: &Path, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
             root: root.to_path_buf(),
+            tasks_dir: tasks_dir(),
             today: todo::today(),
             tasks: Vec::new(),
             code: Vec::new(),
@@ -165,13 +170,11 @@ impl TodoView {
         })
     }
 
-    /// The project shown; changing it re-reads everything.
+    /// The project whose code is listed; the tasks stay the same.
     pub fn set_root(&mut self, root: &Path, cx: &mut Context<Self>) {
         if self.root != root {
             self.root = root.to_path_buf();
             self.code.clear();
-            self.selected = 0;
-            self.read_tasks();
             self.scan_code(cx);
             self.rebuild_rows();
             cx.notify();
@@ -202,7 +205,7 @@ impl TodoView {
 
     /// Re-reads TODO.md. Returns whether it changed.
     fn read_tasks(&mut self) -> bool {
-        let (_, tasks) = todo::read_tasks(&self.root, self.today);
+        let (_, tasks) = todo::read_tasks(&self.tasks_dir, self.today);
         if tasks == self.tasks {
             return false;
         }
@@ -366,7 +369,7 @@ impl TodoView {
         match self.rows.get(self.selected) {
             Some(Row::Task(i)) => {
                 let line = self.tasks[*i].line;
-                cx.emit(TodoEvent::OpenFile(todo::tasks_path(&self.root), line));
+                cx.emit(TodoEvent::OpenFile(todo::tasks_path(&self.tasks_dir), line));
             }
             Some(Row::Code(i)) => {
                 let todo = &self.code[*i];
@@ -385,7 +388,7 @@ impl TodoView {
 
     /// Runs a change to TODO.md, then re-reads it.
     fn change_tasks(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&Path, Date) -> anyhow::Result<()>) {
-        match change(&self.root, self.today) {
+        match change(&self.tasks_dir, self.today) {
             Ok(()) => self.message = None,
             Err(error) => self.message = Some((format!("{error:#}"), true)),
         }
@@ -413,7 +416,7 @@ impl TodoView {
                 }
                 self.change_tasks(cx, |root, today| todo::add_task(root, &text, today));
                 if self.message.is_none() {
-                    self.message = Some((format!("Added to {}", todo::TASKS_FILE), false));
+                    self.message = Some(("Task added".into(), false));
                 }
             }
             InputFor::Edit(line) => {
@@ -750,16 +753,18 @@ impl TodoView {
                         .when_some(task.done_on.filter(|_| task.done), |row, on| {
                             row.child(div().text_color(chrome::hint_text()).child(format!("done {on}")))
                         })
-                        .when_some(task.created, |row, created| {
-                            row.child(
-                                div()
-                                    .w(px(150.0))
-                                    .flex_shrink_0()
-                                    .truncate()
-                                    .text_color(chrome::hint_text())
-                                    .child(format!("added {}", todo::days_ago(created, self.today))),
-                            )
-                        })
+                        // Always there, so the column lines up (a task
+                        // written by hand may have no date).
+                        .child(
+                            div()
+                                .w(px(230.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .text_color(chrome::hint_text())
+                                .child(task.created.map_or_else(String::new, |created| {
+                                    format!("added {created} · {}", todo::days_ago(created, self.today))
+                                })),
+                        )
                         .into_any_element()
                     }
                     Row::Code(i) => {
@@ -799,8 +804,8 @@ impl Render for TodoView {
             let text = match (self.tab, self.scanning) {
                 (_, _) if !self.filter.is_empty() => "Nothing matches the filter.".to_string(),
                 (TabKind::Tasks, _) => format!(
-                    "No tasks yet. Press a to add one: it goes in {} at the top of the project.",
-                    todo::TASKS_FILE
+                    "No tasks yet. Press a to add one. The list is the same in every project ({}).",
+                    todo::tasks_path(&self.tasks_dir).display()
                 ),
                 (TabKind::Code, true) => "Scanning the code…".to_string(),
                 (TabKind::Code, false) => "No TODO, FIXME, HACK, XXX or BUG comments in the code.".to_string(),
@@ -829,6 +834,11 @@ impl Render for TodoView {
                     .flex_1(),
             )
     }
+}
+
+/// Where the tasks are kept: next to the settings.
+fn tasks_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("next-term")
 }
 
 /// The status line while typing: the label, the input, the keys.

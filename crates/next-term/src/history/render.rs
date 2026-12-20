@@ -131,7 +131,7 @@ impl HistoryView {
                 .gap_2()
                 .child(div().text_color(chrome::view_active()).child(format!("Filter: {input}▏")))
                 .child(div().text_color(chrome::hint_text()).truncate().child(
-                    "author:  message words  since:2w  until:  changes:  path:  merges:no · Enter / Esc",
+                    "author:  message words  pr  pr:123  since:2w  until:  changes:  path:  merges:no · Enter / Esc",
                 ))
                 .into_any_element()
         } else if let Some(question) = &self.question {
@@ -357,7 +357,9 @@ impl HistoryView {
                             this.focus = Focus::Commits;
                             this.select(row, cx);
                             if let Some(commit) = this.commits.get(row) {
-                                let items = menu::commit_menu(commit, &this.current_branch);
+                                let pull_request =
+                                    this.repo.as_ref().and_then(|repo| repo.pull_request(&commit.subject));
+                                let items = menu::commit_menu(commit, &this.current_branch, pull_request);
                                 this.open_menu(items, event.position, cx);
                             }
                         }),

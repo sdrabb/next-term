@@ -9,6 +9,8 @@
 //!
 //! - plain words, `message:` / `m:` — in the commit message (all must be
 //!   there; any case);
+//! - `pr` — only merged pull requests, `pr:1234` — that one (as Azure
+//!   DevOps and GitHub name them in the message);
 //! - `author:` / `a:`, `committer:` / `c:` — name or email (any case);
 //! - `since:` / `after:`, `until:` / `before:` — a date git understands
 //!   ("2026-01-31", "yesterday") or short: `3h`, `2d`, `2w`, `6mo`, `1y`;
@@ -20,6 +22,7 @@
 //! the message words are regular expressions, as in `git log`.
 
 use nt_git::LogFilter;
+use nt_git::pull_request::message_pattern;
 
 use crate::analyze::split_args;
 
@@ -43,6 +46,10 @@ pub(super) fn parse(text: &str) -> Result<ParsedFilter, String> {
                 parsed.filter.merges = Some(true);
                 continue;
             }
+            "pr" | "PR" => {
+                parsed.filter.message.push(message_pattern(None));
+                continue;
+            }
             _ => {}
         }
         let Some((key, value)) = word.split_once(':').filter(|(key, _)| is_key(key)) else {
@@ -63,6 +70,11 @@ pub(super) fn parse(text: &str) -> Result<ParsedFilter, String> {
             "until" | "before" | "to" => filter.until = Some(date(&value)),
             "changes" | "s" => filter.changes = Some(value),
             "path" | "file" | "p" => parsed.path = Some(value.trim_start_matches("./").to_string()),
+            "pr" => {
+                let number = value.trim_start_matches(['#', '!']).parse();
+                let number = number.map_err(|_| "pr: takes a number, like pr:1234")?;
+                filter.message.push(message_pattern(Some(number)));
+            }
             "merges" => {
                 filter.merges = match value.as_str() {
                     "no" | "none" | "false" => Some(false),
@@ -99,6 +111,7 @@ fn is_key(key: &str) -> bool {
             | "file"
             | "p"
             | "merges"
+            | "pr"
     )
 }
 
@@ -133,6 +146,15 @@ mod tests {
         assert_eq!(filter.message, ["fix", "crash"]);
         assert_eq!(filter.merges, Some(false));
         assert_eq!(parsed.path.as_deref(), Some("src"));
+    }
+
+    #[test]
+    fn pull_requests() {
+        let parsed = parse("pr a:ann fota").unwrap();
+        assert_eq!(parsed.filter.message, [message_pattern(None), "fota".into()]);
+        assert_eq!(parsed.filter.author.as_deref(), Some("ann"));
+        assert_eq!(parse("pr:#12").unwrap().filter.message, [message_pattern(Some(12))]);
+        assert!(parse("pr:abc").is_err());
     }
 
     #[test]

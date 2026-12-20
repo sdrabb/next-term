@@ -1,5 +1,6 @@
-//! The TODO view's data: TODOs written in the code, and the tasks of the
-//! project's `TODO.md`, with dates.
+//! The TODO view's data: TODOs written in the project's code, and the tasks
+//! of a `TODO.md` (one list for every project, in the settings folder),
+//! with dates.
 //!
 //! **In the code**: comments with `TODO`, `FIXME`, `HACK`, `XXX` or `BUG`
 //! (after a comment marker such as `//`, `#`, `/*`, `--`, `;`, `<!--`).
@@ -31,7 +32,7 @@ use crate::files::{to_slash_path, walker};
 
 /// The tags looked for in code comments.
 pub const TAGS: [&str; 5] = ["TODO", "FIXME", "HACK", "XXX", "BUG"];
-/// The tasks file, at the top of the project.
+/// The tasks file's name.
 pub const TASKS_FILE: &str = "TODO.md";
 /// At most this many code TODOs are listed.
 const MAX_CODE_TODOS: usize = 5000;
@@ -347,7 +348,7 @@ pub struct Task {
     pub tags: Vec<String>,
 }
 
-/// The tasks file of the project in `root`.
+/// The tasks file in the folder `root`.
 pub fn tasks_path(root: &Path) -> PathBuf {
     root.join(TASKS_FILE)
 }
@@ -418,6 +419,8 @@ fn rewrite(root: &Path, change: impl FnOnce(&mut Vec<String>)) -> anyhow::Result
     change(&mut lines);
     let mut text = lines.join("\n");
     text.push('\n');
+    // The first task may come before the folder exists.
+    std::fs::create_dir_all(root).map_err(|error| anyhow::anyhow!("couldn't create {}: {error}", root.display()))?;
     std::fs::write(&path, text).map_err(|error| anyhow::anyhow!("couldn't write {}: {error}", path.display()))
 }
 
@@ -534,7 +537,8 @@ mod tests {
     #[test]
     fn tasks_file_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        // The folder is created with the first task.
+        let root = &dir.path().join("next-term");
         let today = day("2026-12-16");
         add_task(root, "flash the board due:fri #yocto", today).unwrap();
         add_task(root, "answer review", today).unwrap();

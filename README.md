@@ -127,12 +127,12 @@ to close.
 **TODO view** (F12, Alt+4 / Cmd+4, `SPC t t`, or "TODO" in the bar; the
 bar shows how many are overdue, in red). Two tabs, Tab switches:
 
-- **Tasks**: the project's `TODO.md` (created on the first task; commit it
-  to share the list), by due date: Overdue, Today, This week, Later, No
+- **Tasks**: your tasks, one list for every project, kept in
+  `~/.config/next-term/TODO.md` (created on the first task), by due date: Overdue, Today, This week, Later, No
   date, Done. `a` adds a task: write `due:fri`, `due:tomorrow`,
   `due:+3d`, `due:2w` or `due:2026-12-20` in it for a date, `#tags` for
-  tags. Each task records the day it was added (`created:`) and shows
-  "added 3 days ago". `x` (or Space, or a click on its box) marks it done (with the
+  tags. Each task records the day it was added (`created:`) and shows it:
+  "added 2026-12-16 · 3 days ago". `x` (or Space, or a click on its box) marks it done (with the
   date), `e` edits it, `d` deletes it (asks first), Enter opens
   `TODO.md` at that line. It's plain Markdown, so editing it by hand
   works too:
@@ -142,7 +142,7 @@ bar shows how many are overdue, in red). Two tabs, Tab switches:
   - [x] answer the review  created:2026-12-10  done:2026-12-16
   ```
 
-- **In the code**: every `TODO`, `FIXME`, `HACK`, `XXX` and `BUG` comment,
+- **In the code** (of the current project): every `TODO`, `FIXME`, `HACK`, `XXX` and `BUG` comment,
   with who wrote it and how long ago (git blame), oldest first; a date
   in the comment (`TODO(2026-12-20): …` or `… due:fri`) makes it due like
   a task. `m` shows only yours, Enter opens the line.
@@ -335,6 +335,15 @@ details: host and uptime, load, swap, the default gateway, DNS servers,
 and every interface with its addresses, MAC and traffic (click an
 address to copy it).
 
+**Internet route** (Linux with NetworkManager): left of those, `⇄ Wi-Fi ·
+Home` is the network the computer reaches the internet through, yellow
+when NetworkManager detects no internet on it. Click it, or `SPC t r`,
+to use another connected network, or "Automatic" to let the system
+decide again. It applies to the whole computer, not only next-term, and
+connections that are open (SSH, downloads) may drop. Only the live
+priorities (route metrics) change, not the saved network profiles:
+reconnecting a network or rebooting undoes it.
+
 ## Changes view (git, like git-cola)
 
 **F9** (Cmd+3 on macOS, `SPC g s`, Ctrl/Cmd+Shift+G in VS Code mode, or
@@ -423,9 +432,13 @@ Changes view does); F10, `q` or Escape go back.
   `c:` match a name or email; `since:` / `until:` take `3h`, `2d`, `2w`,
   `6mo`, `1y` or any date git reads (`2026-01-31`, `yesterday`);
   `changes:` / `s:` keeps commits adding or removing that text; `path:`
-  limits to a file or folder; `merges:no` / `merges:only`. Quotes keep
+  limits to a file or folder; `merges:no` / `merges:only`. `pr` keeps
+  only merged pull requests and `pr:1234` that one, as Azure DevOps and
+  GitHub name them in the message (open ones aren't in the history; to
+  look for the word itself: `m:pr`). Quotes keep
   spaces (`a:"Ann Lee"`). The header shows the filter; click it or press
-  `F` to remove it. Right-click a commit → "Only commits by …". While
+  `F` to remove it. Right-click a commit → "Only commits by …"; on
+  a merged pull request also "Open PR … in the browser". While
   filtering, commits are listed without the graph.
 - **Select and copy:** drag over the details, message or diff to select
   text (double-click: a word, triple-click: a line, Shift+click extends);

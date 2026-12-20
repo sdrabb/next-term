@@ -49,6 +49,7 @@ mod menus;
 mod todo;
 mod invest;
 mod project;
+mod route;
 mod session;
 
 use std::collections::HashMap;
@@ -174,6 +175,9 @@ pub struct Workspace {
     sidebar_width: f32,
     /// CPU, memory and network, at the right of the bar.
     system_monitor: Entity<SystemMonitor>,
+    /// The network used for the internet, in the bar (see `route.rs`).
+    route: Entity<crate::route_view::RouteView>,
+    _route_subscription: Subscription,
     /// Files used, most recent first (for `SPC TAB`, the previous file).
     file_history: Vec<PathBuf>,
     /// The file last shown selected in the file tree (it follows the
@@ -261,6 +265,8 @@ impl Workspace {
         let history_subscription = cx.subscribe_in(&history, window, Self::on_history_event);
         let todo = cx.new(|cx| TodoView::new(&nt_project::project_root_of(&project_root), cx));
         let todo_subscription = cx.subscribe_in(&todo, window, Self::on_todo_event);
+        let route = cx.new(crate::route_view::RouteView::new);
+        let route_subscription = cx.subscribe_in(&route, window, Self::on_route_event);
         let invest = config
             .investments
             .enabled
@@ -289,6 +295,8 @@ impl Workspace {
             file_tree_visible: true,
             sidebar_width: SIDEBAR_WIDTH,
             system_monitor: cx.new(SystemMonitor::new),
+            route,
+            _route_subscription: route_subscription,
             file_history: Vec::new(),
             tree_synced: None,
             syntax: Arc::new(SyntaxSet::new()),
@@ -1799,6 +1807,7 @@ impl Workspace {
                     }),
             )
             .child(render_divider(Axis::Horizontal))
+            .child(self.route.clone())
             .child(self.system_monitor.clone())
             .into_any_element()
     }
@@ -2154,6 +2163,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_todo))
             .on_action(cx.listener(Self::toggle_investments))
             .on_action(cx.listener(Self::toggle_investments_tab))
+            .on_action(cx.listener(Self::choose_internet_route))
+            .on_action(cx.listener(Self::use_internet_route))
             .on_action(cx.listener(|this, _: &crate::actions::ShowChangedFiles, window, cx| {
                 // The Code view with the sidebar on its Changes list.
                 if this.in_full_view() {

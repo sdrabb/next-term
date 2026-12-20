@@ -50,7 +50,7 @@ impl Workspace {
         self.project_root = root;
         // The new tree shows the focused file again.
         self.tree_synced = None;
-        // The TODO view (and the bar's overdue count) follow the project.
+        // The TODO view's code TODOs follow the project.
         let todo_root = nt_project::project_root_of(&self.project_root);
         self.todo.update(cx, |todo, cx| todo.set_root(&todo_root, cx));
     }

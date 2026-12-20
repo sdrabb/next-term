@@ -616,4 +616,38 @@ mod tests {
             "all words must match"
         );
     }
+
+    #[test]
+    fn finds_merged_pull_requests() {
+        use crate::pull_request::message_pattern;
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        let subjects = [
+            "Merged PR 12: Fix fota",
+            "Merged PR 123: Other",
+            "Merge pull request #12 from a/b",
+            "Merge pull request 12 from a into b",
+            "Squashed (#12)",
+            "Squashed (#123)",
+            "Not one: about PR 12 and (#12) in the middle",
+        ];
+        for subject in subjects {
+            git(&[
+                "-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false",
+                "commit", "-q", "--allow-empty", "-m", subject,
+            ]);
+        }
+        let repo = Repository::discover(dir.path()).unwrap();
+        let count = |message: Vec<String>| {
+            let filter = LogFilter { message, ..LogFilter::default() };
+            repo.log(&LogOptions { filter, ..LogOptions::default() }).unwrap().len()
+        };
+        assert_eq!(count(vec![message_pattern(None)]), 6);
+        assert_eq!(count(vec![message_pattern(Some(12))]), 4);
+        assert_eq!(count(vec![message_pattern(None), "fota".into()]), 1, "with other words: both");
+    }
 }

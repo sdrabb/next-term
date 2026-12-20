@@ -21,7 +21,7 @@ pub struct WebLink {
 
 /// Which website a remote is on, by the kind of links it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Host {
+pub(crate) enum Host {
     GitHub,
     GitLab,
     Bitbucket,
@@ -35,13 +35,7 @@ impl Repository {
     /// the repository, `/`-separated) on the website of the `origin`
     /// remote (or the first remote).
     pub fn web_link(&self, path: &str, first: usize, last: usize) -> anyhow::Result<WebLink> {
-        let remotes = self.git(&["remote"])?;
-        let remote = remotes
-            .lines()
-            .find(|name| *name == "origin")
-            .or_else(|| remotes.lines().next())
-            .context("this repository has no remote: nothing to link to")?;
-        let remote_url = self.git(&["remote", "get-url", remote])?;
+        let remote_url = self.remote_url()?;
         let commit = self.git(&["rev-parse", "HEAD"])?.trim().to_string();
         // Pushed if some remote branch has it.
         let pushed = self
@@ -56,38 +50,57 @@ impl Repository {
             }
             branch
         };
-        let url = web_url(remote_url.trim(), &version, path, first, last)?;
+        let url = web_url(&remote_url, &version, path, first, last)?;
         Ok(WebLink { url, pinned: pushed })
     }
+
+    /// The URL of the `origin` remote (or the first remote).
+    pub(crate) fn remote_url(&self) -> anyhow::Result<String> {
+        let remotes = self.git(&["remote"])?;
+        let remote = remotes
+            .lines()
+            .find(|name| *name == "origin")
+            .or_else(|| remotes.lines().next())
+            .context("this repository has no remote: nothing to link to")?;
+        Ok(self.git(&["remote", "get-url", remote])?.trim().to_string())
+    }
+}
+
+/// The kind of website `remote` (as `git remote get-url` gives it) is on,
+/// and the repository's page there.
+pub(crate) fn repository_page(remote: &str) -> anyhow::Result<(Host, String)> {
+    let (host, repo_path) = split_remote(remote)
+        .with_context(|| format!("can't tell the website of the remote {remote}"))?;
+    // Azure DevOps: dev.azure.com/{org}/{project}/_git/{repo}, from
+    // https://org@dev.azure.com/org/project/_git/repo,
+    // git@ssh.dev.azure.com:v3/org/project/repo or
+    // https://org.visualstudio.com/project/_git/repo.
+    if host.ends_with(".visualstudio.com") {
+        return Ok((Host::Azure, format!("https://{host}/{repo_path}")));
+    }
+    if host == "ssh.dev.azure.com" || host == "dev.azure.com" {
+        let parts: Vec<&str> = repo_path
+            .trim_start_matches("v3/")
+            .split('/')
+            .filter(|part| *part != "_git")
+            .collect();
+        let [org, project, repo] = parts[..] else {
+            bail!("unexpected Azure DevOps remote {remote}");
+        };
+        return Ok((Host::Azure, format!("https://dev.azure.com/{org}/{project}/_git/{repo}")));
+    }
+    Ok((kind_of(&host), format!("https://{host}/{}", repo_path.trim_end_matches(".git"))))
 }
 
 /// The website link for `remote` (as `git remote get-url` gives it) at
 /// `version` (a commit or branch), file `path`, lines `first..=last`.
 pub(crate) fn web_url(remote: &str, version: &str, path: &str, first: usize, last: usize) -> anyhow::Result<String> {
-    let (host, repo_path) = split_remote(remote)
-        .with_context(|| format!("can't tell the website of the remote {remote}"))?;
+    let (host, base) = repository_page(remote)?;
     let path = path.trim_start_matches('/');
     let (first, last) = (first.min(last).max(1), last.max(first).max(1));
     let lines = |single: String, range: String| if first == last { single } else { range };
 
-    // Azure DevOps: dev.azure.com/{org}/{project}/_git/{repo}, from
-    // https://org@dev.azure.com/org/project/_git/repo,
-    // git@ssh.dev.azure.com:v3/org/project/repo or
-    // https://org.visualstudio.com/project/_git/repo.
-    if host == "ssh.dev.azure.com" || host == "dev.azure.com" || host.ends_with(".visualstudio.com") {
-        let base = if host.ends_with(".visualstudio.com") {
-            format!("https://{host}/{repo_path}")
-        } else {
-            let parts: Vec<&str> = repo_path
-                .trim_start_matches("v3/")
-                .split('/')
-                .filter(|part| *part != "_git")
-                .collect();
-            let [org, project, repo] = parts[..] else {
-                bail!("unexpected Azure DevOps remote {remote}");
-            };
-            format!("https://dev.azure.com/{org}/{project}/_git/{repo}")
-        };
+    if host == Host::Azure {
         let version_kind = if looks_like_commit(version) { "GC" } else { "GB" };
         return Ok(format!(
             "{base}?path=/{}&version={version_kind}{}&line={first}&lineEnd={}&lineStartColumn=1&lineEndColumn=1&lineStyle=plain&_a=contents",
@@ -97,10 +110,9 @@ pub(crate) fn web_url(remote: &str, version: &str, path: &str, first: usize, las
         ));
     }
 
-    let base = format!("https://{host}/{}", repo_path.trim_end_matches(".git"));
     let path = encode(path);
     let version = encode(version);
-    Ok(match kind_of(&host) {
+    Ok(match host {
         Host::GitHub => format!(
             "{base}/blob/{version}/{path}#{}",
             lines(format!("L{first}"), format!("L{first}-L{last}"))

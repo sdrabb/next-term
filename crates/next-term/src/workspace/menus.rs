@@ -276,7 +276,7 @@ impl Workspace {
 
     /// Shows a menu of `entries` at `position`. A chosen entry's action runs
     /// on `pane` (or, without one, on the shown view's focused pane).
-    fn show_menu(
+    pub(super) fn show_menu(
         &mut self,
         pane: Option<PaneId>,
         entries: Vec<MenuEntry>,

@@ -1,4 +1,4 @@
-//! Showing the TODO view (the project's tasks and code TODOs; see
+//! Showing the TODO view (your tasks and the project's code TODOs; see
 //! `todo_view.rs`).
 //!
 //! Like Changes and History, it fills the window below the bar while
@@ -21,8 +21,8 @@ impl Workspace {
         }
     }
 
-    /// Shows the TODO view, for the repository you're working in (or the
-    /// project folder).
+    /// Shows the TODO view; its code TODOs are those of the repository you're
+    /// working in (or the project folder).
     pub(super) fn show_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.in_full_view() {
             self.hide_changes(window, cx);

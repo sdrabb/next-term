@@ -32,6 +32,12 @@ use gpui::{App, KeyBinding, NoAction, actions};
 // App-wide commands.
 actions!(app, [Quit, ToggleFullScreen]);
 
+/// Use the network on this device for the internet (`None`: let the system
+/// decide). Only run from the route menu.
+#[derive(Debug, Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json)]
+pub struct UseInternetRoute(pub Option<String>);
+
 // Layout commands, handled by the workspace.
 actions!(
     workspace,
@@ -100,6 +106,7 @@ actions!(
         ShowHistory,  // the History view: commits, like gitk (F10, SPC g l)
         FileHistory,  // the History view of the focused file (SPC g f)
         ShowTodo,     // the TODO view: tasks and code TODOs (F12, SPC t t)
+        ChooseInternetRoute, // the menu of networks to reach the internet by (SPC t r)
         ShowInvestments, // the Investments view, if on (Alt+5, SPC t i)
         ToggleInvestmentsTab, // turns the Investments tab on / off (SPC t I)
         OpenMenu,     // the "Open" menu of the bar (Ctrl+Alt+O)

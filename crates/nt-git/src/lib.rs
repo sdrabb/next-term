@@ -9,6 +9,7 @@
 //! - [`diff`]: one file's diff, split into hunks that can be staged or
 //!   unstaged one at a time.
 //! - [`log`]: the commit history and its graph, for the History view.
+//! - [`pull_request`]: the merged pull requests in it, and their web pages.
 //!
 //! Staging a hunk sends a patch holding just that hunk to
 //! `git apply --cached` (unstaging: the same, reversed); staging some
@@ -24,6 +25,7 @@
 pub mod diff;
 pub mod log;
 pub mod ops;
+pub mod pull_request;
 pub mod status;
 pub mod web_link;
 
