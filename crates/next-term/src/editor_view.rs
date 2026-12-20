@@ -676,6 +676,13 @@ impl EditorView {
         self.after_edit(cx);
     }
 
+    /// Shows the diff against the last commit (if it isn't shown).
+    pub fn show_diff(&mut self, cx: &mut Context<Self>) {
+        if self.diff_view.is_none() {
+            self.toggle_diff_view(cx);
+        }
+    }
+
     fn toggle_diff_view(&mut self, cx: &mut Context<Self>) {
         if self.diff_view.take().is_some() {
             cx.notify();

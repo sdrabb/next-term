@@ -207,6 +207,8 @@ pub struct Workspace {
     /// menu): the menu, where it's shown, the pane it was opened for (none
     /// for the bar's), and our subscription to it.
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Option<PaneId>, Subscription)>,
+    /// The tab a tab menu was opened on (its Close… entries act on it).
+    tab_menu_target: Option<usize>,
     /// While the theme picker previews themes: the theme to go back to if
     /// it's closed without choosing.
     theme_before_preview: Option<&'static str>,
@@ -301,6 +303,7 @@ impl Workspace {
             toast_task: None,
             _file_tree_subscription: file_tree_subscription,
             context_menu: None,
+            tab_menu_target: None,
             theme_before_preview: None,
             session_path: None,
             last_saved_session: None,
@@ -552,6 +555,11 @@ impl Workspace {
         match event {
             FileTreeEvent::OpenFile(path) => {
                 self.open_file(path.clone(), window, cx);
+            }
+            FileTreeEvent::OpenDiff(path) => {
+                if let Some(editor) = self.open_file(path.clone(), window, cx) {
+                    editor.update(cx, |editor, cx| editor.show_diff(cx));
+                }
             }
             FileTreeEvent::Dismiss => self.focus_active_pane(window, cx),
             FileTreeEvent::OpenTerminal(folder) => {
@@ -1147,6 +1155,24 @@ impl Workspace {
                 PickerEvent::Picked(PickTarget::Folder(folder)) => {
                     this.reveal_in_tree(&folder.clone(), window, cx);
                 }
+                // The project header's list: switch and show the tree.
+                PickerEvent::Picked(PickTarget::Project(root))
+                    if picker.read(cx).kind() == PickerKind::ProjectList =>
+                {
+                    let root = root.clone();
+                    this.picker = None;
+                    if root != this.project_root {
+                        this.set_project_root(root.clone(), cx);
+                        let name = root.file_name().map_or_else(|| root.display().to_string(), |name| name.to_string_lossy().into_owned());
+                        this.show_toast(crate::toast::Toast::done(format!("Project: {name}")), cx);
+                    }
+                    this.reveal_in_tree(&root, window, cx);
+                    return;
+                }
+                PickerEvent::Picked(PickTarget::OpenFolder) => {
+                    this.picker = None;
+                    return this.open_folder(&crate::actions::OpenFolder, window, cx);
+                }
                 PickerEvent::Picked(PickTarget::Project(root)) => {
                     // Opens the file finder: close this picker first, not
                     // after (that would close the new one).
@@ -1725,6 +1751,14 @@ impl Workspace {
                             cx.listener(move |this, _, window, cx| {
                                 this.close_tab(index, window, cx);
                             }),
+                        )
+                        // Right-click: Close, Close others, ... Close all.
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.tab_menu(index, event.position, window, cx);
+                            }),
                         ),
                 );
             }
@@ -1916,7 +1950,7 @@ impl Workspace {
 
 /// The tooltip of a tab in the bar: the file's full path (or the pane's
 /// title).
-struct TabTooltip(String);
+pub(super) struct TabTooltip(String);
 
 impl Render for TabTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -2086,6 +2120,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::split_vertically))
             .on_action(cx.listener(Self::close_focused_pane))
             .on_action(cx.listener(Self::new_tab))
+            .on_action(cx.listener(Self::close_tab_action))
+            .on_action(cx.listener(Self::close_other_tabs))
+            .on_action(cx.listener(Self::close_tabs_to_the_right))
+            .on_action(cx.listener(Self::close_all_tabs))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::focus_left))
@@ -2116,6 +2154,17 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_todo))
             .on_action(cx.listener(Self::toggle_investments))
             .on_action(cx.listener(Self::toggle_investments_tab))
+            .on_action(cx.listener(|this, _: &crate::actions::ShowChangedFiles, window, cx| {
+                // The Code view with the sidebar on its Changes list.
+                if this.in_full_view() {
+                    this.hide_changes(window, cx);
+                }
+                this.views.show(ViewKind::Code);
+                this.file_tree_visible = true;
+                this.file_tree.update(cx, |tree, cx| tree.show_changes(true, cx));
+                window.focus(&this.file_tree.focus_handle(cx), cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(Self::file_history))
             .on_action(cx.listener(Self::reveal_in_tree_action))
             .on_action(cx.listener(Self::switch_project))
@@ -2178,7 +2227,10 @@ impl Render for Workspace {
                         .flex_shrink_0()
                         .w(px(self.sidebar_width))
                         .h_full()
-                        .child(self.file_tree.clone()),
+                        .flex()
+                        .flex_col()
+                        .child(self.render_project_header(cx))
+                        .child(div().flex_1().min_h_0().child(self.file_tree.clone())),
                 )
                 .child(render_divider(Axis::Horizontal));
         }

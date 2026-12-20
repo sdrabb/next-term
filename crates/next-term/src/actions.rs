@@ -41,6 +41,11 @@ actions!(
         ClosePane,
         NewTab,
         NextTab,
+        // Closing tabs (the tab's right-click menu, SPC l x / o / r / a).
+        CloseTab,
+        CloseOtherTabs,
+        CloseTabsToTheRight,
+        CloseAllTabs,
         PreviousTab,
         FocusLeft,
         FocusRight,
@@ -91,6 +96,7 @@ actions!(
         ToggleKeymap, // Vim <-> VS Code editing (SPC t v)
         RevealInTree, // show the focused file in the file tree
         ShowChanges,  // the Changes view: review, stage, commit (F9, SPC g s)
+        ShowChangedFiles, // the sidebar's list of changed files (Ctrl+Shift+G, SPC g c)
         ShowHistory,  // the History view: commits, like gitk (F10, SPC g l)
         FileHistory,  // the History view of the focused file (SPC g f)
         ShowTodo,     // the TODO view: tasks and code TODOs (F12, SPC t t)
@@ -223,6 +229,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-`", SwitchView, workspace),
         // The Changes view (git review, stage, commit), like git-cola.
         KeyBinding::new("f9", ShowChanges, workspace),
+        KeyBinding::new("ctrl-shift-g", ShowChangedFiles, workspace),
         KeyBinding::new("f12", ShowTodo, workspace),
         KeyBinding::new("f10", ShowHistory, workspace),
         // Opening a file or a folder (the "Open" menu of the bar). Plain

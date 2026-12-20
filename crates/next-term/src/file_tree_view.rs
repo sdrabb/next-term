@@ -23,6 +23,7 @@
 //! changes, the listed folders are also re-read, so files created by other
 //! programs (an agent in a terminal, say) appear without a manual refresh.
 
+mod changes;
 mod menu;
 
 use std::path::{Path, PathBuf};
@@ -54,6 +55,8 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 pub enum FileTreeEvent {
     /// Show this file.
     OpenFile(PathBuf),
+    /// Show this file with its diff against the last commit.
+    OpenDiff(PathBuf),
     /// The user pressed Escape: give focus back to the panes.
     Dismiss,
     /// Open a terminal in this folder.
@@ -81,6 +84,13 @@ pub struct FileTreeView {
     /// The changed files, from the last `git status` (`None` outside a
     /// git repository).
     git: Option<GitStatus>,
+    /// The repository's current branch (or short commit), for the
+    /// project header; loaded with the status.
+    branch: Option<String>,
+    /// Showing the changed files instead of the folders (see changes.rs).
+    changes_mode: bool,
+    change_selected: usize,
+    change_scroll: UniformListScrollHandle,
     /// The right-click menu, a name being typed, a delete to confirm
     /// (text, path), and the last result (text, is_error); see `menu.rs`.
     menu: Option<menu::TreeMenu>,
@@ -115,6 +125,10 @@ impl FileTreeView {
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             git: None,
+            branch: None,
+            changes_mode: false,
+            change_selected: 0,
+            change_scroll: UniformListScrollHandle::new(),
             menu: None,
             prompt: None,
             confirm_delete: None,
@@ -133,12 +147,18 @@ impl FileTreeView {
                     break; // The view is gone.
                 };
                 if let Some(root) = root {
-                    let status = cx
+                    let (status, branch) = cx
                         .background_executor()
-                        .spawn(async move { GitStatus::load(&root) })
+                        .spawn(async move { (GitStatus::load(&root), current_branch(&root)) })
                         .await;
                     if this
-                        .update(cx, |this, cx| this.apply_status(status, cx))
+                        .update(cx, |this, cx| {
+                            if this.branch != branch {
+                                this.branch = branch;
+                                cx.notify();
+                            }
+                            this.apply_status(status, cx)
+                        })
                         .is_err()
                     {
                         break;
@@ -199,6 +219,12 @@ impl FileTreeView {
     /// The project folder shown, if it could be read.
     pub fn root(&self) -> Option<&Path> {
         self.tree.as_ref().map(|tree| tree.root())
+    }
+
+    /// The project's git branch (or short commit when detached), if it's
+    /// in a repository.
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
     }
 
     /// Shows a different folder (e.g. the project a terminal moved to).
@@ -271,19 +297,31 @@ impl FileTreeView {
     // ----- Action handlers --------------------------------------------------
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        if self.changes_mode {
+            return self.select_change(self.change_selected + 1, cx);
+        }
         self.select(self.selected + 1, cx);
     }
 
     fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        if self.changes_mode {
+            return self.select_change(self.change_selected.saturating_sub(1), cx);
+        }
         self.select(self.selected.saturating_sub(1), cx);
     }
 
     fn activate(&mut self, _: &Activate, _: &mut Window, cx: &mut Context<Self>) {
+        if self.changes_mode {
+            return self.open_change(self.change_selected, false, cx);
+        }
         self.activate_row(self.selected, cx);
     }
 
     /// Expands the selected folder; on an expanded folder, moves into it.
     fn expand(&mut self, _: &Expand, _: &mut Window, cx: &mut Context<Self>) {
+        if self.changes_mode {
+            return self.open_change(self.change_selected, false, cx);
+        }
         let selected = self.selected;
         let Some(entry) = self
             .tree
@@ -301,6 +339,9 @@ impl FileTreeView {
 
     /// Collapses the selected folder; otherwise jumps to the parent folder.
     fn collapse(&mut self, _: &Collapse, _: &mut Window, cx: &mut Context<Self>) {
+        if self.changes_mode {
+            return;
+        }
         let selected = self.selected;
         let Some(tree) = &mut self.tree else { return };
         let Some(entry) = tree.entries().get(selected) else {
@@ -359,6 +400,10 @@ impl FileTreeView {
                     }
                 }
             }
+        } else if key == "tab" {
+            self.show_changes(!self.changes_mode, cx);
+        } else if key == "=" && self.changes_mode {
+            self.open_change(self.change_selected, true, cx);
         } else if let Some(op) = self.key_op(key) {
             self.run(op, cx);
         } else {
@@ -554,12 +599,6 @@ impl FileTreeView {
 
 impl Render for FileTreeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let project_name = self
-            .tree
-            .as_ref()
-            .and_then(|tree| tree.root().file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let changed_count = self
             .git
             .as_ref()
@@ -613,25 +652,47 @@ impl Render for FileTreeView {
             .on_action(cx.listener(Self::expand))
             .on_action(cx.listener(Self::collapse))
             .on_action(cx.listener(Self::dismiss))
-            // Header: the project folder's name.
-            .child(
+            // Header: "Files" and "Changes" (Tab switches).
+            .child({
+                let tab = |id: &'static str, label: String, active: bool, changes: bool| {
+                    div()
+                        .id(id)
+                        .flex()
+                        .items_center()
+                        .h_full()
+                        .px_2()
+                        .cursor_pointer()
+                        .border_b_2()
+                        .border_color(if active { chrome::accent() } else { chrome::bar_background() })
+                        .text_color(if active { chrome::bar_text() } else { chrome::hint_text() })
+                        .hover(|style| style.text_color(chrome::bar_text()))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.show_changes(changes, cx);
+                        }))
+                };
                 div()
                     .flex()
                     .items_center()
                     .flex_shrink_0()
                     .h(chrome::TITLE_BAR_HEIGHT)
-                    .px_2()
-                    .justify_between()
-                    .text_color(chrome::bar_text())
-                    .child(project_name.to_uppercase())
-                    .when_some(changed_count, |header, count| {
-                        header.child(
-                            div()
-                                .text_color(syntax_theme::modified())
-                                .child(format!("● {count} changed")),
-                        )
-                    }),
-            );
+                    .px_1()
+                    .child(tab("tree-files-tab", "FILES".into(), !self.changes_mode, false))
+                    .child(tab(
+                        "tree-changes-tab",
+                        match changed_count {
+                            Some(count) => format!("CHANGES {count}"),
+                            None => "CHANGES".into(),
+                        },
+                        self.changes_mode,
+                        true,
+                    ))
+                    .child(div().flex_1())
+                    .when(self.changes_mode, |header| {
+                        header.child(div().px_1().text_color(chrome::hint_text()).child("Enter open · = diff"))
+                    })
+            });
 
         view = view.children(self.render_status());
         if let Some(error) = &self.error {
@@ -643,6 +704,9 @@ impl Render for FileTreeView {
             );
         }
 
+        if self.changes_mode {
+            return view.child(self.render_changes(cx)).children(self.render_menu(cx));
+        }
         view.child(
             uniform_list(
                 "file-tree",
@@ -654,4 +718,15 @@ impl Render for FileTreeView {
         )
         .children(self.render_menu(cx))
     }
+}
+
+/// The branch checked out in the repository holding `folder`, or the short
+/// commit id when detached; `None` outside a repository (or without git).
+fn current_branch(folder: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git").arg("-C").arg(folder).args(args).output().ok()?;
+        let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
+        (output.status.success() && !text.is_empty()).then_some(text)
+    };
+    git(&["symbolic-ref", "--short", "-q", "HEAD"]).or_else(|| git(&["rev-parse", "--short", "HEAD"]))
 }

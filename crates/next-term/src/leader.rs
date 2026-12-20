@@ -25,7 +25,7 @@ use crate::actions::{
     FindFolder, FocusDown, FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3,
     FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
-    ProjectTree, Quit, ShowInvestments, ToggleInvestmentsTab, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
+    ProjectTree, Quit, ShowInvestments, ShowChangedFiles, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, ToggleInvestmentsTab, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
     ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
@@ -163,6 +163,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("go", "open the lines on the website", || Box::new(OpenOnRemote)),
     bind("gy", "copy the lines' web link", || Box::new(CopyRemoteLink)),
     bind("gf", "history of this file", || Box::new(FileHistory)),
+    bind("gc", "changed files (sidebar)", || Box::new(ShowChangedFiles)),
     bind("gs", "changes: review, stage, commit", || {
         Box::new(ShowChanges)
     }),
@@ -199,6 +200,10 @@ pub const BINDINGS: &[Binding] = &[
     bind("ln", "next tab", || Box::new(NextTab)),
     bind("lp", "previous tab", || Box::new(PreviousTab)),
     bind("lc", "new tab", || Box::new(NewTab)),
+    bind("lx", "close tab", || Box::new(CloseTab)),
+    bind("lo", "close other tabs", || Box::new(CloseOtherTabs)),
+    bind("lr", "close tabs to the right", || Box::new(CloseTabsToTheRight)),
+    bind("la", "close all tabs", || Box::new(CloseAllTabs)),
     bind("Ts", "choose theme", || Box::new(SelectTheme)),
     bind("Tn", "next theme", || Box::new(NextTheme)),
     bind("w/", "split right", || Box::new(SplitVertically)),

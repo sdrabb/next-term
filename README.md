@@ -542,6 +542,8 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC f e d` | Open the settings file |
 | `SPC f t` | Show/hide the file tree (also the "Files" button in the bar) |
 | `SPC t v` | Switch the editor between Vim and VS Code keys |
+| `SPC l x` / `o` / `r` / `a` | Close the tab / the others / those to its right / all |
+| `SPC g c` | Changed files in the sidebar (also Ctrl+Shift+G) |
 | `SPC g d` | Diff against the last commit |
 | `SPC t w` / `SPC t n` | Show/hide whitespace marks / line numbers |
 | `SPC w /` or `w v` / `SPC w -` or `w s` | Split right / below (with a terminal) |
@@ -638,6 +640,29 @@ The gutter marks lines changed since the last git commit: green for added,
 blue for modified, red where lines were deleted. Spaces and tabs show as
 faint `·` and `→` marks (setting `render_whitespace`, or `SPC t w`). Closing an editor with
 unsaved changes warns first; close again to discard them.
+
+**Closing tabs:** right-click a tab for **Close**, **Close others**,
+**Close to the right** and **Close all** (also `SPC l x` / `o` / `r` /
+`a` for the shown tab). Tabs with unsaved files stay open when closing
+several: a toast says how many were kept. Closing every tab doesn't quit
+the app; the Code view shows its file tree.
+
+**Changed files (as VS Code's Source Control):** the file tree's header
+has two tabs, **FILES** and **CHANGES N**. Changes lists every file git
+sees as changed in the project, with its letter (M modified, A added,
+U untracked, R renamed, D deleted, ! conflict) and folder, refreshed
+every couple of seconds. Enter or a click opens the file; `=` or the
+row's ± opens it with the diff against the last commit. Tab switches
+between the two; Ctrl+Shift+G or `SPC g c` goes straight there. The
+file commands (rename, delete, copy path, ...) work on the selected
+change too. To stage and commit, use the Changes view (F9).
+
+**Project header:** the top of the Code view's file tree shows the
+project's name and git branch (`next-term ⎇ main ▾`; hover for the full
+folder). Click it for your recent projects, the current one ticked: type
+to filter, Enter switches (the tree, TODO, project search and Ctrl+P
+follow; open files stay open). "Open folder…" at the bottom opens any
+other folder as the project.
 
 **Copying a file's path:** Alt+Shift+C copies the full path, and
 Ctrl+Alt+Shift+C the path from the project folder (as VS Code), in the

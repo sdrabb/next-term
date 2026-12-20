@@ -11,11 +11,11 @@ use gpui::{
     div, point, px,
 };
 use nt_editor::Keymap;
-use nt_workspace::PaneId;
+use nt_workspace::{PaneId, ViewKind};
 
-use super::Workspace;
+use super::{PaneView, Workspace};
 use crate::actions::{
-    FileHistory, ShowInvestments, ToggleInvestmentsTab,
+    FileHistory, ShowInvestments, ToggleInvestmentsTab, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs,
     BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink,
     Cut, OpenOnRemote,
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
@@ -164,6 +164,97 @@ impl Workspace {
                 ToggleInvestmentsTab,
             ),
         ]
+    }
+
+    /// Right-click on tab `index` in the bar.
+    pub(super) fn tab_menu(&mut self, index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.views.active_tabs().map_or(0, |tabs| tabs.len());
+        let mut entries = vec![MenuEntry::item("Close", "SPC l x", CloseTab)];
+        if count > 1 {
+            entries.push(MenuEntry::item("Close others", "SPC l o", CloseOtherTabs));
+        }
+        if index + 1 < count {
+            entries.push(MenuEntry::item("Close to the right", "SPC l r", CloseTabsToTheRight));
+        }
+        entries.push(MenuEntry::item("Close all", "SPC l a", CloseAllTabs));
+        self.tab_menu_target = Some(index);
+        self.show_menu(None, entries, position, window, cx);
+    }
+
+    /// The tab the Close… commands act on: the right-clicked one, else the
+    /// shown one.
+    fn closing_target(&mut self) -> Option<(usize, usize)> {
+        let tabs = self.views.active_tabs()?;
+        let index = self.tab_menu_target.take().unwrap_or_else(|| tabs.active_index());
+        (index < tabs.len()).then_some((index, tabs.len()))
+    }
+
+    pub(super) fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((index, _)) = self.closing_target() {
+            self.close_tab(index, window, cx);
+        }
+    }
+
+    pub(super) fn close_other_tabs(&mut self, _: &CloseOtherTabs, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((index, count)) = self.closing_target() {
+            self.close_tabs((0..count).filter(|&other| other != index).collect(), window, cx);
+        }
+    }
+
+    pub(super) fn close_tabs_to_the_right(&mut self, _: &CloseTabsToTheRight, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((index, count)) = self.closing_target() {
+            self.close_tabs((index + 1..count).collect(), window, cx);
+        }
+    }
+
+    pub(super) fn close_all_tabs(&mut self, _: &CloseAllTabs, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, count)) = self.closing_target() {
+            self.close_tabs((0..count).collect(), window, cx);
+        }
+    }
+
+    /// Closes the shown view's tabs at `indices`. A tab with a file that
+    /// has unsaved changes stays open (a toast says how many). Closing
+    /// every tab doesn't quit: the Code view shows its file tree, and an
+    /// empty Terminals view gives way to it.
+    fn close_tabs(&mut self, indices: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tabs) = self.views.active_tabs() else { return };
+        let tab_panes: Vec<Vec<PaneId>> = tabs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| indices.contains(index))
+            .map(|(_, tab)| tab.tree.panes())
+            .collect();
+        let mut closed = 0;
+        let mut kept = 0;
+        for panes in tab_panes {
+            let unsaved = panes.iter().any(|id| {
+                matches!(self.panes.get(id).map(|pane| &pane.view), Some(PaneView::Editor(view)) if view.read(cx).is_modified())
+            });
+            if unsaved {
+                kept += 1;
+                continue;
+            }
+            for id in panes {
+                self.views.remove_pane(id);
+                self.panes.remove(&id);
+            }
+            closed += 1;
+        }
+        if self.views.active_tabs().is_none() && self.views.active_kind() == ViewKind::Terminals {
+            self.views.show(ViewKind::Code);
+        }
+        let noun = |n: usize| if n == 1 { "tab" } else { "tabs" };
+        let toast = match (closed, kept) {
+            (_, 0) => crate::toast::Toast::done(format!("Closed {closed} {}", noun(closed))),
+            (_, kept) => crate::toast::Toast::failed(format!(
+                "Closed {closed} {}; kept {kept} with unsaved changes (save, or close it on its own twice)",
+                noun(closed)
+            )),
+        };
+        self.show_toast(toast, cx);
+        self.focus_active_pane(window, cx);
+        cx.notify();
     }
 
     /// Right-click on the bar's Invest pill.

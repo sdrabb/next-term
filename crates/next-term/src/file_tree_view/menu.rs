@@ -92,6 +92,9 @@ impl FileTreeView {
 
     /// The selected row's path, or the project folder.
     pub(super) fn target(&self) -> Option<PathBuf> {
+        if self.changes_mode {
+            return self.selected_change().map(|(path, _)| path);
+        }
         let tree = self.tree.as_ref()?;
         Some(
             tree.entries()

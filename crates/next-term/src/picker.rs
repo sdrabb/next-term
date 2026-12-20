@@ -56,6 +56,8 @@ pub enum PickerKind {
     Commands,
     Folders,
     Projects,
+    /// The Code view's project header: recent projects and "Open folder…".
+    ProjectList,
     RecentFiles,
     RecentFilesEverywhere,
 }
@@ -71,6 +73,7 @@ impl PickerKind {
             PickerKind::Commands => "Commands (Enter runs one)",
             PickerKind::Folders => "Find folder",
             PickerKind::Projects => "Switch project",
+            PickerKind::ProjectList => "Projects (Enter switches; ✓ is the current one)",
             PickerKind::RecentFiles => "Recent files",
             PickerKind::RecentFilesEverywhere => "Recent files (all projects)",
         }
@@ -90,6 +93,7 @@ impl PickerKind {
                 | PickerKind::Buffers
                 | PickerKind::Folders
                 | PickerKind::Projects
+                | PickerKind::ProjectList
                 | PickerKind::RecentFiles
                 | PickerKind::RecentFilesEverywhere
         )
@@ -113,6 +117,8 @@ pub enum PickTarget {
     Folder(PathBuf),
     /// Make this folder the project.
     Project(PathBuf),
+    /// Choose a folder with the system's chooser and make it the project.
+    OpenFolder,
 }
 
 /// What the picker tells its owner.
@@ -314,6 +320,27 @@ impl Picker {
             })
             .collect();
         Self::items(PickerKind::Projects, items, cx)
+    }
+
+    /// The project header's list: `current` first (ticked), then the other
+    /// recent projects, then "Open folder…".
+    pub fn project_list(current: PathBuf, others: Vec<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let home = dirs::home_dir();
+        let mut items: Vec<PickerItem> = std::iter::once(current)
+            .chain(others)
+            .enumerate()
+            .map(|(index, project)| PickerItem {
+                label: home_relative(&project, home.as_deref()),
+                detail: if index == 0 { "✓".into() } else { " ".into() },
+                target: PickTarget::Project(project),
+            })
+            .collect();
+        items.push(PickerItem {
+            label: "Open folder…".into(),
+            detail: "+".into(),
+            target: PickTarget::OpenFolder,
+        });
+        Self::items(PickerKind::ProjectList, items, cx)
     }
 
     /// Recently opened files of the project in `root`, most recent first.

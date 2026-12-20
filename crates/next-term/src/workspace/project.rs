@@ -12,7 +12,11 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AppContext as _, Context, Focusable as _, PathPromptOptions, Window};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, AppContext as _, Context, FontWeight, Focusable as _, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
 use nt_project::project_root_of;
 use nt_workspace::ViewKind;
 
@@ -21,6 +25,7 @@ use crate::actions::{
     CloseProjectFiles, FindFolder, OpenFile, OpenFolder, ProjectBuffers, ProjectTerminal,
     ProjectTree, RecentFiles, RecentFilesEverywhere, RefreshProject, SwitchProject,
 };
+use crate::chrome;
 use crate::picker::Picker;
 
 impl Workspace {
@@ -64,6 +69,72 @@ impl Workspace {
         window.focus(&self.file_tree.focus_handle(cx), cx);
         window.set_window_title(&self.display_path(folder));
         cx.notify();
+    }
+
+    // ----- The project header (top of the Code view's tree) --------------------
+
+    /// The project's name and git branch, with a ▾: a click lists the
+    /// recent projects to switch to (and "Open folder…").
+    pub(super) fn render_project_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let root = &self.project_root;
+        let name = root
+            .file_name()
+            .map_or_else(|| root.display().to_string(), |name| name.to_string_lossy().into_owned());
+        let branch = self.file_tree.read(cx).branch().map(str::to_string);
+        div()
+            .id("project-header")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .h(px(30.0))
+            .px_2()
+            .border_b_1()
+            .border_color(chrome::divider())
+            .bg(chrome::bar_background())
+            .cursor_pointer()
+            .hover(|style| style.bg(chrome::divider()))
+            .tooltip({
+                let text = format!("{} · click to switch project", root.display());
+                move |_, cx| cx.new(|_| super::TabTooltip(text.clone())).into()
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(chrome::bar_text())
+                    .child(name),
+            )
+            .when_some(branch, |header, branch| {
+                header.child(
+                    div()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .truncate()
+                        .text_sm()
+                        .text_color(chrome::hint_text())
+                        .child(format!("⎇ {branch}")),
+                )
+            })
+            .child(div().flex_1())
+            .child(div().flex_shrink_0().text_color(chrome::hint_text()).child("▾"))
+            .on_click(cx.listener(|this, _, window, cx| this.show_project_list(window, cx)))
+            .into_any_element()
+    }
+
+    /// The header's list: the current project, the other recent ones, and
+    /// "Open folder…".
+    pub(super) fn show_project_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.project_root.clone();
+        let others = self
+            .recent
+            .existing_projects()
+            .into_iter()
+            .filter(|project| *project != current)
+            .collect();
+        let picker = cx.new(|cx| Picker::project_list(current, others, cx));
+        self.show_picker_entity(picker, window, cx);
     }
 
     // ----- SPC p commands -------------------------------------------------------

@@ -137,6 +137,13 @@ impl GitStatus {
     pub fn changed_count(&self) -> usize {
         self.files.len()
     }
+
+    /// The changed files (and untracked folders), sorted by path.
+    pub fn files(&self) -> Vec<(PathBuf, FileStatus)> {
+        let mut files: Vec<_> = self.files.iter().map(|(path, status)| (path.clone(), *status)).collect();
+        files.sort_by(|(a, _), (b, _)| a.cmp(b));
+        files
+    }
 }
 
 /// Runs `git -C folder args...`, returning its output if it succeeded.
@@ -153,6 +160,15 @@ fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_files_are_listed_in_path_order() {
+        let output = b" M src/main.rs\0?? scratch/\0 D gone.rs\0A  a.rs\0";
+        let top = Path::new("/repo");
+        let files = GitStatus::parse(top, output).files();
+        let listed: Vec<_> = files.iter().map(|(path, status)| (path.strip_prefix(top).unwrap().to_str().unwrap(), status.letter())).collect();
+        assert_eq!(listed, [("a.rs", 'A'), ("gone.rs", 'D'), ("scratch", 'U'), ("src/main.rs", 'M')]);
+    }
 
     #[test]
     fn porcelain_output_is_parsed() {
