@@ -39,14 +39,14 @@ GitHub to download them (in the browser, or with the `gh` command).
    from the releases page or with the GitHub CLI:
 
    ```sh
-   gh release download v0.4.1 --repo sdrabb/next-term --pattern '*linux*'
-   tar -xzf next-term-v0.4.1-linux-x86_64.tar.gz
+   gh release download v0.5.0 --repo sdrabb/next-term --pattern '*linux*'
+   tar -xzf next-term-v0.5.0-linux-x86_64.tar.gz
    ```
 
 3. **Run it** with a project folder (default: the current folder):
 
    ```sh
-   ./next-term-v0.4.1-linux-x86_64/next-term ~/my/project
+   ./next-term-v0.5.0-linux-x86_64/next-term ~/my/project
    ```
 
 4. **Optional: install it** so `next-term` works from anywhere and is in
@@ -54,7 +54,7 @@ GitHub to download them (in the browser, or with the `gh` command).
    Pin to Dash):
 
    ```sh
-   ./next-term-v0.4.1-linux-x86_64/install.sh
+   ./next-term-v0.5.0-linux-x86_64/install.sh
    ```
 
    From a clone, after `cargo build --release`:
@@ -86,7 +86,7 @@ Privacy & Security.
 ### How releases are made
 
 GitHub Actions (`.github/workflows/release.yml`) builds and publishes them
-when a version tag such as `v0.4.1` is pushed.
+when a version tag such as `v0.5.0` is pushed.
 
 ## Build and run
 
