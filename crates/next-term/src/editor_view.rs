@@ -215,6 +215,8 @@ pub struct EditorView {
 
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// Where the scrollbar's thumb was grabbed.
+    scrollbar_grab: crate::scrollbar::Grab,
     font: FontSettings,
     /// Top-left corner of the text area in window coordinates (written
     /// while painting, read to turn clicks into positions).
@@ -270,6 +272,7 @@ impl EditorView {
             was_modified: false,
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
+            scrollbar_grab: Default::default(),
             font,
             origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
         }
@@ -1425,12 +1428,82 @@ impl EditorView {
 
         let cursor = editor.cursor();
         let language = self.language.map_or("text", |language| language.name);
+        let line_count = editor.buffer().line_count();
+        // Where the screen is in the file, as Vim says it.
+        let place = match crate::scrollbar::visible_range(&self.scroll) {
+            Some((start, end)) if start <= 0.0 && end >= 0.999 => "All".to_string(),
+            Some((start, _)) if start <= 0.0 => "Top".to_string(),
+            Some((_, end)) if end >= 0.999 => "Bot".to_string(),
+            Some((start, end)) => {
+                let shown = (end - start).min(0.999);
+                format!("{:.0}%", (start / (1.0 - shown) * 100.0).clamp(0.0, 100.0))
+            }
+            None => String::new(),
+        };
         bar.child(div().px_2().child(format!(
-            "{language}  {}:{}",
+            "{language}  {}:{}  {}/{line_count} lines  {place}",
             cursor.line + 1,
-            cursor.column + 1
+            cursor.column + 1,
+            cursor.line + 1,
         )))
         .into_any_element()
+    }
+
+    /// Marks on the scrollbar: changed lines (as in the gutter), the
+    /// selection and the cursor.
+    fn scrollbar_marks(&self) -> Vec<crate::scrollbar::Mark> {
+        use crate::scrollbar::Mark;
+        use nt_editor::LineStatus;
+        let Some(editor) = &self.editor else { return Vec::new() };
+        let count = editor.buffer().line_count().max(1) as f32;
+        let mut marks = Vec::new();
+        // Runs of changed lines, one mark each.
+        let statuses = &self.line_changes.statuses;
+        let mut line = 0;
+        while line < statuses.len() {
+            let status = statuses[line];
+            if status == LineStatus::Unchanged {
+                line += 1;
+                continue;
+            }
+            let start = line;
+            while line < statuses.len() && statuses[line] == status {
+                line += 1;
+            }
+            marks.push(Mark {
+                at: start as f32 / count,
+                length: (line - start) as f32 / count,
+                color: if status == LineStatus::Added { syntax_theme::added() } else { syntax_theme::modified() },
+                wide: false,
+            });
+        }
+        for (line, deleted) in self.line_changes.deleted_before.iter().enumerate() {
+            if *deleted {
+                marks.push(Mark {
+                    at: line as f32 / count,
+                    length: 0.0,
+                    color: syntax_theme::removed(),
+                    wide: false,
+                });
+            }
+        }
+        if let Some(nt_editor::Selection { start, end, .. }) = editor.selection() {
+            let mut color = syntax_theme::selection();
+            color.a = color.a.max(0.6);
+            marks.push(Mark {
+                at: start.line as f32 / count,
+                length: (end.line - start.line + 1) as f32 / count,
+                color,
+                wide: true,
+            });
+        }
+        marks.push(Mark {
+            at: editor.cursor().line as f32 / count,
+            length: 0.0,
+            color: chrome::accent(),
+            wide: true,
+        });
+        marks
     }
 }
 
@@ -1505,8 +1578,17 @@ const PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(120)
 const MARKER_WIDTH: Pixels = px(3.0);
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let origin = self.origin.clone();
+        // The scrollbar needs the list's size from a layout: right after the
+        // file appears there's none yet, so draw once more.
+        if self.editor.is_some()
+            && self.analyze.is_none()
+            && self.diff_view.is_none()
+            && crate::scrollbar::visible_range(&self.scroll).is_none()
+        {
+            window.request_animation_frame();
+        }
         let mut root = div()
             .key_context(self.key_context())
             .track_focus(&self.focus_handle)
@@ -1581,6 +1663,16 @@ impl Render for EditorView {
                 .into_any_element()
         };
 
+        // The scrollbar: where you are in the file, with the changed lines
+        // and the cursor marked; drag it, or click the track to jump.
+        let scrollbar = if self.analyze.is_some() {
+            let analyze = self.analyze.as_ref().expect("checked");
+            crate::scrollbar::scrollbar("analyze-scrollbar", &analyze.scroll, &self.scrollbar_grab, Vec::new())
+        } else if self.diff_view.is_none() {
+            crate::scrollbar::scrollbar("editor-scrollbar", &self.scroll, &self.scrollbar_grab, self.scrollbar_marks())
+        } else {
+            None
+        };
         root = root.child(
             div()
                 .relative()
@@ -1595,7 +1687,8 @@ impl Render for EditorView {
                     .absolute()
                     .size_full(),
                 )
-                .child(body),
+                .child(body)
+                .children(scrollbar),
         );
         root.child(self.render_status_line())
     }

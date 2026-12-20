@@ -114,6 +114,12 @@ Ctrl+` (on layouts with a backtick key), Cmd+1 / Cmd+2 on macOS, `SPC '` in the 
 file tree, or a click on the view names in the bar at the top.
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
+**Where you are in a file:** a scrollbar on the right of the editor
+shows the part on screen; drag it, or click the track to jump. Marks on
+it show the changed lines (green added, yellow modified, red deleted),
+the selection and the cursor. The status line shows the line out of the
+total and Top / Bot / All / a percentage, as in Vim.
+
 **Working with files:** right-click a file, a folder or empty space in
 the tree for New file / New folder, Rename, Duplicate, Cut / Copy /
 Paste, Delete (to the trash, after asking), Copy path / relative path,

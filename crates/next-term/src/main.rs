@@ -39,6 +39,7 @@ mod font;
 mod history;
 mod leader;
 mod picker;
+mod scrollbar;
 mod syntax_theme;
 mod sysmon;
 mod system_monitor;
