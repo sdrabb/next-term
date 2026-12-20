@@ -48,20 +48,28 @@ actions!(
         BroadcastAll,
         BroadcastOff,
         ToggleFileTree,
-        SwitchView,     // F8: Terminals <-> Code
-        FindFile,       // fuzzy file finder (SPC p f)
-        SearchProject,  // search text in the project (SPC /)
-        SwitchBuffer,   // list of open files (SPC b b)
-        SearchBuffer,   // search lines of the current file (SPC s s)
-        ShowTerminals,  // go to the Terminals view
-        ShowCode,       // go to the Code view
-        ShowInCode,     // open the focused terminal's folder in the Code view
-        SelectTheme,    // theme picker (SPC T s)
-        NextTheme,      // next theme (SPC T n)
-        CommandPalette, // every leader command, searchable (SPC SPC)
-        BalanceSplits,  // equal sizes for all splits (SPC w =)
-        OpenSettings,   // the settings file (SPC f e d)
-        FocusPane1,     // SPC 1 ... SPC 9: the n-th pane of the tab
+        SwitchView,        // F8: Terminals <-> Code
+        FindFile,          // fuzzy file finder (SPC p f)
+        SearchProject,     // search text in the project (SPC /)
+        SwitchBuffer,      // list of open files (SPC b b)
+        SearchBuffer,      // search lines of the current file (SPC s s)
+        ShowTerminals,     // go to the Terminals view
+        ShowCode,          // go to the Code view
+        ShowInCode,        // open the focused terminal's folder in the Code view
+        SelectTheme,       // theme picker (SPC T s)
+        NextTheme,         // next theme (SPC T n)
+        CommandPalette,    // every leader command, searchable (SPC SPC)
+        SwitchProject,     // a recently used project (SPC p p)
+        FindFolder,        // a folder of the project, in the tree (SPC p d)
+        RecentFiles,       // files of the project opened recently (SPC p r)
+        ProjectBuffers,    // the project's open files (SPC p b)
+        ProjectTree,       // the file tree at the project root (SPC p t)
+        ProjectTerminal,   // a terminal tab at the project root (SPC p ')
+        CloseProjectFiles, // close the project's saved files (SPC p k)
+        RefreshProject,    // re-read the project's folders (SPC p I)
+        BalanceSplits,     // equal sizes for all splits (SPC w =)
+        OpenSettings,      // the settings file (SPC f e d)
+        FocusPane1,        // SPC 1 ... SPC 9: the n-th pane of the tab
         FocusPane2,
         FocusPane3,
         FocusPane4,

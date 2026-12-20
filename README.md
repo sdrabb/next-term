@@ -90,6 +90,12 @@ with `crates/nt-theme/tools/import_ef_themes.py`, which can be re-run to
 pick up new ones. Set one in the settings with
 `theme = "dracula"`; a theme picked in the app wins and is remembered.
 
+The file tree marks changed files like VS Code: a git status colour and
+a letter on the right (M modified, A added, U new, R renamed, ! conflict),
+a ● on folders holding changes, and the number of changed files at the
+top. It checks every 2 seconds, so files an agent edits or creates in a
+terminal show up on their own.
+
 The file tree colours file names by type (each language family, Yocto
 recipes, config, docs, build files, media; generated and hidden files are
 faint), using the theme's colours.
@@ -112,6 +118,14 @@ off.
 | `SPC SPC` / `SPC ?` | Every command, searchable, with its keys (Spacemacs' M-x) |
 | `SPC 1` … `SPC 9` | Go to pane 1–9 of the tab (left to right, top to bottom) |
 | `SPC p f` / `SPC f f` | Find a file in the project (fuzzy) — also Cmd+P |
+| `SPC p p` | Switch to a recently used project (then find a file in it) |
+| `SPC p r` | Recently opened files of this project |
+| `SPC p d` | Find a folder and show it in the tree |
+| `SPC p b` | This project's open files |
+| `SPC p t` / `SPC p D` | File tree at the project's top folder |
+| `SPC p '` / `SPC p $` | New terminal tab at the project's top folder |
+| `SPC p k` | Close this project's files (unsaved ones stay open) |
+| `SPC p I` | Re-read the project's folders |
 | `SPC /` / `SPC s p` | Search text in the project (regex, smart case) — also Cmd+Shift+F |
 | `SPC s s` | Search lines in the current file |
 | `SPC b b` | Jump to an open file |

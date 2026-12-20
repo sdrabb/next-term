@@ -17,6 +17,9 @@
 
 use std::path::{Path, PathBuf};
 
+mod recent;
+pub use recent::Recent;
+
 use anyhow::Context as _;
 use nt_workspace::{Axis, Node, PaneId, PaneTree, Split, Tab, Tabs};
 use serde::{Deserialize, Serialize};

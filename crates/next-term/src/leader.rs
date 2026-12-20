@@ -20,12 +20,13 @@
 use gpui::{Action, Keystroke};
 
 use crate::actions::{
-    BalanceSplits, ClosePane, CommandPalette, CopyFilePath, FindFile, FocusDown, FocusLeft,
-    FocusNextPane, FocusPane1, FocusPane2, FocusPane3, FocusPane4, FocusPane5, FocusPane6,
-    FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp, NewTab, NextTab, NextTheme,
-    OpenSettings, PreviousTab, Quit, Save, SearchBuffer, SearchProject, SelectTheme,
-    SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleDiff, ToggleFileTree,
-    ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
+    BalanceSplits, ClosePane, CloseProjectFiles, CommandPalette, CopyFilePath, FindFile,
+    FindFolder, FocusDown, FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3,
+    FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
+    NewTab, NextTab, NextTheme, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
+    ProjectTree, Quit, RecentFiles, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
+    SplitHorizontally, SplitVertically, SwitchBuffer, SwitchProject, SwitchView, ToggleDiff,
+    ToggleFileTree, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A key that starts a leader sequence besides Space, from the
@@ -152,6 +153,23 @@ pub const BINDINGS: &[Binding] = &[
     bind("gd", "diff against HEAD", || Box::new(ToggleDiff)),
     bind("pf", "find file in project", || Box::new(FindFile)),
     bind("p/", "search in project", || Box::new(SearchProject)),
+    bind("pp", "switch project", || Box::new(SwitchProject)),
+    bind("pd", "find folder", || Box::new(FindFolder)),
+    bind("pr", "recent files", || Box::new(RecentFiles)),
+    bind("pb", "project's open files", || Box::new(ProjectBuffers)),
+    bind("pt", "file tree at project root", || Box::new(ProjectTree)),
+    bind("pD", "file tree at project root", || Box::new(ProjectTree)),
+    bind("p'", "terminal at project root", || {
+        Box::new(ProjectTerminal)
+    }),
+    bind("p$", "terminal at project root", || {
+        Box::new(ProjectTerminal)
+    }),
+    bind("pk", "close project's files", || {
+        Box::new(CloseProjectFiles)
+    }),
+    bind("pI", "refresh project folders", || Box::new(RefreshProject)),
+    bind("ps", "search in project", || Box::new(SearchProject)),
     bind("qq", "quit", || Box::new(Quit)),
     bind("ss", "search in this file", || Box::new(SearchBuffer)),
     bind("sp", "search in project", || Box::new(SearchProject)),
@@ -285,13 +303,10 @@ mod tests {
         assert!(top.contains(&('p', "+project".to_string())));
         assert!(top.contains(&('/', "search in project".to_string())));
         let project = hints("p");
-        assert_eq!(
-            project,
-            vec![
-                ('/', "search in project".to_string()),
-                ('f', "find file in project".to_string())
-            ]
-        );
+        assert!(project.contains(&('f', "find file in project".to_string())));
+        assert!(project.contains(&('p', "switch project".to_string())));
+        // Sorted by key.
+        assert!(project.windows(2).all(|pair| pair[0].0 <= pair[1].0));
     }
 
     #[test]

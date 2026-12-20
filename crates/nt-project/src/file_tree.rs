@@ -55,6 +55,31 @@ impl FileTree {
         Ok(Self { root, entries })
     }
 
+    /// Re-reads every listed folder from disk (files may have been added
+    /// or removed by other programs), keeping the same folders expanded.
+    pub fn refresh(&mut self) -> anyhow::Result<()> {
+        // In list order, so a folder is expanded before its subfolders.
+        let expanded: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Directory && entry.expanded)
+            .map(|entry| entry.path.clone())
+            .collect();
+        let mut fresh = Self::open(self.root.clone())?;
+        for path in expanded {
+            let index = fresh
+                .entries
+                .iter()
+                .position(|entry| entry.path == path && entry.kind == EntryKind::Directory);
+            // A folder that's gone, or can't be read any more, stays out.
+            if let Some(index) = index {
+                let _ = fresh.expand(index);
+            }
+        }
+        *self = fresh;
+        Ok(())
+    }
+
     /// The project folder.
     pub fn root(&self) -> &Path {
         &self.root
@@ -258,6 +283,18 @@ mod tests {
         assert_eq!(tree.reveal(&dir.path().join("target")), None);
         // The root itself has no row.
         assert_eq!(tree.reveal(dir.path()), None);
+    }
+
+    #[test]
+    fn refresh_sees_new_files_and_keeps_folders_open() {
+        let project = sample_project();
+        let mut tree = FileTree::open(project.path()).unwrap();
+        tree.reveal(&project.path().join("src/main.rs")).unwrap();
+        fs::write(project.path().join("src/added.rs"), "").unwrap();
+        tree.refresh().unwrap();
+        let names = names(&tree);
+        assert!(names.contains(&"added.rs"), "{names:?}");
+        assert!(names.contains(&"main.rs"), "src stays expanded: {names:?}");
     }
 
     #[test]

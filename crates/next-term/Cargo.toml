@@ -12,6 +12,7 @@ nt-project.workspace = true
 nt-syntax.workspace = true
 nt-theme.workspace = true
 nt-session.workspace = true
+dirs.workspace = true
 nt-terminal.workspace = true
 nt-workspace.workspace = true
 anyhow.workspace = true

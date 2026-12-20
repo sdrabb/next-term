@@ -8,7 +8,10 @@
 //! - **Lines** (`SPC s s`): lines of the current file matching a search;
 //! - **Search** (`SPC /`): lines of every project file matching a search;
 //! - **Themes** (`SPC T s`): the colour themes, previewed as you move;
-//! - **Commands** (`SPC SPC`, `SPC ?`): every leader command with its keys.
+//! - **Commands** (`SPC SPC`, `SPC ?`): every leader command with its keys;
+//! - **Folders** (`SPC p d`): every folder in the project, fuzzy-matched;
+//! - **Projects** (`SPC p p`): projects used recently;
+//! - **Recent files** (`SPC p r`): files of this project opened recently.
 //!
 //! Filtering and searching run on background threads, so the list stays
 //! responsive on large projects; results of outdated queries are dropped.
@@ -51,6 +54,9 @@ pub enum PickerKind {
     Search,
     Themes,
     Commands,
+    Folders,
+    Projects,
+    RecentFiles,
 }
 
 impl PickerKind {
@@ -62,15 +68,27 @@ impl PickerKind {
             PickerKind::Search => "Search in project",
             PickerKind::Themes => "Theme (moving previews it)",
             PickerKind::Commands => "Commands (Enter runs one)",
+            PickerKind::Folders => "Find folder",
+            PickerKind::Projects => "Switch project",
+            PickerKind::RecentFiles => "Recent files",
         }
     }
 
-    /// Files, buffers and themes are fuzzy-matched; the others are text
-    /// searches.
+    /// Lists are fuzzy-matched; Lines and Search are text searches.
     fn is_fuzzy(self) -> bool {
+        !matches!(self, PickerKind::Lines | PickerKind::Search)
+    }
+
+    /// Whether the labels are paths (the fuzzy matcher then favours
+    /// matches in file names).
+    fn has_paths(self) -> bool {
         matches!(
             self,
-            PickerKind::Files | PickerKind::Buffers | PickerKind::Themes | PickerKind::Commands
+            PickerKind::Files
+                | PickerKind::Buffers
+                | PickerKind::Folders
+                | PickerKind::Projects
+                | PickerKind::RecentFiles
         )
     }
 }
@@ -88,6 +106,10 @@ pub enum PickTarget {
     Theme(&'static str),
     /// Run the leader command at this index of `leader::BINDINGS`.
     Command(usize),
+    /// Show this folder in the file tree.
+    Folder(PathBuf),
+    /// Make this folder the project.
+    Project(PathBuf),
 }
 
 /// What the picker tells its owner.
@@ -206,6 +228,89 @@ impl Picker {
         picker
     }
 
+    /// The folder finder for the project in `root`: every folder that
+    /// holds a listed file (so ignored folders stay out, as in the file
+    /// finder).
+    pub fn folders(root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut picker = Self::empty(PickerKind::Folders, cx);
+        picker.busy = true;
+        let listing = cx.background_executor().spawn({
+            let root = root.clone();
+            async move {
+                let mut folders = std::collections::BTreeSet::new();
+                for file in list_files(&root, MAX_FILES) {
+                    // Every ancestor of the file, below the root.
+                    let mut folder = std::path::Path::new(&file).parent();
+                    while let Some(path) = folder.filter(|path| !path.as_os_str().is_empty()) {
+                        if !folders.insert(path.to_path_buf()) {
+                            break; // Its ancestors are in already.
+                        }
+                        folder = path.parent();
+                    }
+                }
+                folders
+                    .into_iter()
+                    .map(|relative| PickerItem {
+                        target: PickTarget::Folder(root.join(&relative)),
+                        label: format!("{}/", relative.display()),
+                        detail: String::new(),
+                    })
+                    .collect::<Vec<_>>()
+            }
+        });
+        picker._work = Some(cx.spawn(async move |this, cx| {
+            let items = listing.await;
+            let _ = this.update(cx, |picker, cx| {
+                picker.candidates = Arc::new(items);
+                picker.busy = false;
+                picker.refresh(cx);
+            });
+        }));
+        picker.root = root;
+        picker
+    }
+
+    /// Projects used recently, most recent first.
+    pub fn projects(projects: Vec<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let home = dirs::home_dir();
+        let items = projects
+            .into_iter()
+            .map(|project| PickerItem {
+                // "~/src/app" reads better than "/Users/me/src/app".
+                label: match home
+                    .as_deref()
+                    .and_then(|home| project.strip_prefix(home).ok())
+                {
+                    Some(relative) => format!("~/{}", relative.display()),
+                    None => project.display().to_string(),
+                },
+                detail: String::new(),
+                target: PickTarget::Project(project),
+            })
+            .collect();
+        Self::items(PickerKind::Projects, items, cx)
+    }
+
+    /// Recently opened files of the project in `root`, most recent first.
+    pub fn recent_files(root: PathBuf, files: Vec<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let items = files
+            .into_iter()
+            .map(|path| PickerItem {
+                label: path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
+                detail: String::new(),
+                target: PickTarget::File {
+                    path,
+                    position: None,
+                },
+            })
+            .collect();
+        Self::items(PickerKind::RecentFiles, items, cx)
+    }
+
     /// A fuzzy list of fixed items (e.g. the open files).
     pub fn items(kind: PickerKind, items: Vec<PickerItem>, cx: &mut Context<Self>) -> Self {
         let mut picker = Self::empty(kind, cx);
@@ -276,25 +381,6 @@ impl Picker {
         let query = self.query.clone();
         let kind = self.kind;
         let work = match kind {
-            PickerKind::Files | PickerKind::Buffers | PickerKind::Themes | PickerKind::Commands => {
-                let candidates = self.candidates.clone();
-                let paths = matches!(kind, PickerKind::Files | PickerKind::Buffers);
-                cx.background_executor().spawn(async move {
-                    let labels: Vec<&str> =
-                        candidates.iter().map(|item| item.label.as_str()).collect();
-                    let matches = fuzzy_filter(&query, &labels, MAX_RESULTS + 1, paths);
-                    let truncated = matches.len() > MAX_RESULTS;
-                    let rows = matches
-                        .into_iter()
-                        .take(MAX_RESULTS)
-                        .map(|found| Row {
-                            item: candidates[found.index].clone(),
-                            highlights: found.positions,
-                        })
-                        .collect();
-                    (rows, truncated)
-                })
-            }
             PickerKind::Lines => {
                 let text = self.text.clone();
                 let path = self.root.clone();
@@ -353,6 +439,26 @@ impl Picker {
                         })
                         .collect();
                     (rows, results.truncated)
+                })
+            }
+            // Every other list is fuzzy-matched.
+            _ => {
+                let candidates = self.candidates.clone();
+                let paths = kind.has_paths();
+                cx.background_executor().spawn(async move {
+                    let labels: Vec<&str> =
+                        candidates.iter().map(|item| item.label.as_str()).collect();
+                    let matches = fuzzy_filter(&query, &labels, MAX_RESULTS + 1, paths);
+                    let truncated = matches.len() > MAX_RESULTS;
+                    let rows = matches
+                        .into_iter()
+                        .take(MAX_RESULTS)
+                        .map(|found| Row {
+                            item: candidates[found.index].clone(),
+                            highlights: found.positions,
+                        })
+                        .collect();
+                    (rows, truncated)
                 })
             }
         };

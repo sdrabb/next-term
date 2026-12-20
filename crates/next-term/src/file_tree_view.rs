@@ -12,24 +12,36 @@
 //!
 //! Opening a file is reported to the workspace with
 //! [`FileTreeEvent::OpenFile`]; the workspace decides where to show it.
+//!
+//! Changed files are marked as in VS Code: every couple of seconds the
+//! tree asks git which files changed (in the background) and colours them
+//! with a letter on the right (M modified, A added, U untracked/new,
+//! R renamed, ! conflict); folders holding changes get a dot. When that
+//! changes, the listed folders are also re-read, so files created by other
+//! programs (an agent in a terminal, say) appear without a manual refresh.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    ParentElement as _, Render, Rgba, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
+    Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use nt_project::{EntryKind, FileTree};
+use nt_project::{EntryKind, FileStatus, FileTree, GitStatus};
 
 use crate::actions::{Activate, Collapse, Dismiss, Expand, SelectNext, SelectPrevious};
 use crate::chrome;
 use crate::file_colors;
+use crate::syntax_theme;
 
 /// Height of one row.
 const ROW_HEIGHT: f32 = 22.0;
 /// Extra indentation per nesting level.
 const INDENT_PER_LEVEL: f32 = 12.0;
+/// How often git is asked which files changed.
+const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 
 /// What the file tree asks its owner to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +64,11 @@ pub struct FileTreeView {
     focus_handle: FocusHandle,
     /// Lets us scroll the list to keep the selected row visible.
     scroll: UniformListScrollHandle,
+    /// The changed files, from the last `git status` (`None` outside a
+    /// git repository).
+    git: Option<GitStatus>,
+    /// Keeps the loop that refreshes `git` running.
+    _status_watcher: Task<()>,
 }
 
 impl EventEmitter<FileTreeEvent> for FileTreeView {}
@@ -75,7 +92,76 @@ impl FileTreeView {
             selected: 0,
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
+            git: None,
+            _status_watcher: Self::watch_status(cx),
         }
+    }
+
+    /// Every [`STATUS_INTERVAL`], runs `git status` on a background thread
+    /// and applies the result. Stops when the view is dropped.
+    fn watch_status(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(root) = this.update(cx, |this, _| this.root().map(Path::to_path_buf)) else {
+                    break; // The view is gone.
+                };
+                if let Some(root) = root {
+                    let status = cx
+                        .background_executor()
+                        .spawn(async move { GitStatus::load(&root) })
+                        .await;
+                    if this
+                        .update(cx, |this, cx| this.apply_status(status, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(STATUS_INTERVAL).await;
+            }
+        })
+    }
+
+    /// Takes a new `git status`. If it differs from the last one, files may
+    /// have been created or deleted, so the listed folders are re-read too
+    /// (keeping the selection on the same path).
+    fn apply_status(&mut self, status: Option<GitStatus>, cx: &mut Context<Self>) {
+        if status == self.git {
+            return;
+        }
+        self.git = status;
+        if let Some(tree) = &mut self.tree {
+            let selected_path = tree
+                .entries()
+                .get(self.selected)
+                .map(|entry| entry.path.clone());
+            if tree.refresh().is_ok() {
+                let entries = tree.entries();
+                self.selected = selected_path
+                    .and_then(|path| entries.iter().position(|entry| entry.path == path))
+                    .unwrap_or(self.selected)
+                    .min(entries.len().saturating_sub(1));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The colour and marker of a row for its git state: changed files get
+    /// a status colour and letter, folders holding changes a dot.
+    fn git_decoration(&self, path: &Path, is_folder: bool) -> Option<(Rgba, char)> {
+        let git = self.git.as_ref()?;
+        if is_folder {
+            return git
+                .folder_has_changes(path)
+                .then(|| (syntax_theme::modified(), '●'));
+        }
+        let status = git.file(path)?;
+        let color = match status {
+            FileStatus::Modified | FileStatus::Renamed => syntax_theme::modified(),
+            FileStatus::Added | FileStatus::Untracked => syntax_theme::added(),
+            FileStatus::Deleted | FileStatus::Conflicted => syntax_theme::removed(),
+        };
+        Some((color, status.letter()))
     }
 
     /// The project folder shown, if it could be read.
@@ -226,12 +312,21 @@ impl FileTreeView {
                 let is_selected = index == self.selected;
                 // Names are coloured by file type, except on the focused
                 // selection, where they must contrast with the accent.
-                let kind = file_colors::kind_of(&entry.name, entry.kind == EntryKind::Directory);
+                let is_folder = entry.kind == EntryKind::Directory;
+                let kind = file_colors::kind_of(&entry.name, is_folder);
+                // A changed file takes its git colour instead (as in VS
+                // Code); a folder keeps its own and just gets the dot.
+                let decoration = self.git_decoration(&entry.path, is_folder);
+                let name_color = match decoration {
+                    Some((color, _)) if !is_folder => color,
+                    _ => file_colors::color(kind),
+                };
                 let (background, text) = match (is_selected, is_focused) {
                     (true, true) => (chrome::accent(), chrome::text_on_accent()),
-                    (true, false) => (chrome::divider(), file_colors::color(kind)),
-                    (false, _) => (chrome::bar_background(), file_colors::color(kind)),
+                    (true, false) => (chrome::divider(), name_color),
+                    (false, _) => (chrome::bar_background(), name_color),
                 };
+                let on_accent = is_selected && is_focused;
                 div()
                     .id(("file-tree-row", index))
                     .flex()
@@ -242,7 +337,26 @@ impl FileTreeView {
                     .bg(background)
                     .text_color(text)
                     .whitespace_nowrap()
-                    .child(format!("{marker}{}", entry.name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(format!("{marker}{}", entry.name)),
+                    )
+                    // The git letter or dot, at the right edge.
+                    .when_some(decoration, |row, (color, letter)| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .pl_2()
+                                .text_color(if on_accent {
+                                    chrome::text_on_accent()
+                                } else {
+                                    color
+                                })
+                                .child(letter.to_string()),
+                        )
+                    })
                     // A click selects the row and opens/toggles it.
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&this.focus_handle, cx);
@@ -263,6 +377,11 @@ impl Render for FileTreeView {
             .and_then(|tree| tree.root().file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let changed_count = self
+            .git
+            .as_ref()
+            .map(GitStatus::changed_count)
+            .filter(|count| *count > 0);
 
         let mut view = div()
             .key_context("FileTree")
@@ -286,8 +405,16 @@ impl Render for FileTreeView {
                     .flex_shrink_0()
                     .h(chrome::TITLE_BAR_HEIGHT)
                     .px_2()
+                    .justify_between()
                     .text_color(chrome::bar_text())
-                    .child(project_name.to_uppercase()),
+                    .child(project_name.to_uppercase())
+                    .when_some(changed_count, |header, count| {
+                        header.child(
+                            div()
+                                .text_color(syntax_theme::modified())
+                                .child(format!("● {count} changed")),
+                        )
+                    }),
             );
 
         if let Some(error) = &self.error {

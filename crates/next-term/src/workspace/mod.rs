@@ -41,6 +41,7 @@
 //! - [`appearance`]: switching colour themes.
 
 mod appearance;
+mod project;
 mod session;
 mod terminal_menu;
 
@@ -129,6 +130,8 @@ pub struct Workspace {
     config: Config,
     /// The project folder: where terminals start and what the tree shows.
     project_root: PathBuf,
+    /// Projects and files used recently (`SPC p p`, `SPC p r`).
+    recent: nt_session::Recent,
     /// The Terminals and Code views: their tabs and split layouts.
     views: Views,
     /// The view for each pane in `views`.
@@ -225,9 +228,14 @@ impl Workspace {
             last_saved_session: None,
             _autosave: None,
             _quit_hook: None,
+            recent: nt_session::Recent::path()
+                .map(|path| nt_session::Recent::load(&path))
+                .unwrap_or_default(),
         };
         workspace.apply_configured_theme();
         let restored = workspace.restore_session(window, cx);
+        let project = workspace.project_root.clone();
+        workspace.remember(|recent| recent.add_project(&project));
         if !restored && let Some(first) = workspace.spawn_terminal(None, None, window, cx) {
             workspace.views.open_tab(ViewKind::Terminals, first);
         }
@@ -293,6 +301,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneId {
+        self.remember(|recent| recent.add_file(&path));
         let title = self.display_path(&path);
         let font = FontSettings::from_config(&self.config);
         let syntax = self.syntax.clone();
@@ -560,10 +569,7 @@ impl Workspace {
             .root()
             .is_some_and(|root| folder.starts_with(root));
         if !in_tree {
-            let root = project_root_of(&folder);
-            self.file_tree
-                .update(cx, |tree, cx| tree.set_root(&root, cx));
-            self.project_root = root;
+            self.set_project_root(project_root_of(&folder), cx);
         }
         self.file_tree
             .update(cx, |tree, cx| tree.reveal(&folder, cx));
@@ -751,12 +757,20 @@ impl Workspace {
 
     /// `SPC b b`: jump to one of the open files.
     fn switch_buffer(&mut self, _: &SwitchBuffer, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_buffers(None, window, cx);
+    }
+
+    /// Lists the open files (only those inside `within`, if given).
+    fn show_buffers(&mut self, within: Option<&Path>, window: &mut Window, cx: &mut Context<Self>) {
         let mut items: Vec<PickerItem> = self
             .panes
             .values()
             .filter_map(|pane| match &pane.view {
                 PaneView::Editor(view) => {
                     let view = view.read(cx);
+                    if within.is_some_and(|folder| !view.path().starts_with(folder)) {
+                        return None;
+                    }
                     Some(PickerItem {
                         label: view.title(),
                         detail: String::new(),
@@ -812,6 +826,16 @@ impl Workspace {
                     // Runs in the focused pane, like typing its keys.
                     let binding = &leader::BINDINGS[*index];
                     window.dispatch_action((binding.action)(), cx);
+                }
+                PickerEvent::Picked(PickTarget::Folder(folder)) => {
+                    this.reveal_in_tree(&folder.clone(), window, cx);
+                }
+                PickerEvent::Picked(PickTarget::Project(root)) => {
+                    // Opens the file finder: close this picker first, not
+                    // after (that would close the new one).
+                    let root = root.clone();
+                    this.picker = None;
+                    return this.open_project(root, window, cx);
                 }
                 PickerEvent::Picked(target) => this.open_target(target.clone(), window, cx),
                 PickerEvent::Dismissed => {
@@ -1359,6 +1383,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::select_theme))
             .on_action(cx.listener(Self::next_theme))
             .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::switch_project))
+            .on_action(cx.listener(Self::find_folder))
+            .on_action(cx.listener(Self::recent_files))
+            .on_action(cx.listener(Self::project_buffers))
+            .on_action(cx.listener(Self::project_tree))
+            .on_action(cx.listener(Self::project_terminal))
+            .on_action(cx.listener(Self::close_project_files))
+            .on_action(cx.listener(Self::refresh_project))
             .on_action(cx.listener(Self::balance_splits))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(|this, _: &FocusPane1, w, cx| this.focus_pane_number(1, w, cx)))
