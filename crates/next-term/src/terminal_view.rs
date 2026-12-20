@@ -21,6 +21,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt as _;
 use gpui::{
@@ -31,12 +32,12 @@ use gpui::{
 };
 use nt_config::Config;
 use nt_terminal::{
-    CellPosition, KeyInput, SelectionKind, Terminal, TerminalEvent, TerminalEvents,
-    TerminalOptions, Theme,
+    CellPosition, KeyInput, SelectionKind, Terminal, TerminalEvent, TerminalEvents, TerminalOptions,
 };
 
 use crate::actions::{
-    Copy, DecreaseFontSize, IncreaseFontSize, Paste, ResetFontSize, ScrollPageDown, ScrollPageUp,
+    ClearScrollback, Copy, DecreaseFontSize, IncreaseFontSize, Paste, ResetFontSize, ResetTerminal,
+    ScrollPageDown, ScrollPageUp,
 };
 use crate::font::{CellMetrics, FontSettings};
 use crate::terminal_paint;
@@ -59,7 +60,13 @@ pub enum TerminalViewEvent {
     BroadcastPaste(String),
     /// The program exited; the pane has nothing more to show.
     Exited,
+    /// Right click: show the pane's menu at this window position.
+    ContextMenu(Point<Pixels>),
 }
+
+/// How long a new shell gets to start before a resume command is typed
+/// into it (some shells drop input typed while they initialise).
+const RESUME_DELAY: Duration = Duration::from_millis(700);
 
 /// A pane showing one terminal session.
 pub struct TerminalView {
@@ -102,10 +109,12 @@ impl Focusable for TerminalView {
 
 impl TerminalView {
     /// Starts the user's shell (or the configured program) in
-    /// `working_directory` and returns a view showing it.
+    /// `working_directory` and returns a view showing it. `resume`, if
+    /// given, is typed into the shell once it's up (to restart an agent).
     pub fn spawn(
         config: &Config,
         working_directory: &Path,
+        resume: Option<String>,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
         let options = TerminalOptions {
@@ -113,7 +122,7 @@ impl TerminalView {
             args: config.terminal.shell_args.clone(),
             working_directory: Some(working_directory.to_path_buf()),
             scrollback_lines: config.terminal.scrollback_lines,
-            theme: Theme::default(),
+            theme: crate::theme::terminal_theme(),
             // The real size is set on the first frame, once the pane is laid out.
             size: Default::default(),
         };
@@ -122,8 +131,20 @@ impl TerminalView {
         let font = FontSettings::from_config(config);
         let option_as_meta = config.terminal.option_as_meta;
 
+        let terminal = Arc::new(terminal);
+        if let Some(command) = resume {
+            let terminal = terminal.clone();
+            let timer = cx.background_executor().timer(RESUME_DELAY);
+            cx.foreground_executor()
+                .spawn(async move {
+                    timer.await;
+                    terminal.write(format!("{command}\r").into_bytes());
+                })
+                .detach();
+        }
+
         Ok(cx.new(|cx| Self {
-            terminal: Arc::new(terminal),
+            terminal,
             focus_handle: cx.focus_handle(),
             default_font_size: font.size,
             font,
@@ -152,6 +173,18 @@ impl TerminalView {
     /// coming from another pane.
     pub fn write_input(&self, bytes: Vec<u8>) {
         self.terminal.write(bytes);
+    }
+
+    /// The command line of the program in the foreground, if it isn't the
+    /// shell (e.g. an AI agent), for saving the session.
+    pub fn foreground_command(&self) -> Option<Vec<String>> {
+        self.terminal.foreground_command()
+    }
+
+    /// Switches to the active theme's colours.
+    pub fn apply_theme(&self, cx: &mut Context<Self>) {
+        self.terminal.set_theme(crate::theme::terminal_theme());
+        cx.notify();
     }
 
     /// The folder the terminal is in (follows `cd`), if the system says.
@@ -272,6 +305,29 @@ impl TerminalView {
 
     fn decrease_font_size(&mut self, _: &DecreaseFontSize, _: &mut Window, cx: &mut Context<Self>) {
         self.set_font_size(self.font.size - px(1.0), cx);
+    }
+
+    fn clear_scrollback(&mut self, _: &ClearScrollback, _: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.clear_history();
+        cx.notify();
+    }
+
+    fn reset_terminal(&mut self, _: &ResetTerminal, _: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.reset();
+        cx.notify();
+    }
+
+    /// Right click: focus this pane and ask the workspace for its menu.
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        cx.emit(TerminalViewEvent::Focused);
+        cx.emit(TerminalViewEvent::ContextMenu(event.position));
+        cx.stop_propagation();
     }
 
     fn reset_font_size(&mut self, _: &ResetFontSize, _: &mut Window, cx: &mut Context<Self>) {
@@ -411,6 +467,9 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::increase_font_size))
             .on_action(cx.listener(Self::decrease_font_size))
             .on_action(cx.listener(Self::reset_font_size))
+            .on_action(cx.listener(Self::clear_scrollback))
+            .on_action(cx.listener(Self::reset_terminal))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

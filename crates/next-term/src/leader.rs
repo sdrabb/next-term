@@ -14,9 +14,9 @@
 use gpui::Action;
 
 use crate::actions::{
-    ClosePane, FindFile, FocusDown, FocusLeft, FocusNextPane, FocusRight, FocusUp, Quit, Save,
-    SearchBuffer, SearchProject, SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView,
-    ToggleDiff, ToggleFileTree, ToggleMaximize, ToggleWhitespace,
+    ClosePane, FindFile, FocusDown, FocusLeft, FocusNextPane, FocusRight, FocusUp, NextTheme, Quit,
+    Save, SearchBuffer, SearchProject, SelectTheme, SplitHorizontally, SplitVertically,
+    SwitchBuffer, SwitchView, ToggleDiff, ToggleFileTree, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A complete leader sequence and what it does.
@@ -38,6 +38,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("q", "quit"),
     ("s", "search"),
     ("t", "toggles"),
+    ("T", "themes"),
     ("w", "windows"),
 ];
 
@@ -57,6 +58,8 @@ pub const BINDINGS: &[Binding] = &[
     bind("ss", "search in this file", || Box::new(SearchBuffer)),
     bind("sp", "search in project", || Box::new(SearchProject)),
     bind("tw", "whitespace marks", || Box::new(ToggleWhitespace)),
+    bind("Ts", "choose theme", || Box::new(SelectTheme)),
+    bind("Tn", "next theme", || Box::new(NextTheme)),
     bind("w/", "split right", || Box::new(SplitVertically)),
     bind("w-", "split below", || Box::new(SplitHorizontally)),
     bind("wd", "close pane", || Box::new(ClosePane)),

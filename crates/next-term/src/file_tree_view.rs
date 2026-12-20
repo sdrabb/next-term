@@ -24,6 +24,7 @@ use nt_project::{EntryKind, FileTree};
 
 use crate::actions::{Activate, Collapse, Dismiss, Expand, SelectNext, SelectPrevious};
 use crate::chrome;
+use crate::file_colors;
 
 /// Height of one row.
 const ROW_HEIGHT: f32 = 22.0;
@@ -223,10 +224,13 @@ impl FileTreeView {
                     (EntryKind::File, _) => "  ",
                 };
                 let is_selected = index == self.selected;
+                // Names are coloured by file type, except on the focused
+                // selection, where they must contrast with the accent.
+                let kind = file_colors::kind_of(&entry.name, entry.kind == EntryKind::Directory);
                 let (background, text) = match (is_selected, is_focused) {
                     (true, true) => (chrome::accent(), chrome::text_on_accent()),
-                    (true, false) => (chrome::divider(), chrome::bar_text()),
-                    (false, _) => (chrome::bar_background(), chrome::bar_text()),
+                    (true, false) => (chrome::divider(), file_colors::color(kind)),
+                    (false, _) => (chrome::bar_background(), file_colors::color(kind)),
                 };
                 div()
                     .id(("file-tree-row", index))

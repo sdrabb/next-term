@@ -11,7 +11,7 @@
 //!
 //! Module overview:
 //! - [`actions`]: named commands (split, copy, ...) and their shortcuts.
-//! - [`chrome`]: colours and sizes of tab bar, title bars and dividers.
+//! - [`chrome`]: colours (from the active theme) and sizes of bars and dividers.
 //! - [`font`]: font settings and cell sizes shared by terminals and editors.
 //! - [`workspace`]: the root view of a window; owns and lays out the panes.
 //! - [`terminal_view`]: a pane showing one terminal session.
@@ -21,12 +21,17 @@
 //! - [`editor_line`]: lays out one editor line (tabs, colours, cursor).
 //! - [`syntax_theme`]: colours for syntax highlighting and diffs.
 //! - [`leader`]: Spacemacs-style `Space` key sequences and their commands.
-//! - [`picker`]: the find-file / search popup.
+//! - [`picker`]: the find-file / search / theme popup.
+//! - [`context_menu`]: the right-click menu.
+//! - [`file_colors`]: file tree colours by file type.
+//! - [`theme`]: the active theme as terminal colours.
 
 mod actions;
 mod chrome;
+mod context_menu;
 mod editor_line;
 mod editor_view;
+mod file_colors;
 mod file_tree_view;
 mod font;
 mod leader;
@@ -34,6 +39,7 @@ mod picker;
 mod syntax_theme;
 mod terminal_paint;
 mod terminal_view;
+mod theme;
 mod workspace;
 
 use std::path::PathBuf;
@@ -71,6 +77,14 @@ fn main() {
             cx.new(|cx| Workspace::new(&config, project_root, window, cx))
         })
         .detach_and_log_err(cx);
+
+        // Closing the last window quits (the session was saved just before).
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
         // Bring the app to the front when it starts.
         cx.activate(true);

@@ -174,6 +174,14 @@ impl EditorView {
             .is_some_and(|editor| editor.buffer().is_modified())
     }
 
+    /// The cursor position (where it will be, while still loading).
+    pub fn cursor(&self) -> Position {
+        match &self.editor {
+            Some(editor) => editor.cursor(),
+            None => self.pending_cursor.unwrap_or_default(),
+        }
+    }
+
     /// The whole text, if loaded (for searching in it).
     pub fn text(&self) -> Option<String> {
         self.editor.as_ref().map(|editor| editor.buffer().to_text())

@@ -29,7 +29,7 @@ use serde::Deserialize;
 ///
 /// `#[serde(default)]` on each struct means a partial file is fine: missing
 /// fields take their value from the struct's `Default` implementation.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Font used for terminals and the editor.
@@ -38,6 +38,80 @@ pub struct Config {
     pub terminal: TerminalConfig,
     /// Settings for the code editor.
     pub editor: EditorConfig,
+    /// Colour theme, e.g. "dracula" (see the theme list with `SPC T s`).
+    /// A theme picked in the app takes precedence; it's remembered in the
+    /// session.
+    pub theme: Option<String>,
+    /// AI agent CLIs that a restored session starts again, resuming their
+    /// last conversation. See [`AgentConfig`].
+    pub agents: Vec<AgentConfig>,
+}
+
+/// An AI agent CLI that sessions know how to resume.
+///
+/// When next-term quits while `name` runs in a terminal, the next start
+/// opens a terminal in the same folder and types `resume` into it.
+///
+/// ```toml
+/// [[agents]]
+/// name = "claude"
+/// resume = "claude --continue"
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// The program's name, as in its command line (e.g. "claude"). Also
+    /// matched when it runs through an interpreter (`node .../copilot`).
+    pub name: String,
+    /// The command that resumes its most recent conversation.
+    pub resume: String,
+}
+
+impl AgentConfig {
+    fn new(name: &str, resume: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            resume: resume.to_string(),
+        }
+    }
+
+    /// The agents known out of the box.
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            Self::new("claude", "claude --continue"),
+            Self::new("copilot", "copilot --continue"),
+            Self::new("pi", "pi --continue"),
+        ]
+    }
+
+    /// The agent among `agents` that `command` (a program's command line)
+    /// is running, if any. Looks at the program and, for scripts run by an
+    /// interpreter like `node`, its first argument.
+    pub fn find<'a>(agents: &'a [AgentConfig], command: &[String]) -> Option<&'a AgentConfig> {
+        let file_name = |argument: &String| {
+            std::path::Path::new(argument)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        command
+            .iter()
+            .take(2)
+            .map(file_name)
+            .find_map(|name| agents.iter().find(|agent| agent.name == name))
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            font: FontConfig::default(),
+            terminal: TerminalConfig::default(),
+            editor: EditorConfig::default(),
+            theme: None,
+            agents: AgentConfig::defaults(),
+        }
+    }
 }
 
 /// Settings for the code editor.
@@ -182,6 +256,32 @@ mod tests {
         // Not set in the file, so still the default.
         assert_eq!(config.font.line_height, 1.25);
         assert!(config.editor.render_whitespace);
+    }
+
+    #[test]
+    fn agents_are_recognised_directly_or_through_an_interpreter() {
+        let agents = AgentConfig::defaults();
+        let command = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let name =
+            |parts: &[&str]| AgentConfig::find(&agents, &command(parts)).map(|a| a.name.clone());
+        assert_eq!(name(&["/usr/local/bin/claude"]), Some("claude".into()));
+        assert_eq!(
+            name(&["node", "/opt/bin/copilot", "--x"]),
+            Some("copilot".into())
+        );
+        assert_eq!(name(&["vim", "pi"]), Some("pi".into()));
+        assert_eq!(name(&["vim", "notes.txt"]), None);
+    }
+
+    #[test]
+    fn agents_and_theme_can_be_configured() {
+        let config = Config::parse(
+            "theme = \"nord\"\n[[agents]]\nname = \"aider\"\nresume = \"aider --restore-chat-history\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.theme.as_deref(), Some("nord"));
+        assert_eq!(config.agents.len(), 1);
+        assert_eq!(config.agents[0].name, "aider");
     }
 
     #[test]

@@ -53,6 +53,11 @@ actions!(
         SearchProject, // search text in the project (SPC /)
         SwitchBuffer,  // list of open files (SPC b b)
         SearchBuffer,  // search lines of the current file (SPC s s)
+        ShowTerminals, // go to the Terminals view
+        ShowCode,      // go to the Code view
+        ShowInCode,    // open the focused terminal's folder in the Code view
+        SelectTheme,   // theme picker (SPC T s)
+        NextTheme,     // next theme (SPC T n)
     ]
 );
 
@@ -84,6 +89,8 @@ actions!(
         IncreaseFontSize,
         DecreaseFontSize,
         ResetFontSize,
+        ClearScrollback,
+        ResetTerminal,
     ]
 );
 
@@ -139,6 +146,9 @@ pub fn register(cx: &mut App) {
         // Not a Terminator shortcut: switches between the Terminals view
         // (agent sessions) and the Code view (file tree and editors).
         KeyBinding::new("f8", SwitchView, workspace),
+        // F8 is a media key on Mac keyboards (it needs Fn there), so also
+        // Ctrl+` as in VS Code's "toggle terminal".
+        KeyBinding::new("ctrl-`", SwitchView, workspace),
         // File tree navigation (Vim keys and arrows).
         KeyBinding::new("j", SelectNext, file_tree),
         KeyBinding::new("down", SelectNext, file_tree),
@@ -169,6 +179,9 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, workspace),
             KeyBinding::new("cmd-b", ToggleFileTree, workspace),
             KeyBinding::new("cmd-s", Save, editor),
+            // Straight to a view.
+            KeyBinding::new("cmd-1", ShowTerminals, workspace),
+            KeyBinding::new("cmd-2", ShowCode, workspace),
             // VS Code's finder and project search.
             KeyBinding::new("cmd-p", FindFile, workspace),
             KeyBinding::new("cmd-shift-f", SearchProject, workspace),

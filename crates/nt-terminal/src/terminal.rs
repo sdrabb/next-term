@@ -164,8 +164,9 @@ pub struct Terminal {
     pty: EventLoopSender,
     /// Current size, shared with [`EventProxy`] to answer size queries.
     size: Arc<Mutex<TerminalSize>>,
-    /// Colours used to resolve the screen into a [`Snapshot`].
-    theme: Theme,
+    /// Colours used to resolve the screen into a [`Snapshot`]. Shared with
+    /// [`EventProxy`], and replaceable at runtime ([`Self::set_theme`]).
+    theme: Arc<Mutex<Theme>>,
     /// A second handle on the PTY's master side, to ask which process
     /// runs in the foreground (see [`Self::working_directory`]).
     pty_file: Option<File>,
@@ -180,6 +181,7 @@ impl Terminal {
 
         let (event_tx, event_rx) = unbounded();
         let size = Arc::new(Mutex::new(options.size));
+        let theme = Arc::new(Mutex::new(options.theme));
 
         // The proxy needs the PTY channel to answer the program's queries,
         // but that channel only exists once the event loop is created, and
@@ -190,7 +192,7 @@ impl Terminal {
             events: event_tx,
             pty: pty_slot.clone(),
             size: size.clone(),
-            theme: options.theme.clone(),
+            theme: theme.clone(),
         };
 
         let term_config = TermConfig {
@@ -230,7 +232,7 @@ impl Terminal {
             term,
             pty: pty_sender,
             size,
-            theme: options.theme,
+            theme,
             pty_file,
             shell_pid,
         };
@@ -354,7 +356,40 @@ impl Terminal {
 
     /// Copies the visible screen, for drawing. See [`Snapshot`].
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot::capture(&self.term.lock(), &self.theme)
+        let theme = self
+            .theme
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Snapshot::capture(&self.term.lock(), &theme)
+    }
+
+    /// The command line of the program running in the foreground, if it
+    /// isn't the shell itself (e.g. `["claude"]` while Claude Code runs).
+    pub fn foreground_command(&self) -> Option<Vec<String>> {
+        process::foreground_command(self.pty_file.as_ref()?, self.shell_pid)
+    }
+
+    /// Switches to other colours (the next snapshot uses them).
+    pub fn set_theme(&self, theme: Theme) {
+        *self
+            .theme
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = theme;
+    }
+
+    /// Forgets the scrollback history and asks the shell to redraw its
+    /// prompt at the top (Ctrl+L), like `clear`.
+    pub fn clear_history(&self) {
+        self.term.lock().grid_mut().clear_history();
+        self.write(b"\x0c".as_slice());
+    }
+
+    /// Resets the terminal state (modes, colours, charset), like `reset`.
+    /// Useful when a program left the terminal in a garbled state.
+    pub fn reset(&self) {
+        use alacritty_terminal::vte::ansi::Handler as _;
+        self.term.lock().reset_state();
+        self.write(b"\x0c".as_slice());
     }
 
     /// Sends a message to the background thread. Failing means the thread
@@ -386,7 +421,7 @@ struct EventProxy {
     /// Current terminal size, to answer size queries.
     size: Arc<Mutex<TerminalSize>>,
     /// Theme, to answer colour queries.
-    theme: Theme,
+    theme: Arc<Mutex<Theme>>,
 }
 
 impl EventProxy {
@@ -418,7 +453,11 @@ impl EventProxy {
             i if i == NamedColor::Background as usize => Color::Named(NamedColor::Background),
             _ => Color::Named(NamedColor::Cursor),
         };
-        self.theme.resolve(color, &no_overrides)
+        let theme = self
+            .theme
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        theme.resolve(color, &no_overrides)
     }
 }
 
@@ -499,6 +538,18 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Starts `/bin/sh -c <script>` in a terminal of the given size.
+    /// An interactive `sh`: with job control, so each command it runs
+    /// gets its own foreground process group, like in a real terminal.
+    fn spawn_interactive_shell() -> (Terminal, TerminalEvents) {
+        Terminal::spawn(TerminalOptions {
+            program: Some("/bin/sh".into()),
+            args: vec!["-i".into()],
+            scrollback_lines: 100,
+            ..TerminalOptions::default()
+        })
+        .expect("spawn terminal")
+    }
+
     fn spawn_script(script: &str) -> (Terminal, TerminalEvents) {
         Terminal::spawn(TerminalOptions {
             program: Some("/bin/sh".into()),
@@ -549,6 +600,18 @@ mod tests {
         assert!(wait_until(
             || terminal.working_directory() == Some(PathBuf::from("/"))
         ));
+    }
+
+    #[test]
+    fn foreground_command_names_the_running_program() {
+        // A shell that runs `sleep` as a job in the foreground.
+        let (terminal, _events) = spawn_interactive_shell();
+        terminal.write(b"sleep 3\r".as_slice());
+        assert!(wait_until(|| terminal.foreground_command().is_some_and(
+            |command| command
+                .first()
+                .is_some_and(|program| program.ends_with("sleep"))
+        )));
     }
 
     #[test]

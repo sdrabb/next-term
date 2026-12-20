@@ -115,6 +115,11 @@ impl Views {
         }
     }
 
+    /// Replaces the tabs of view `kind` (when restoring a session).
+    pub fn set_tabs(&mut self, kind: ViewKind, tabs: Option<Tabs>) {
+        *self.slot(kind) = tabs;
+    }
+
     /// The view holding `pane`, if any.
     pub fn view_of(&self, pane: PaneId) -> Option<ViewKind> {
         ViewKind::ALL.into_iter().find(|&kind| {

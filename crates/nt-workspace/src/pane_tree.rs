@@ -74,6 +74,35 @@ pub struct Split {
     pub ratios: Vec<f32>,
 }
 
+/// Makes a saved tree valid (see [`PaneTree::from_root`]).
+fn tidy(node: Node) -> Option<Node> {
+    let Node::Split(split) = node else {
+        return Some(node);
+    };
+    let ratios_fit =
+        split.ratios.len() == split.children.len() && split.ratios.iter().all(|r| *r > 0.0);
+    let mut children = Vec::new();
+    let mut ratios = Vec::new();
+    for (index, child) in split.children.into_iter().enumerate() {
+        if let Some(child) = tidy(child) {
+            children.push(child);
+            ratios.push(if ratios_fit { split.ratios[index] } else { 1.0 });
+        }
+    }
+    match children.len() {
+        0 => None,
+        1 => children.pop(),
+        _ => {
+            let total: f32 = ratios.iter().sum();
+            Some(Node::Split(Split {
+                axis: split.axis,
+                children,
+                ratios: ratios.into_iter().map(|ratio| ratio / total).collect(),
+            }))
+        }
+    }
+}
+
 /// A rectangle in the unit square: `x` and `y` are the top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -119,6 +148,14 @@ impl PaneTree {
         Self {
             root: Node::Pane(first),
         }
+    }
+
+    /// A layout from a saved tree (see the `nt-session` crate). The tree is
+    /// tidied: splits with one child are replaced by that child, and ratios
+    /// that don't fit (wrong count, zero, negative) are made equal.
+    /// `None` if it has no panes.
+    pub fn from_root(root: Node) -> Option<Self> {
+        tidy(root).map(|root| Self { root })
     }
 
     /// The root node, for the UI to render recursively.
@@ -413,6 +450,40 @@ mod tests {
             .find(|(id, _)| *id == pane)
             .unwrap()
             .1
+    }
+
+    #[test]
+    fn saved_trees_are_tidied() {
+        let saved = Node::Split(Split {
+            axis: Axis::Horizontal,
+            children: vec![
+                Node::Pane(PaneId(1)),
+                // A split left with one child collapses into it.
+                Node::Split(Split {
+                    axis: Axis::Vertical,
+                    children: vec![Node::Pane(PaneId(2))],
+                    ratios: vec![1.0],
+                }),
+            ],
+            // Wrong count: replaced by equal shares.
+            ratios: vec![1.0],
+        });
+        let tree = PaneTree::from_root(saved).unwrap();
+        let Node::Split(split) = tree.root() else {
+            panic!("expected a split");
+        };
+        assert_eq!(
+            split.children,
+            vec![Node::Pane(PaneId(1)), Node::Pane(PaneId(2))]
+        );
+        assert_eq!(split.ratios, vec![0.5, 0.5]);
+
+        let empty = Node::Split(Split {
+            axis: Axis::Vertical,
+            children: Vec::new(),
+            ratios: Vec::new(),
+        });
+        assert!(PaneTree::from_root(empty).is_none());
     }
 
     #[test]

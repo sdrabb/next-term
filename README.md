@@ -29,13 +29,63 @@ The window has two views, each with its own tabs and splits:
   Ctrl+Shift+T opens another session in a new tab.
 - **Code**: the project file tree and editors.
 
-**F8** switches between them (or click their names in the bar at the top).
+**F8** or **Ctrl+`** switches between them (or click their names in the bar
+at the top; on macOS also Cmd+1 / Cmd+2). On Mac keyboards F8 is a media
+key: press Fn+F8, or use Ctrl+`.
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
 
 The Code view follows your terminal: `cd` somewhere, press F8, and the file
 tree opens at that folder. A folder outside the current project switches
 the tree (and the finder and search) to that folder's git repository.
+With several terminals, it follows the one you last used in the Terminals
+view (the focused pane of the shown tab). The project's name is shown in
+the bar ("Code · name").
+
+Right-click a terminal for a menu: copy/paste, split, new tab, maximise,
+close, broadcast, clear scrollback, reset, zoom, open its folder in Code,
+and themes.
+
+## Sessions
+
+next-term remembers each project folder's window: both views, their tabs
+and splits, each terminal's folder, and each open file with its cursor.
+Starting next-term in the same folder brings it all back.
+
+If an AI agent was running in a terminal, it's started again with its
+"continue the last conversation" command:
+
+| Agent | Resumed with |
+|---|---|
+| claude | `claude --continue` |
+| copilot | `copilot --continue` |
+| pi | `pi --continue` |
+
+Other programs aren't restarted; their terminal opens in the same folder.
+Add or change agents in the settings (this replaces the list above):
+
+```toml
+[[agents]]
+name = "claude"
+resume = "claude --continue"
+```
+
+Sessions are saved every few seconds and when the app closes, in
+`~/.local/state/next-term/sessions/` (Linux) or
+`~/Library/Application Support/next-term/sessions/` (macOS). Delete the
+file to start fresh.
+
+## Themes
+
+`SPC T s` lists the themes (moving through the list previews them),
+`SPC T n` goes to the next one. Built in: Catppuccin Mocha (default) and
+Latte (light), Dracula, Gruvbox Dark, Nord, One Dark, Solarized Dark and
+Light, Spacemacs Dark, Tokyo Night. Set one in the settings with
+`theme = "dracula"`; a theme picked in the app wins and is remembered.
+
+The file tree colours file names by type (each language family, Yocto
+recipes, config, docs, build files, media; generated and hidden files are
+faint), using the theme's colours.
 
 ## Leader keys (Spacemacs style)
 
@@ -57,6 +107,7 @@ sequence. A panel at the bottom shows which keys can come next.
 | `SPC w h j k l` / `SPC w w` | Move to the pane left/down/up/right / next |
 | `SPC w d` / `SPC w m` | Close / maximise the pane |
 | `SPC '` | Switch to the Terminals view |
+| `SPC T s` / `SPC T n` | Choose a theme / next theme |
 | `SPC q q` | Quit |
 
 In the finder: type to filter, Up/Down (or Ctrl+N/Ctrl+P) to move, Enter
@@ -130,6 +181,9 @@ option_as_meta = false    # true: Option/Alt sends ESC+key
 
 [editor]
 render_whitespace = true  # show spaces as · and tabs as →
+
+# Top level (before any [section]):
+# theme = "tokyo-night"
 ```
 
 ## Code layout
@@ -143,3 +197,5 @@ render_whitespace = true  # show spaces as · and tabs as →
 | `crates/nt-editor` | Text buffer, Vim editing, git diff; no UI code |
 | `crates/nt-syntax` | Language detection and tree-sitter highlighting; no UI code |
 | `crates/nt-config` | Loads settings |
+| `crates/nt-theme` | Colour themes; no UI code |
+| `crates/nt-session` | Saving/restoring the window layout; no UI code |

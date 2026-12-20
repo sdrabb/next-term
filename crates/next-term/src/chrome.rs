@@ -1,68 +1,72 @@
 //! Colours and sizes of the window "chrome": everything around the panes'
 //! content, such as the tab bar, pane title bars and split dividers.
 //!
-//! Kept in one place so the look can be changed (and later made
-//! configurable) without hunting through view code. The palette matches the
-//! terminal's default theme in `nt_terminal::Theme`.
+//! Colours come from the active theme (`nt_theme::current()`), so switching
+//! themes changes them all; views just redraw.
 
 use gpui::{Pixels, Rgba, px, rgb};
 
-/// Window background, behind everything.
-pub fn window_background() -> Rgba {
-    rgb(0x1e1e2e)
+/// The active theme's colours.
+fn theme() -> &'static nt_theme::Theme {
+    nt_theme::current()
 }
 
-/// Background of bars (tab bar, unfocused pane title bars).
+/// Window background, behind everything.
+pub fn window_background() -> Rgba {
+    rgb(theme().ui.background)
+}
+
+/// Background of the tab bar, pane title bars, sidebar and popups.
 pub fn bar_background() -> Rgba {
-    rgb(0x313244)
+    rgb(theme().ui.surface)
 }
 
 /// Text on bars.
 pub fn bar_text() -> Rgba {
-    rgb(0xa6adc8)
+    rgb(theme().ui.subtext)
 }
 
 /// Highlight for the focused pane's title bar and the active tab.
 pub fn accent() -> Rgba {
-    rgb(0x89b4fa)
+    rgb(theme().ui.accent)
 }
 
-/// Title bars while broadcasting, so it's obvious input goes everywhere
-/// (Terminator uses red for the same reason).
+/// Title bar colour while broadcasting, so it's obvious that typing goes
+/// to every terminal.
 pub fn broadcast() -> Rgba {
-    rgb(0xf38ba8)
+    rgb(theme().status.removed)
 }
 
-/// Text drawn on top of `accent()` or `broadcast()`.
+/// Text drawn on top of an accent-coloured background.
 pub fn text_on_accent() -> Rgba {
-    rgb(0x1e1e2e)
+    rgb(theme().ui.background)
 }
 
 /// Error messages.
 pub fn error_text() -> Rgba {
-    rgb(0xf38ba8)
+    rgb(theme().status.removed)
 }
 
-/// Lines between split panes.
+/// Lines between split panes, and selected rows.
 pub fn divider() -> Rgba {
-    rgb(0x45475a)
+    rgb(theme().ui.overlay)
 }
 
-/// Thickness of the lines between split panes.
+/// Background of the shown view's name in the view bar (Terminals / Code).
+pub fn view_active() -> Rgba {
+    rgb(theme().ui.accent_alt)
+}
+
+/// Faint text for hints, e.g. "F8 → Code".
+pub fn hint_text() -> Rgba {
+    rgb(theme().ui.muted)
+}
+
+/// Thickness of the line between split panes.
 pub const DIVIDER_THICKNESS: Pixels = px(1.0);
 
 /// Height of each pane's title bar.
 pub const TITLE_BAR_HEIGHT: Pixels = px(20.0);
 
-/// Height of the tab bar (shown only with more than one tab).
+/// Height of the tab bar.
 pub const TAB_BAR_HEIGHT: Pixels = px(26.0);
-
-/// Background of the shown view's name in the view bar (Terminals / Code).
-pub fn view_active() -> Rgba {
-    rgb(0xcba6f7)
-}
-
-/// Faint text for hints, e.g. "F8 → Code".
-pub fn hint_text() -> Rgba {
-    rgb(0x7f849c)
-}

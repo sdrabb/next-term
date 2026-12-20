@@ -6,7 +6,8 @@
 //! - **Files** (`SPC p f`): every file in the project, fuzzy-matched;
 //! - **Buffers** (`SPC b b`): the open files, fuzzy-matched;
 //! - **Lines** (`SPC s s`): lines of the current file matching a search;
-//! - **Search** (`SPC /`): lines of every project file matching a search.
+//! - **Search** (`SPC /`): lines of every project file matching a search;
+//! - **Themes** (`SPC T s`): the colour themes, previewed as you move.
 //!
 //! Filtering and searching run on background threads, so the list stays
 //! responsive on large projects; results of outdated queries are dropped.
@@ -47,6 +48,7 @@ pub enum PickerKind {
     Buffers,
     Lines,
     Search,
+    Themes,
 }
 
 impl PickerKind {
@@ -56,22 +58,31 @@ impl PickerKind {
             PickerKind::Buffers => "Open files",
             PickerKind::Lines => "Search in file",
             PickerKind::Search => "Search in project",
+            PickerKind::Themes => "Theme (moving previews it)",
         }
     }
 
-    /// Files and buffers are fuzzy-matched; the others are text searches.
+    /// Files, buffers and themes are fuzzy-matched; the others are text
+    /// searches.
     fn is_fuzzy(self) -> bool {
-        matches!(self, PickerKind::Files | PickerKind::Buffers)
+        matches!(
+            self,
+            PickerKind::Files | PickerKind::Buffers | PickerKind::Themes
+        )
     }
 }
 
-/// Where choosing an item goes.
+/// What choosing an item does.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PickTarget {
-    /// The file to open.
-    pub path: PathBuf,
-    /// Line and column (from 0) to put the cursor on, if any.
-    pub position: Option<(usize, usize)>,
+pub enum PickTarget {
+    /// Open a file.
+    File {
+        path: PathBuf,
+        /// Line and column (from 0) to put the cursor on, if any.
+        position: Option<(usize, usize)>,
+    },
+    /// Switch to the theme with this name.
+    Theme(&'static str),
 }
 
 /// What the picker tells its owner.
@@ -79,6 +90,8 @@ pub struct PickTarget {
 pub enum PickerEvent {
     /// The user chose this.
     Picked(PickTarget),
+    /// The highlighted item changed (themes are previewed this way).
+    Previewed(PickTarget),
     /// The user closed the picker without choosing.
     Dismissed,
 }
@@ -166,7 +179,7 @@ impl Picker {
                 list_files(&root, MAX_FILES)
                     .into_iter()
                     .map(|relative| PickerItem {
-                        target: PickTarget {
+                        target: PickTarget::File {
                             path: root.join(&relative),
                             position: None,
                         },
@@ -194,6 +207,23 @@ impl Picker {
         picker.candidates = Arc::new(items);
         picker.refresh(cx);
         picker
+    }
+
+    /// The colour themes, starting on the active one.
+    pub fn themes(cx: &mut Context<Self>) -> Self {
+        let items = nt_theme::THEMES
+            .iter()
+            .map(|theme| PickerItem {
+                label: theme.label.to_string(),
+                detail: if theme.name == nt_theme::current().name {
+                    "● ".to_string()
+                } else {
+                    "  ".to_string()
+                },
+                target: PickTarget::Theme(theme.name),
+            })
+            .collect();
+        Self::items(PickerKind::Themes, items, cx)
     }
 
     /// Search in the lines of one file.
@@ -224,12 +254,13 @@ impl Picker {
         let query = self.query.clone();
         let kind = self.kind;
         let work = match kind {
-            PickerKind::Files | PickerKind::Buffers => {
+            PickerKind::Files | PickerKind::Buffers | PickerKind::Themes => {
                 let candidates = self.candidates.clone();
+                let paths = kind != PickerKind::Themes;
                 cx.background_executor().spawn(async move {
                     let labels: Vec<&str> =
                         candidates.iter().map(|item| item.label.as_str()).collect();
-                    let matches = fuzzy_filter(&query, &labels, MAX_RESULTS + 1, true);
+                    let matches = fuzzy_filter(&query, &labels, MAX_RESULTS + 1, paths);
                     let truncated = matches.len() > MAX_RESULTS;
                     let rows = matches
                         .into_iter()
@@ -265,7 +296,7 @@ impl Picker {
                             content,
                             &ranges,
                             format!("{:>5}  ", line + 1),
-                            PickTarget {
+                            PickTarget::File {
                                 path: path.clone(),
                                 position: Some((line, column)),
                             },
@@ -292,7 +323,7 @@ impl Picker {
                                 &found.text,
                                 &found.ranges,
                                 format!("{}:{}  ", found.path, found.line + 1),
-                                PickTarget {
+                                PickTarget::File {
                                     path: root.join(&found.path),
                                     position: Some((found.line, column)),
                                 },
@@ -366,6 +397,11 @@ impl Picker {
         self.selected = (self.selected as isize + delta).clamp(0, last) as usize;
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        if self.kind == PickerKind::Themes
+            && let Some(row) = self.rows.get(self.selected)
+        {
+            cx.emit(PickerEvent::Previewed(row.item.target.clone()));
+        }
         cx.notify();
     }
 

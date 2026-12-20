@@ -30,6 +30,21 @@ impl Tab {
         }
     }
 
+    /// A tab from a saved layout. `focused` falls back to the first pane
+    /// if it isn't in the tree.
+    pub fn from_tree(tree: PaneTree, focused: PaneId, zoomed: bool) -> Self {
+        let focused = if tree.contains(focused) {
+            focused
+        } else {
+            tree.panes()[0]
+        };
+        Self {
+            tree,
+            focused,
+            zoomed,
+        }
+    }
+
     /// The focused pane.
     pub fn focused(&self) -> PaneId {
         self.focused
@@ -128,6 +143,15 @@ impl Tabs {
             tabs: vec![Tab::new(first)],
             active: 0,
         }
+    }
+
+    /// Tabs from a saved session; `active` is clamped. `None` if empty.
+    pub fn from_tabs(tabs: Vec<Tab>, active: usize) -> Option<Self> {
+        if tabs.is_empty() {
+            return None;
+        }
+        let active = active.min(tabs.len() - 1);
+        Some(Self { tabs, active })
     }
 
     /// All tabs, in order.

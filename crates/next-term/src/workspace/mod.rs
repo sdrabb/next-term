@@ -33,6 +33,16 @@
 //!
 //! Like Terminator, each pane has a small title bar: highlighted when the
 //! pane is focused and red while broadcasting.
+//!
+//! Larger parts live in their own files:
+//! - [`session`]: saving the layout on the way out and restoring it at
+//!   startup, agents included;
+//! - [`terminal_menu`]: the right-click menu of terminals;
+//! - [`appearance`]: switching colour themes.
+
+mod appearance;
+mod session;
+mod terminal_menu;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,8 +51,8 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeystrokeEvent, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, KeystrokeEvent, ParentElement as _, Pixels, Point,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use nt_config::Config;
 use nt_editor::Position;
@@ -53,10 +63,12 @@ use nt_workspace::{Axis, Direction, Node, PaneId, Tabs, ViewKind, Views};
 use crate::actions::{
     BroadcastAll, BroadcastOff, ClosePane, FindFile, FocusDown, FocusLeft, FocusNextPane,
     FocusPreviousPane, FocusRight, FocusUp, NewTab, NextTab, PreviousTab, ResizeDown, ResizeLeft,
-    ResizeRight, ResizeUp, SearchBuffer, SearchProject, SplitHorizontally, SplitVertically,
-    SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen, ToggleMaximize,
+    ResizeRight, ResizeUp, SearchBuffer, SearchProject, ShowCode, ShowInCode, ShowTerminals,
+    SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen,
+    ToggleMaximize,
 };
 use crate::chrome;
+use crate::context_menu::ContextMenu;
 use crate::editor_view::{EditorView, EditorViewEvent};
 use crate::file_tree_view::{FileTreeEvent, FileTreeView};
 use crate::font::FontSettings;
@@ -145,11 +157,26 @@ pub struct Workspace {
     last_synced_dir: Option<PathBuf>,
     /// Keeps our keystroke interceptor (the leader) registered.
     _keystroke_interceptor: Subscription,
+    /// The open right-click menu: the menu, where it's shown, the pane it
+    /// was opened for, and our subscription to it.
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, PaneId, Subscription)>,
+    /// While the theme picker previews themes: the theme to go back to if
+    /// it's closed without choosing.
+    theme_before_preview: Option<&'static str>,
+    /// Where this project's session is saved (`None`: nowhere to save).
+    session_path: Option<PathBuf>,
+    /// The session as last written, to skip writing when nothing changed.
+    last_saved_session: Option<nt_session::Session>,
+    /// Saves the session every few seconds.
+    _autosave: Option<Task<()>>,
+    /// Saves the session when the app quits.
+    _quit_hook: Option<Subscription>,
 }
 
 impl Workspace {
-    /// Builds the workspace for `project_root`: the Terminals view with one
-    /// terminal, and an empty Code view showing the file tree.
+    /// Builds the workspace for `project_root`: restores its saved session
+    /// if there is one; otherwise the Terminals view with one terminal and
+    /// an empty Code view showing the file tree.
     pub fn new(
         config: &Config,
         project_root: PathBuf,
@@ -185,10 +212,19 @@ impl Workspace {
             _keystroke_interceptor: keystroke_interceptor,
             error: None,
             _file_tree_subscription: file_tree_subscription,
+            context_menu: None,
+            theme_before_preview: None,
+            session_path: None,
+            last_saved_session: None,
+            _autosave: None,
+            _quit_hook: None,
         };
-        if let Some(first) = workspace.spawn_terminal(window, cx) {
+        workspace.apply_configured_theme();
+        let restored = workspace.restore_session(window, cx);
+        if !restored && let Some(first) = workspace.spawn_terminal(None, None, window, cx) {
             workspace.views.open_tab(ViewKind::Terminals, first);
         }
+        workspace.start_autosave(window, cx);
         workspace.focus_active_pane(window, cx);
         workspace
     }
@@ -202,10 +238,22 @@ impl Workspace {
         id
     }
 
-    /// Starts a new terminal and registers its view. Returns `None` (and
+    /// Starts a new terminal and registers its view. It starts in
+    /// `folder` (default: the project folder); `resume` is typed into its
+    /// shell once it's up (to restart an agent). Returns `None` (and
     /// records the error for display) if the terminal couldn't start.
-    fn spawn_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneId> {
-        let view = match TerminalView::spawn(&self.config, &self.project_root, cx) {
+    fn spawn_terminal(
+        &mut self,
+        folder: Option<&Path>,
+        resume: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let folder = folder
+            .filter(|folder| folder.is_dir())
+            .unwrap_or(&self.project_root)
+            .to_path_buf();
+        let view = match TerminalView::spawn(&self.config, &folder, resume, cx) {
             Ok(view) => view,
             Err(error) => {
                 log::error!("could not start a terminal: {error:#}");
@@ -297,6 +345,9 @@ impl Workspace {
                 }
             }
             TerminalViewEvent::Exited => self.close_pane(id, window, cx),
+            TerminalViewEvent::ContextMenu(position) => {
+                self.show_terminal_menu(id, *position, window, cx)
+            }
         }
     }
 
@@ -385,10 +436,13 @@ impl Workspace {
 
     /// Opens a picked file, at its line if it has one.
     fn open_target(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.open_file(target.path, window, cx) else {
+        let PickTarget::File { path, position } = target else {
             return;
         };
-        if let Some((line, column)) = target.position {
+        let Some(editor) = self.open_file(path, window, cx) else {
+            return;
+        };
+        if let Some((line, column)) = position {
             editor.update(cx, |editor, cx| {
                 editor.go_to(Position::new(line, column), cx)
             });
@@ -455,7 +509,7 @@ impl Workspace {
         self.views.show(kind);
         if kind == ViewKind::Terminals
             && self.views.tabs(kind).is_none()
-            && let Some(id) = self.spawn_terminal(window, cx)
+            && let Some(id) = self.spawn_terminal(None, None, window, cx)
         {
             self.views.open_tab(kind, id);
         }
@@ -627,7 +681,7 @@ impl Workspace {
                     Some(PickerItem {
                         label: view.title(),
                         detail: String::new(),
-                        target: PickTarget {
+                        target: PickTarget::File {
                             path: view.path().to_path_buf(),
                             position: None,
                         },
@@ -663,11 +717,24 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let subscription = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
-            this.picker = None;
             match event {
+                PickerEvent::Previewed(PickTarget::Theme(name)) => {
+                    this.preview_theme(name, cx);
+                    return; // The picker stays open.
+                }
+                PickerEvent::Previewed(_) => return,
+                PickerEvent::Picked(PickTarget::Theme(name)) => {
+                    this.theme_before_preview = None;
+                    this.apply_theme(name, cx);
+                    this.focus_active_pane(window, cx);
+                }
                 PickerEvent::Picked(target) => this.open_target(target.clone(), window, cx),
-                PickerEvent::Dismissed => this.focus_active_pane(window, cx),
+                PickerEvent::Dismissed => {
+                    this.end_theme_preview(cx);
+                    this.focus_active_pane(window, cx);
+                }
             }
+            this.picker = None;
             cx.notify();
         });
         window.focus(&picker.focus_handle(cx), cx);
@@ -680,10 +747,22 @@ impl Workspace {
     // Each runs when its shortcut is pressed (see `actions.rs`), changes the
     // layout, then moves keyboard focus to wherever focus ended up.
 
-    /// Splits the focused pane and starts a terminal in the new half. (In
-    /// a view with no panes, the terminal becomes its first tab.)
+    /// The folder of the focused pane: a terminal's current folder, or an
+    /// editor's file's folder. New terminals start there, as in Terminator.
+    fn focused_folder(&self, cx: &App) -> Option<PathBuf> {
+        let pane = self.panes.get(&self.views.focused_pane()?)?;
+        match &pane.view {
+            PaneView::Terminal(view) => view.read(cx).working_directory(),
+            PaneView::Editor(view) => view.read(cx).path().parent().map(Path::to_path_buf),
+        }
+    }
+
+    /// Splits the focused pane and starts a terminal in the new half, in
+    /// the focused pane's folder. (In a view with no panes, the terminal
+    /// becomes its first tab.)
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(new_pane) = self.spawn_terminal(window, cx) else {
+        let folder = self.focused_folder(cx);
+        let Some(new_pane) = self.spawn_terminal(folder.as_deref(), None, window, cx) else {
             return cx.notify(); // Show the error.
         };
         match self.views.active_tabs_mut() {
@@ -731,7 +810,8 @@ impl Workspace {
     /// Opens a new tab with a terminal in the shown view: in the Terminals
     /// view, that's where you start another agent session.
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.spawn_terminal(window, cx) else {
+        let folder = self.focused_folder(cx);
+        let Some(pane) = self.spawn_terminal(folder.as_deref(), None, window, cx) else {
             return cx.notify();
         };
         self.views.open_tab(self.views.active_kind(), pane);
@@ -741,6 +821,23 @@ impl Workspace {
     /// F8: switches between the Terminals and Code views.
     fn switch_view(&mut self, _: &SwitchView, window: &mut Window, cx: &mut Context<Self>) {
         self.show_view(self.views.active_kind().other(), window, cx);
+    }
+
+    fn show_terminals(&mut self, _: &ShowTerminals, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_view(ViewKind::Terminals, window, cx);
+    }
+
+    fn show_code(&mut self, _: &ShowCode, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_view(ViewKind::Code, window, cx);
+    }
+
+    /// Opens the folder of the focused terminal in the Code view, even if
+    /// the tree already followed it before.
+    fn show_in_code(&mut self, _: &ShowInCode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.active_kind() == ViewKind::Terminals {
+            self.last_synced_dir = None;
+            self.show_view(ViewKind::Code, window, cx);
+        }
     }
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -934,7 +1031,7 @@ impl Workspace {
                         pill.bg(chrome::view_active())
                             .text_color(chrome::text_on_accent())
                     })
-                    .child(kind.label())
+                    .child(self.view_label(kind, cx))
                     // Clicking a view's name shows it, like F8.
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_view(kind, window, cx);
@@ -979,6 +1076,20 @@ impl Workspace {
                     .child(format!("F8 → {}", self.views.active_kind().other().label())),
             )
             .into_any_element()
+    }
+
+    /// A view's name in the bar; the Code view also names its project.
+    fn view_label(&self, kind: ViewKind, cx: &App) -> String {
+        let project = self
+            .file_tree
+            .read(cx)
+            .root()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
+        match (kind, project) {
+            (ViewKind::Code, Some(project)) => format!("Code · {project}"),
+            _ => kind.label().to_string(),
+        }
     }
 
     /// What an empty view shows instead of panes.
@@ -1150,6 +1261,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_full_screen))
             .on_action(cx.listener(Self::toggle_file_tree))
             .on_action(cx.listener(Self::switch_view))
+            .on_action(cx.listener(Self::show_terminals))
+            .on_action(cx.listener(Self::show_code))
+            .on_action(cx.listener(Self::show_in_code))
+            .on_action(cx.listener(Self::select_theme))
+            .on_action(cx.listener(Self::next_theme))
             .on_action(cx.listener(Self::find_file))
             .on_action(cx.listener(Self::search_project))
             .on_action(cx.listener(Self::switch_buffer))
@@ -1202,6 +1318,9 @@ impl Render for Workspace {
         // Overlays: the which-key hints at the bottom, the picker on top.
         if let Some(sequence) = &self.leader {
             root = root.child(render_leader_hints(sequence));
+        }
+        if let Some((menu, position, _, _)) = &self.context_menu {
+            root = root.child(self.render_context_menu(menu.clone(), *position, cx));
         }
         if let Some((picker, _)) = &self.picker {
             root = root.child(
