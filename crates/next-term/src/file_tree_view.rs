@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, EventEmitter, ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Render, Rgba, ScrollStrategy,
     StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, anchored,
     deferred, div, px, uniform_list,
@@ -43,6 +43,7 @@ use crate::actions::{Activate, Collapse, Dismiss, Expand, SelectNext, SelectPrev
 use crate::chrome;
 use crate::file_colors;
 use crate::syntax_theme;
+use crate::workspace::TabTooltip;
 
 /// Height of one row.
 const ROW_HEIGHT: f32 = 22.0;
@@ -546,6 +547,7 @@ impl FileTreeView {
                     (false, _) => (chrome::bar_background(), name_color),
                 };
                 let on_accent = is_selected && is_focused;
+                let name = entry.name.clone();
                 div()
                     .id(("file-tree-row", index))
                     .flex()
@@ -575,6 +577,11 @@ impl FileTreeView {
                                 })
                                 .child(letter.to_string()),
                         )
+                    })
+                    // Dragged onto a terminal, it pastes the path there (as
+                    // a file from another program does).
+                    .on_drag(ExternalPaths([entry.path.clone()].into_iter().collect()), move |_, _, _, cx| {
+                        cx.new(|_| TabTooltip(name.clone()))
                     })
                     // A click selects the row and opens/toggles it.
                     .on_click(cx.listener(move |this, _, window, cx| {

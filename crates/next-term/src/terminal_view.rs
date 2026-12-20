@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AppContext as _, ClipboardItem, ContentMask, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext as _, ClipboardItem, ContentMask, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
     Styled as _, Task, Window, canvas, div, point, px,
@@ -511,6 +511,15 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
+    /// Files dropped here: focus this pane and paste their paths.
+    fn on_files_dropped(&mut self, files: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        cx.emit(TerminalViewEvent::Focused);
+        if !files.paths().is_empty() {
+            self.paste_typed(crate::dropped::as_arguments(files.paths()), cx);
+        }
+    }
+
     /// The cell under a point in window coordinates.
     fn cell_at(&self, position: Point<Pixels>, window: &Window) -> CellPosition {
         let metrics = CellMetrics::measure(&self.font, window);
@@ -605,6 +614,8 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.7))
+            .on_drop(cx.listener(Self::on_files_dropped))
             .child(
                 canvas(
                     // Layout is done: we now know the pane's size in pixels.

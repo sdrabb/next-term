@@ -24,6 +24,7 @@
 //! - [`picker`]: the find-file / search / theme popup.
 //! - [`context_menu`]: the right-click menu.
 //! - [`icons`]: the bar's icons.
+//! - [`dropped`]: files dragged onto a terminal, as paths for the shell.
 //! - [`file_colors`]: file tree colours by file type.
 //! - [`theme`]: the active theme as terminal colours.
 
@@ -32,6 +33,7 @@ mod analyze;
 mod changes;
 mod chrome;
 mod context_menu;
+mod dropped;
 mod editor_line;
 mod editor_view;
 mod file_colors;

@@ -1647,6 +1647,7 @@ impl Workspace {
 }
 
 /// A one-line tooltip: a tab's full path, a button's name and shortcut.
+/// Also what's under the mouse while a file is dragged.
 pub(super) struct TabTooltip(pub(super) String);
 
 impl Render for TabTooltip {

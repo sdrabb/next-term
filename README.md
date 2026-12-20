@@ -726,6 +726,11 @@ also `c` / `C`). Also `SPC f y` / `SPC f Y`, the editor's right-click
 menu and the command palette. For just the file's name, right-click it in
 the file tree, or its tab, and choose **Copy file name**.
 
+**Dragging a file onto a terminal** pastes its full path, quoted if the
+shell needs it: from your desktop's file manager (several at once too), or
+from the file tree to a terminal in the Code view. It's also a quick way to
+give a file or a picture to an AI agent.
+
 **Middle click** (Linux) pastes the text you selected last with the
 mouse, in next-term or any other program, without Ctrl+C: in a terminal,
 in the editor (where you click), in the commit message and in the finder.
