@@ -5,15 +5,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Bounds, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, PathBuilder, Pixels, Render, Rgba, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill, point, px, size,
-    uniform_list,
+    AnyElement, AppContext as _, Bounds, Context, DragMoveEvent, ElementId, FontWeight,
+    HighlightStyle, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, PathBuilder, Pixels, Render, Rgba, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Window, anchored, canvas, deferred,
+    div, fill, point, px, size, uniform_list,
 };
 use nt_git::{GraphRow, RefKind};
 use nt_syntax::HighlightKind;
 
-use super::{DiffRowKind, Focus, HistoryView, SearchKind, ago};
+use super::text::{self, TextStyle};
+use super::{Focus, HistoryView, SearchKind, ago, menu};
 use crate::{chrome, syntax_theme};
 
 /// Width of one graph lane.
@@ -123,7 +125,24 @@ impl HistoryView {
             .and_then(|repo| repo.root().file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let middle: AnyElement = if let Some(search) = &self.search {
+        let middle: AnyElement = if let Some(question) = &self.question {
+            div()
+                .flex()
+                .gap_2()
+                .child(div().text_color(chrome::error_text()).child(question.text.clone()))
+                .child(div().text_color(chrome::hint_text()).child("y / Enter: yes · any other key: no"))
+                .into_any_element()
+        } else if let Some(prompt) = &self.prompt {
+            div()
+                .flex()
+                .gap_2()
+                .child(div().text_color(chrome::view_active()).child(format!(
+                    "{}: {}▏",
+                    prompt.label, prompt.text
+                )))
+                .child(div().text_color(chrome::hint_text()).child("Enter: create · Esc: cancel"))
+                .into_any_element()
+        } else if let Some(search) = &self.search {
             let label = match search.kind {
                 SearchKind::Text => "Find",
                 SearchKind::Pickaxe => "Commits changing",
@@ -157,7 +176,7 @@ impl HistoryView {
             div()
                 .truncate()
                 .text_color(chrome::hint_text())
-                .child("a all branches · / find · S commits changing text · Tab files/diff · y copy id · o open · q leave")
+                .child("right-click: git · a all branches · / find · S commits changing text · Tab files/diff · y copy · q leave")
                 .into_any_element()
         };
 
@@ -303,84 +322,22 @@ impl HistoryView {
                             this.select(row, cx);
                         }),
                     )
+                    // Right-click: git commands on the commit.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.focus = Focus::Commits;
+                            this.select(row, cx);
+                            if let Some(commit) = this.commits.get(row) {
+                                let items = menu::commit_menu(commit, &this.current_branch);
+                                this.open_menu(items, event.position, cx);
+                            }
+                        }),
+                    )
                     .into_any_element()
             })
             .collect()
-    }
-
-    /// The commit's details above its diff.
-    fn render_details(&self) -> AnyElement {
-        let Some(details) = &self.details else {
-            return div()
-                .p_2()
-                .text_color(chrome::hint_text())
-                .child(if self.commits.is_empty() {
-                    "No commits"
-                } else {
-                    "Loading…"
-                })
-                .into_any_element();
-        };
-        let field = |name: &str, value: String| {
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(80.0))
-                        .flex_shrink_0()
-                        .text_color(syntax_theme::line_number())
-                        .child(name.to_string()),
-                )
-                .child(div().truncate().child(value))
-        };
-        let parents = details
-            .parents
-            .iter()
-            .map(|id| id[..id.len().min(8)].to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut block = div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(chrome::divider())
-            .child(field("Commit", details.id.clone()))
-            .child(field(
-                "Author",
-                format!("{} <{}>  {}", details.author, details.email, details.author_date),
-            ));
-        if details.committer != details.author || details.commit_date != details.author_date {
-            block = block.child(field(
-                "Committer",
-                format!("{}  {}", details.committer, details.commit_date),
-            ));
-        }
-        if !parents.is_empty() {
-            block = block.child(field("Parents", parents));
-        }
-        // The message, up to a few lines (the diff needs the room).
-        let lines: Vec<&str> = details.message.lines().collect();
-        let mut message = div().flex().flex_col().pt_1();
-        for (index, line) in lines.iter().take(8).enumerate() {
-            message = message.child(
-                div()
-                    .min_h(px(4.0))
-                    .when(index == 0, |d| d.font_weight(FontWeight::BOLD))
-                    .child(line.to_string()),
-            );
-        }
-        if lines.len() > 8 {
-            message = message.child(
-                div()
-                    .text_color(chrome::hint_text())
-                    .child(format!("… {} more lines", lines.len() - 8)),
-            );
-        }
-        block.child(message).into_any_element()
     }
 
     /// The files of the commit, on the right.
@@ -444,70 +401,191 @@ impl HistoryView {
                         if event.click_count() == 2 {
                             this.open_file(cx);
                         }
-                    })),
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.focus = Focus::Files;
+                            this.select_file(index, cx);
+                            let items = match (&this.repo, &this.details) {
+                                (Some(repo), Some(details)) => details
+                                    .files
+                                    .get(index)
+                                    .map(|file| menu::file_menu(file, repo.root()))
+                                    .unwrap_or_default(),
+                                _ => Vec::new(),
+                            };
+                            this.open_menu(items, event.position, cx);
+                        }),
+                    ),
             );
         }
         list.into_any_element()
     }
 
-    /// Diff rows `range`.
-    fn render_diff_rows(
+    /// Text panel rows `range`: details, message, diff; selectable.
+    fn render_text_rows(
         &mut self,
         range: std::ops::Range<usize>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let height = self.font.row_height();
-        let number = |n: Option<usize>| n.map_or("    ".to_string(), |n| format!("{n:>4}"));
+        let selection = self
+            .selection
+            .filter(|(anchor, head)| anchor != head)
+            .map(|(anchor, head)| text::ordered(anchor, head));
         range
-            .filter_map(|index| self.diff.get(index))
-            .map(|row| {
-                let (sign, background, color) = match row.kind {
-                    DiffRowKind::Added => (
-                        "+",
-                        Some(syntax_theme::added_background()),
-                        syntax_theme::text(),
-                    ),
-                    DiffRowKind::Removed => (
-                        "-",
-                        Some(syntax_theme::removed_background()),
-                        syntax_theme::text(),
-                    ),
-                    DiffRowKind::Context => (" ", None, syntax_theme::text()),
-                    DiffRowKind::Hunk => ("", Some(chrome::bar_background()), chrome::hint_text()),
-                    DiffRowKind::Note => ("", None, chrome::hint_text()),
+            .filter_map(|index| Some((index, self.text.get(index)?)))
+            .map(|(index, row)| {
+                let (background, color) = match row.style {
+                    TextStyle::Added => (Some(syntax_theme::added_background()), syntax_theme::text()),
+                    TextStyle::Removed => {
+                        (Some(syntax_theme::removed_background()), syntax_theme::text())
+                    }
+                    TextStyle::Header => (Some(chrome::bar_background()), chrome::view_active()),
+                    TextStyle::Hint => (None, chrome::hint_text()),
+                    TextStyle::Title | TextStyle::Plain => (None, syntax_theme::text()),
                 };
-                let text = crate::analyze::display_text(&row.text, &[]).0;
-                let line = div()
+                let selected = selection.and_then(|(start, end)| {
+                    text::selected_in_row(start, end, index, row.len())
+                });
+                // An empty row in a selection shows one selected space.
+                let shown = if row.text.is_empty() && selected.is_some() {
+                    " ".to_string()
+                } else {
+                    row.text.clone()
+                };
+                let highlights = selected
+                    .map(|chars| {
+                        let range = if row.text.is_empty() {
+                            0..1
+                        } else {
+                            text::byte_range(&row.text, chars)
+                        };
+                        vec![(
+                            range,
+                            HighlightStyle {
+                                background_color: Some(syntax_theme::selection().into()),
+                                ..HighlightStyle::default()
+                            },
+                        )]
+                    })
+                    .unwrap_or_default();
+                div()
                     .flex()
                     .h(height)
                     .whitespace_nowrap()
                     .text_color(color)
-                    .when_some(background, |d, c| d.bg(c));
-                match row.kind {
-                    DiffRowKind::Hunk | DiffRowKind::Note => line.px_2().child(text),
-                    _ => line
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(syntax_theme::line_number())
-                                .child(format!(
-                                    " {} {} {sign} ",
-                                    number(row.old_line),
-                                    number(row.new_line)
-                                )),
-                        )
-                        .child(text),
-                }
-                .into_any_element()
+                    .when_some(background, |d, c| d.bg(c))
+                    .when(row.style == TextStyle::Title, |d| d.font_weight(FontWeight::BOLD))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(syntax_theme::line_number())
+                            .child(row.prefix.clone()),
+                    )
+                    .child(StyledText::new(shown).with_highlights(highlights))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.press_text(index, event, window, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                        this.drag_text(index, event, window, cx);
+                    }))
+                    .into_any_element()
             })
             .collect()
     }
+
+    /// The open right-click menu, at the mouse.
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let mut list = div()
+            .id("history-menu")
+            .flex()
+            .flex_col()
+            .py_1()
+            .min_w(px(260.0))
+            .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
+            .border_1()
+            .border_color(chrome::divider())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }));
+        for (index, item) in menu.items.iter().enumerate() {
+            if item.op.is_none() {
+                list = list.child(div().my_1().h(px(1.0)).bg(chrome::divider()));
+                continue;
+            }
+            let highlighted = index == menu.selected;
+            list = list.child(
+                div()
+                    .id(("history-menu-item", index))
+                    .px_3()
+                    .py(px(2.0))
+                    .cursor_pointer()
+                    .when(item.danger, |d| d.text_color(chrome::error_text()))
+                    .when(highlighted, |d| {
+                        d.bg(chrome::accent()).text_color(chrome::text_on_accent())
+                    })
+                    .hover(|d| d.bg(chrome::divider()))
+                    .child(item.label.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx))),
+            );
+        }
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(list),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
 }
+
+/// A line between two parts of the view, with a wider strip over it that
+/// can be dragged (`T` tells the drags apart). Horizontal: a line across,
+/// dragged up and down.
+fn split_handle<T: 'static>(
+    id: &'static str,
+    horizontal: bool,
+    value: T,
+) -> impl IntoElement {
+    let line = div().flex_shrink_0().relative().bg(chrome::divider());
+    let handle = div().id(id).absolute();
+    let handle = if horizontal {
+        handle.left_0().right_0().top(px(-3.0)).h(px(7.0)).cursor_row_resize()
+    } else {
+        handle.top_0().bottom_0().left(px(-3.0)).w(px(7.0)).cursor_col_resize()
+    };
+    let handle = handle.on_drag(value, |_, _, _, cx| {
+        cx.stop_propagation();
+        cx.new(|_| gpui::Empty)
+    });
+    if horizontal { line.h(px(1.0)).w_full() } else { line.w(px(1.0)).h_full() }
+        .child(deferred(handle))
+}
+
+/// Dragging the line under the commit list.
+struct ListSplit;
+/// Dragging the line left of the files.
+struct FilesSplit;
 
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let diff_focused = self.focus_handle.is_focused(window) && self.focus == Focus::Diff;
+        let text_focused = self.focus_handle.is_focused(window) && self.focus == Focus::Diff;
         let commits = uniform_list(
             "history-commits",
             self.commits.len(),
@@ -515,49 +593,97 @@ impl Render for HistoryView {
         )
         .track_scroll(&self.list_scroll)
         .size_full();
-        let diff = uniform_list(
-            "history-diff",
-            self.diff.len(),
-            cx.processor(Self::render_diff_rows),
-        )
-        .track_scroll(&self.diff_scroll)
-        .size_full();
+        let origin = self.text_origin.clone();
+        let text_panel = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when(text_focused, |d| d.border_l_2().border_color(chrome::accent()))
+            // Records where the text starts, for mouse positions.
+            .child(
+                canvas(move |bounds, _, _| origin.set(bounds.origin), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(if self.details.is_none() {
+                div()
+                    .p_2()
+                    .text_color(chrome::hint_text())
+                    .child(if self.commits.is_empty() { "No commits" } else { "Loading…" })
+                    .into_any_element()
+            } else {
+                uniform_list("history-text", self.text.len(), cx.processor(Self::render_text_rows))
+                    .track_scroll(&self.diff_scroll)
+                    .size_full()
+                    .into_any_element()
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.focus = Focus::Diff;
+                    let has_selection = this.selected_text().is_some();
+                    let items = menu::text_menu(has_selection, this.commits.get(this.selected));
+                    this.open_menu(items, event.position, cx);
+                }),
+            );
 
+        // The bottom: text panel | files (the line between them drags).
         let bottom = div()
             .flex()
             .flex_row()
-            .flex_grow(2.0)
+            .flex_grow(1.0 - self.list_share)
             .flex_basis(px(0.0))
             .min_h_0()
-            .border_t_1()
-            .border_color(chrome::divider())
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<FilesSplit>, _, cx| {
+                let right = event.bounds.origin.x + event.bounds.size.width;
+                let width = f32::from(right - event.event.position.x);
+                let most = (f32::from(event.bounds.size.width) - 200.0).max(140.0);
+                this.files_width = width.clamp(140.0, most);
+                cx.notify();
+            }))
+            .child(text_panel)
+            .child(split_handle("history-files-split", false, FilesSplit))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .when(diff_focused, |d| {
-                        d.border_l_2().border_color(chrome::accent())
-                    })
-                    .child(self.render_details())
-                    .child(div().flex_1().min_h_0().child(diff)),
-            )
-            .child(
-                div()
-                    .w(px(320.0))
+                    .w(px(self.files_width))
                     .flex_shrink_0()
                     .h_full()
-                    .border_l_1()
-                    .border_color(chrome::divider())
                     .child(self.render_files(window, cx)),
             );
+
+        // Commits above, the rest below (the line between them drags).
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ListSplit>, _, cx| {
+                let height = f32::from(event.bounds.size.height).max(1.0);
+                let share = f32::from(event.event.position.y - event.bounds.origin.y) / height;
+                this.list_share = share.clamp(0.1, 0.9);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_grow(self.list_share)
+                    .flex_basis(px(0.0))
+                    .min_h_0()
+                    .child(commits),
+            )
+            .child(split_handle("history-list-split", true, ListSplit))
+            .child(bottom);
 
         div()
             .key_context("HistoryList")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(Self::copy_action))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.selecting = false),
+            )
             .flex()
             .flex_col()
             .size_full()
@@ -566,13 +692,7 @@ impl Render for HistoryView {
             .font_family(self.font.family.clone())
             .text_size(self.font.size)
             .child(self.render_header(cx))
-            .child(
-                div()
-                    .flex_grow(3.0)
-                    .flex_basis(px(0.0))
-                    .min_h_0()
-                    .child(commits),
-            )
-            .child(bottom)
+            .child(body)
+            .children(self.render_menu(cx))
     }
 }

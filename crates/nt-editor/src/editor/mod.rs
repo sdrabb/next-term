@@ -296,6 +296,11 @@ impl Editor {
 
     // ----- State for the UI -------------------------------------------------
 
+    /// The file was renamed or moved: save to `path` from now on.
+    pub fn set_path(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.buffer.set_path(path);
+    }
+
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
     }

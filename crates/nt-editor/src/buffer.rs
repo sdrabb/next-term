@@ -94,6 +94,12 @@ impl Buffer {
     }
 
     /// The file this buffer belongs to.
+    /// Points the buffer at a new path (the file was renamed or moved);
+    /// saving writes there from now on.
+    pub fn set_path(&mut self, path: impl Into<PathBuf>) {
+        self.path = path.into();
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

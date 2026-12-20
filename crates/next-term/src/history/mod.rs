@@ -21,22 +21,34 @@
 //!   remove some text (`git log -S`); `y` copies the commit id; `o` opens
 //!   the file; `r` refreshes; `q` or Escape leaves.
 //! - With a file set (`SPC g f` in an editor) only its history is shown.
+//! - The details and diff are text that can be selected with the mouse and
+//!   copied (Ctrl+Shift+C, Ctrl+C, `y`); see `text.rs`.
+//! - Right-click a commit for git commands (check out, branch, tag,
+//!   cherry-pick, revert, merge, rebase, reset); see `menu.rs`.
+//! - The line between the commits and the details, and the one left of
+//!   the files, can be dragged.
 //!
 //! Git runs on background threads, so the view never waits for it.
 
+mod menu;
 mod render;
+mod text;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    ScrollStrategy, Task, UniformListScrollHandle, Window,
+    App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Pixels,
+    Point, ScrollStrategy, Task, UniformListScrollHandle, Window, point, px,
 };
 use nt_git::{Commit, CommitDetails, GraphRow, LineKind, LogOptions, Repository};
 
-use crate::font::FontSettings;
+use crate::font::{CellMetrics, FontSettings};
+use menu::{Menu, Prompt, Question};
+use text::{TextPosition, TextRow};
 
 /// How many commits are read at first; scrolling to the end reads more.
 const PAGE: usize = 2000;
@@ -116,6 +128,27 @@ pub struct HistoryView {
     /// The selected file of the commit.
     file: usize,
     diff: Vec<DiffRow>,
+    /// The text panel: details, message and diff (see `text.rs`).
+    text: Vec<TextRow>,
+    /// The text selection: where it started and where it ends.
+    selection: Option<(TextPosition, TextPosition)>,
+    /// The left button is selecting text.
+    selecting: bool,
+    /// Top-left of the text panel in the window (for mouse positions).
+    text_origin: Rc<Cell<Point<Pixels>>>,
+    /// The right-click menu, a question before a git command, a name being
+    /// typed (see `menu.rs`).
+    menu: Option<Menu>,
+    question: Option<Question>,
+    prompt: Option<Prompt>,
+    /// A git command running.
+    git_task: Option<Task<()>>,
+    /// The branch checked out (for the menu's labels).
+    current_branch: String,
+    /// The commit list's share of the height, and the files column's
+    /// width (both dragged with the mouse).
+    list_share: f32,
+    files_width: f32,
     focus: Focus,
     search: Option<Search>,
     /// The last result or error: (text, is_error).
@@ -155,6 +188,17 @@ impl HistoryView {
             details: None,
             file: 0,
             diff: Vec::new(),
+            text: Vec::new(),
+            selection: None,
+            selecting: false,
+            text_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
+            menu: None,
+            question: None,
+            prompt: None,
+            git_task: None,
+            current_branch: String::new(),
+            list_share: 0.55,
+            files_width: 320.0,
             focus: Focus::Commits,
             search: None,
             message: None,
@@ -218,7 +262,8 @@ impl HistoryView {
         let work = cx.background_executor().spawn(async move {
             let repo = Repository::discover(&folder)?;
             let commits = repo.log(&options);
-            Some((repo, commits))
+            let branch = repo.branch();
+            Some((repo, commits.map(|commits| (commits, branch))))
         });
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -233,7 +278,10 @@ impl HistoryView {
                         this.diff.clear();
                         this.message = Some(("Not in a git repository".into(), true));
                     }
-                    Some((repo, Ok(commits))) => {
+                    Some((repo, Ok((commits, branch)))) => {
+                        this.current_branch = branch;
+                        // Details may have changed (an amend, a reset).
+                        this.details = None;
                         let selected_id = this.selected_commit().map(|commit| commit.id.clone());
                         this.repo = Some(repo);
                         this.graph = nt_git::graph(&commits);
@@ -241,7 +289,9 @@ impl HistoryView {
                         this.selected = selected_id
                             .and_then(|id| this.commits.iter().position(|c| c.id == id))
                             .unwrap_or(0);
-                        this.message = None;
+                        if this.git_task.is_none() && this.message.as_ref().is_some_and(|m| m.1) {
+                            this.message = None;
+                        }
                         this.list_scroll
                             .scroll_to_item(this.selected, ScrollStrategy::Nearest);
                         this.load_details(cx);
@@ -290,6 +340,7 @@ impl HistoryView {
                         this.details = Some(details);
                         this.file = 0;
                         this.load_diff(cx);
+                        this.rebuild_text();
                     }
                     Err(error) => this.message = Some((format!("{error:#}"), true)),
                 }
@@ -325,6 +376,7 @@ impl HistoryView {
                     Ok(diff) => diff_rows(&diff),
                     Err(error) => vec![note(format!("{error:#}"))],
                 };
+                this.rebuild_text();
                 cx.notify();
             });
         }));
@@ -361,13 +413,117 @@ impl HistoryView {
         if index != self.file || self.diff.is_empty() {
             self.file = index;
             self.load_diff(cx);
+            self.rebuild_text();
         }
         cx.notify();
     }
 
-    /// Scrolls the diff so row `top` is first.
+    /// Rebuilds the text panel from the details and diff (clearing the
+    /// selection).
+    fn rebuild_text(&mut self) {
+        self.selection = None;
+        self.text = match &self.details {
+            Some(details) => {
+                let file = details.files.get(self.file).map(|file| match &file.old_path {
+                    Some(old) => format!("{old} → {}", file.path),
+                    None => file.path.clone(),
+                });
+                text::rows(details, file.as_deref(), &self.diff)
+            }
+            None => Vec::new(),
+        };
+    }
+
+    /// The text position under the mouse at window `position` on row `row`.
+    fn text_position(&self, row: usize, position: Point<Pixels>, window: &mut Window) -> TextPosition {
+        let Some(line) = self.text.get(row) else {
+            return (row, 0);
+        };
+        let width = f32::from(CellMetrics::measure(&self.font, window).width).max(1.0);
+        let x = f32::from(position.x - self.text_origin.get().x);
+        let column = (x / width - line.prefix.chars().count() as f32 + 0.5).max(0.0) as usize;
+        (row, column.min(line.len()))
+    }
+
+    /// The left button went down on text row `row`: starts a selection (2
+    /// clicks: the word; 3: the line; Shift: extends it).
+    fn press_text(&mut self, row: usize, event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let position = self.text_position(row, event.position, window);
+        self.focus = Focus::Diff;
+        self.selecting = true;
+        let line = self.text.get(row).map(|line| (line.text.clone(), line.len()));
+        self.selection = match (event.click_count, line) {
+            (2, Some((text, _))) => {
+                let word = text::word_at(&text, position.1);
+                Some(((row, word.start), (row, word.end)))
+            }
+            (3.., Some((_, length))) => Some(((row, 0), (row, length))),
+            _ if event.modifiers.shift => {
+                let anchor = self.selection.map_or(position, |(anchor, _)| anchor);
+                Some((anchor, position))
+            }
+            _ => Some((position, position)),
+        };
+        cx.notify();
+    }
+
+    /// The mouse moved over text row `row` while selecting.
+    fn drag_text(&mut self, row: usize, event: &gpui::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        if event.pressed_button != Some(gpui::MouseButton::Left) {
+            self.selecting = false;
+            return;
+        }
+        let position = self.text_position(row, event.position, window);
+        if let Some((anchor, head)) = &mut self.selection
+            && *head != position
+        {
+            *head = position;
+            let _ = anchor;
+            cx.notify();
+        }
+    }
+
+    /// The selected text, if any.
+    fn selected_text(&self) -> Option<String> {
+        let (anchor, head) = self.selection?;
+        if anchor == head {
+            return None;
+        }
+        let (start, end) = text::ordered(anchor, head);
+        Some(text::selected_text(&self.text, start, end))
+    }
+
+    /// Copies the selected text (or says there's none).
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        match self.selected_text() {
+            Some(text) => {
+                let lines = text.lines().count().max(1);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.message = Some((
+                    format!("Copied {lines} line{}", if lines == 1 { "" } else { "s" }),
+                    false,
+                ));
+            }
+            None => self.message = Some(("Select some text first".into(), true)),
+        }
+        cx.notify();
+    }
+
+    /// Copy (Ctrl+Shift+C, Ctrl+C, Cmd+C): the selection, else the id.
+    fn copy_action(&mut self, _: &crate::actions::Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_text().is_some() {
+            self.copy_selection(cx);
+        } else {
+            self.copy_id(cx);
+        }
+    }
+
+    /// Scrolls the text panel so row `top` is first.
     fn scroll_diff(&mut self, top: usize) {
-        self.diff_top = top.min(self.diff.len().saturating_sub(1));
+        self.diff_top = top.min(self.text.len().saturating_sub(1));
         self.diff_scroll
             .scroll_to_item(self.diff_top, ScrollStrategy::Top);
     }
@@ -526,6 +682,43 @@ impl HistoryView {
             keystroke.key_char.as_deref().unwrap_or(keystroke.key.as_str())
         };
 
+        // The menu, a question, a name: they take every key.
+        if self.menu.is_some() {
+            match key {
+                "j" | "down" => self.move_in_menu(true),
+                "k" | "up" => self.move_in_menu(false),
+                "enter" => {
+                    let index = self.menu.as_ref().map_or(0, |menu| menu.selected);
+                    self.pick(index, cx);
+                }
+                _ => self.menu = None,
+            }
+            cx.stop_propagation();
+            return cx.notify();
+        }
+        if self.question.is_some() {
+            self.answer(matches!(key, "y" | "enter"), cx);
+            return cx.stop_propagation();
+        }
+        if let Some(prompt) = &mut self.prompt {
+            match key {
+                "escape" => self.prompt = None,
+                "enter" => self.submit_prompt(cx),
+                "backspace" => {
+                    prompt.text.pop();
+                }
+                _ => {
+                    if let Some(text) = &keystroke.key_char
+                        && !text.chars().any(char::is_control)
+                    {
+                        prompt.text.push_str(text);
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return cx.notify();
+        }
+
         // Typing a search.
         if let Some(search) = &mut self.search
             && search.typing
@@ -558,7 +751,9 @@ impl HistoryView {
             (_, "S") => self.start_search(SearchKind::Pickaxe, cx),
             (_, "n") if self.search.is_some() => self.next_match(true, cx),
             (_, "N") if self.search.is_some() => self.next_match(false, cx),
+            (_, "y") if self.selected_text().is_some() => self.copy_selection(cx),
             (_, "y") => self.copy_id(cx),
+            (_, "escape") if self.selection.is_some_and(|(a, h)| a != h) => self.selection = None,
             (_, "o") => self.open_file(cx),
             (_, "F") if self.path.is_some() => self.clear_path(cx),
             (_, "q") => cx.emit(HistoryEvent::Close),

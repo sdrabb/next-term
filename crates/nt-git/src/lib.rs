@@ -23,6 +23,7 @@
 
 pub mod diff;
 pub mod log;
+pub mod ops;
 pub mod status;
 
 use std::io::Write as _;
@@ -35,6 +36,7 @@ pub use diff::{DiffLine, FileDiff, Hunk, LineKind};
 pub use log::{
     Commit, CommitDetails, CommitFile, GraphLine, GraphRow, LogOptions, RefKind, RefLabel, graph,
 };
+pub use ops::ResetMode;
 pub use status::{ChangeKind, FileEntry, Status};
 
 /// A git working tree.

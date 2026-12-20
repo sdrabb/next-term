@@ -491,7 +491,41 @@ impl Workspace {
                 self.open_file(path.clone(), window, cx);
             }
             FileTreeEvent::Dismiss => self.focus_active_pane(window, cx),
+            FileTreeEvent::OpenTerminal(folder) => {
+                if let Some(id) = self.spawn_terminal(Some(folder), None, window, cx) {
+                    self.views.open_tab(ViewKind::Terminals, id);
+                    self.show_view(ViewKind::Terminals, window, cx);
+                }
+            }
+            FileTreeEvent::Renamed { from, to } => self.follow_rename(from, to, cx),
+            FileTreeEvent::Deleted(_) => cx.notify(),
         }
+    }
+
+    /// A file or folder moved from `from` to `to`: editors of files in it
+    /// follow (saving goes to the new place), and so does the history.
+    fn follow_rename(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        let editors: Vec<Entity<EditorView>> = self
+            .panes
+            .values()
+            .filter_map(|pane| match &pane.view {
+                PaneView::Editor(view) => Some(view.clone()),
+                PaneView::Terminal(_) => None,
+            })
+            .collect();
+        for view in editors {
+            let old = view.read(cx).path().to_path_buf();
+            let Ok(rest) = old.strip_prefix(from) else { continue };
+            let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            let display = self.display_path(&new);
+            view.update(cx, |view, cx| view.set_path(new.clone(), display, cx));
+        }
+        for path in &mut self.file_history {
+            if let Ok(rest) = path.strip_prefix(from) {
+                *path = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            }
+        }
+        cx.notify();
     }
 
     /// Shows `path` in the Code view and returns its editor:

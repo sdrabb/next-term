@@ -10,6 +10,7 @@
 //!
 //! No UI code lives in this crate.
 
+pub mod file_ops;
 pub mod file_tree;
 pub mod files;
 pub mod fuzzy;

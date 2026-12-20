@@ -275,6 +275,20 @@ impl EditorView {
         }
     }
 
+    /// The file was renamed or moved (in the file tree): follow it.
+    pub fn set_path(&mut self, path: PathBuf, display_path: String, cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.editor {
+            editor.set_path(path.clone());
+        }
+        self.language = nt_syntax::detect(&path);
+        self.highlighted_version = None;
+        self.path = path;
+        self.display_path = display_path;
+        self.refresh_background_work(cx);
+        cx.emit(EditorViewEvent::TitleChanged);
+        cx.notify();
+    }
+
     /// The file shown.
     pub fn path(&self) -> &std::path::Path {
         &self.path

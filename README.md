@@ -114,6 +114,16 @@ Ctrl+` (on layouts with a backtick key), Cmd+1 / Cmd+2 on macOS, `SPC '` in the 
 file tree, or a click on the view names in the bar at the top.
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
+**Working with files:** right-click a file, a folder or empty space in
+the tree for New file / New folder, Rename, Duplicate, Cut / Copy /
+Paste, Delete (to the trash, after asking), Copy path / relative path,
+Open terminal here, and Show in file manager. With the tree focused, the
+same have keys (as in nvim-tree): `a` new file (`src/new/mod.rs` makes the
+folders too; end with `/` for a folder), `A` new folder, `r` or F2
+rename, `D` duplicate, `y` copy, `x` cut, `p` paste, `d` or Delete
+delete, `c` / `C` copy the path / relative path, `R` refresh. Names are
+typed at the top of the tree. Open files follow a rename or move.
+
 Each file opens in its own tab in the bar, as in VS Code (a file that's
 already open just shows its tab). Click a tab's **×** (or middle-click
 the tab) to close it; **●** marks unsaved changes, and closing such a tab
@@ -182,7 +192,8 @@ Changes view; F9 or `q` goes back.
   ones. Right: the diff of the selected file. The header shows the branch
   and how many commits are to push (↑) and to pull (↓). Drag the edge
   between the lists and the diff, or the top edge of the commit area, to
-  resize them (double-click an edge for the default size).
+  resize them (double-click an edge for the default size); the line
+  between Unstaged and Staged drags too.
 - **Files:** `j` / `k` (or arrows) select a file; `s` or Enter stages it
   (in the staged list: unstages it); double-click does the same. `S`
   stages everything, `U` unstages everything.
@@ -237,6 +248,19 @@ Changes view does); F10, `q` or Escape go back.
   "containing"). `n` / `N` go to the next / previous match.
 - `y` copies the commit id; `o` (or a double-click on a file) opens the
   file in the editor; `r` refreshes.
+- **Select and copy:** drag over the details, message or diff to select
+  text (double-click: a word, triple-click: a line, Shift+click extends);
+  Ctrl+Shift+C, Ctrl+C or `y` copies it (with nothing selected: the
+  commit id).
+- **Right-click a commit** for git: copy its id or message; check out
+  its branch, a remote branch (as a local tracking one) or the commit;
+  create a branch (optionally checked out) or tag there; cherry-pick,
+  revert, merge or rebase onto it; reset the current branch to it (soft,
+  mixed, hard); delete its branches or tags. Everything that changes the
+  repository asks first (`y` / Enter). If git stops on a conflict, its
+  message is shown; finish in a terminal or the Changes view.
+  Right-click a file for open, its history, copy path.
+- Drag the line under the commit list, or left of the files, to resize.
 - **File history:** `SPC g f` (or "File history" in the editor's
   right-click menu) shows only the commits that changed the focused
   file (under its current name). Click the `file: …` button (or `F`) to see the

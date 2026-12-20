@@ -130,6 +130,9 @@ pub struct ChangesView {
     /// pixels (their edges can be dragged; see `render.rs`).
     list_width: f32,
     commit_height: f32,
+    /// The Unstaged list's share of the lists' height (the line between
+    /// them can be dragged).
+    unstaged_share: f32,
     focus: Focus,
     /// The last result or error, for the bottom line: (text, is_error).
     message: Option<(String, bool)>,
@@ -190,6 +193,7 @@ impl ChangesView {
             dragging: false,
             list_width: render::LIST_WIDTH,
             commit_height: render::COMMIT_HEIGHT,
+            unstaged_share: 0.5,
             focus: Focus::Files,
             message: None,
             question: None,

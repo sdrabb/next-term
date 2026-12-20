@@ -159,6 +159,7 @@ pub fn register(cx: &mut App) {
     let file_tree = Some("FileTree");
     let editor = Some("Editor");
     let text_area = Some("TextArea");
+    let history = Some("HistoryList");
 
     cx.bind_keys([
         // Quit and full screen.
@@ -233,6 +234,10 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", ToggleDiff, editor),
         KeyBinding::new("ctrl-shift-a", ToggleAnalyze, editor),
         KeyBinding::new("ctrl-shift-c", Copy, editor),
+        // The History view: copy the selected text (or the commit id).
+        KeyBinding::new("ctrl-shift-c", Copy, history),
+        KeyBinding::new("ctrl-c", Copy, history),
+        KeyBinding::new("cmd-c", Copy, history),
         KeyBinding::new("ctrl-shift-v", Paste, editor),
     ]);
 

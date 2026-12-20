@@ -28,6 +28,8 @@ const HANDLE_SIZE: f32 = 6.0;
 struct ListResize;
 /// What's dragged when the commit area's top edge is dragged.
 struct CommitResize;
+/// What's dragged when the line between the two lists is dragged.
+struct ListsResize;
 /// Height of one diff row.
 const DIFF_ROW_HEIGHT: f32 = 20.0;
 
@@ -282,13 +284,46 @@ impl ChangesView {
                     ),
             );
         }
+        let share = if staged { 1.0 - self.unstaged_share } else { self.unstaged_share };
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .flex_grow(share)
+            .flex_basis(px(0.0))
             .min_h_0()
             .child(header)
             .child(list)
+            .into_any_element()
+    }
+
+    /// The line between the Unstaged and Staged lists, with a strip over
+    /// it to drag; double-click: half each.
+    fn render_lists_handle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let handle = div()
+            .id("changes-lists-resize")
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(-HANDLE_SIZE / 2.0))
+            .h(px(HANDLE_SIZE))
+            .cursor_row_resize()
+            .on_drag(ListsResize, |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| gpui::Empty)
+            })
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.unstaged_share = 0.5;
+                    cx.notify();
+                }
+            }));
+        div()
+            .flex_shrink_0()
+            .relative()
+            .h(px(1.0))
+            .w_full()
+            .bg(chrome::divider())
+            .child(gpui::deferred(handle))
             .into_any_element()
     }
 
@@ -723,10 +758,20 @@ impl Render for ChangesView {
                     .flex()
                     .flex_col()
                     .w(px(self.list_width))
+                    .on_drag_move(cx.listener(
+                        |this, event: &DragMoveEvent<ListsResize>, _, cx| {
+                            let height = f32::from(event.bounds.size.height).max(1.0);
+                            let share = f32::from(event.event.position.y - event.bounds.origin.y)
+                                / height;
+                            this.unstaged_share = share.clamp(0.1, 0.9);
+                            cx.notify();
+                        },
+                    ))
                     .flex_shrink_0()
                     .border_r_1()
                     .border_color(chrome::divider())
                     .child(self.render_list(false, list_focused, cx))
+                    .child(self.render_lists_handle(cx))
                     .child(self.render_list(true, list_focused, cx)),
             )
             .child(

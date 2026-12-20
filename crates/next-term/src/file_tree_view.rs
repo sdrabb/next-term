@@ -10,6 +10,9 @@
 //! - Enter: open a file, or expand/collapse a folder;
 //! - Escape: go back to the focused pane.
 //!
+//! Right-click (or keys `a`, `A`, `r`, `d`, `y`, `x`, `p`, ...) creates,
+//! renames, copies, moves and deletes files and folders; see `menu.rs`.
+//!
 //! Opening a file is reported to the workspace with
 //! [`FileTreeEvent::OpenFile`]; the workspace decides where to show it.
 //!
@@ -20,14 +23,17 @@
 //! changes, the listed folders are also re-read, so files created by other
 //! programs (an agent in a terminal, say) appear without a manual refresh.
 
+mod menu;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Rgba, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
-    Task, UniformListScrollHandle, Window, div, px, uniform_list,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Render, Rgba, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, anchored,
+    deferred, div, px, uniform_list,
 };
 use nt_project::{EntryKind, FileStatus, FileTree, GitStatus};
 
@@ -50,6 +56,12 @@ pub enum FileTreeEvent {
     OpenFile(PathBuf),
     /// The user pressed Escape: give focus back to the panes.
     Dismiss,
+    /// Open a terminal in this folder.
+    OpenTerminal(PathBuf),
+    /// A file or folder was renamed or moved (open editors follow it).
+    Renamed { from: PathBuf, to: PathBuf },
+    /// A file or folder was deleted.
+    Deleted(PathBuf),
 }
 
 /// The sidebar view.
@@ -67,6 +79,14 @@ pub struct FileTreeView {
     /// The changed files, from the last `git status` (`None` outside a
     /// git repository).
     git: Option<GitStatus>,
+    /// The right-click menu, a name being typed, a delete to confirm
+    /// (text, path), and the last result (text, is_error); see `menu.rs`.
+    menu: Option<menu::TreeMenu>,
+    prompt: Option<menu::NamePrompt>,
+    confirm_delete: Option<(String, PathBuf)>,
+    message: Option<(String, bool)>,
+    /// A copied (false) or cut (true) file or folder, to paste.
+    clipboard: Option<(PathBuf, bool)>,
     /// Keeps the loop that refreshes `git` running.
     _status_watcher: Task<()>,
 }
@@ -93,6 +113,11 @@ impl FileTreeView {
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             git: None,
+            menu: None,
+            prompt: None,
+            confirm_delete: None,
+            message: None,
+            clipboard: None,
             _status_watcher: Self::watch_status(cx),
         }
     }
@@ -291,6 +316,148 @@ impl FileTreeView {
         cx.emit(FileTreeEvent::Dismiss);
     }
 
+    /// Keys for the file commands, the menu, the name line and questions
+    /// (the moving keys are bindings; see actions.rs).
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return;
+        }
+        let key = if keystroke.key.chars().count() > 1 {
+            keystroke.key.as_str()
+        } else {
+            keystroke.key_char.as_deref().unwrap_or(keystroke.key.as_str())
+        };
+        if self.menu.is_some() {
+            match key {
+                "j" | "down" => self.move_in_menu(true),
+                "k" | "up" => self.move_in_menu(false),
+                "enter" => {
+                    let index = self.menu.as_ref().map_or(0, |menu| menu.selected);
+                    self.pick(index, cx);
+                }
+                _ => self.menu = None,
+            }
+        } else if self.confirm_delete.is_some() {
+            self.answer_delete(matches!(key, "y" | "enter"), cx);
+        } else if let Some(prompt) = &mut self.prompt {
+            match key {
+                "escape" => self.prompt = None,
+                "enter" => self.submit_prompt(cx),
+                "backspace" => {
+                    prompt.text.pop();
+                }
+                "space" => prompt.text.push(' '),
+                _ => {
+                    if let Some(text) = &keystroke.key_char
+                        && !text.chars().any(char::is_control)
+                    {
+                        prompt.text.push_str(text);
+                    }
+                }
+            }
+        } else if let Some(op) = self.key_op(key) {
+            self.run(op, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The name line, the delete question, or the last result, under the
+    /// header.
+    fn render_status(&self) -> Option<gpui::AnyElement> {
+        let line = |text: String, color: Rgba| {
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(chrome::divider())
+                .text_color(color)
+                .child(text)
+                .into_any_element()
+        };
+        if let Some(prompt) = &self.prompt {
+            let error = self
+                .message
+                .as_ref()
+                .filter(|(_, is_error)| *is_error)
+                .map(|(text, _)| format!("\n{text}"))
+                .unwrap_or_default();
+            return Some(line(
+                format!("{}: {}▏  (Enter / Esc){error}", prompt.label, prompt.text),
+                chrome::view_active(),
+            ));
+        }
+        if let Some((question, _)) = &self.confirm_delete {
+            return Some(line(format!("{question}  y / Enter: yes"), chrome::error_text()));
+        }
+        let (text, is_error) = self.message.as_ref()?;
+        Some(line(
+            text.clone(),
+            if *is_error { chrome::error_text() } else { chrome::hint_text() },
+        ))
+    }
+
+    /// The open right-click menu.
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let mut list = div()
+            .id("file-tree-menu")
+            .flex()
+            .flex_col()
+            .py_1()
+            .min_w(px(220.0))
+            .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
+            .border_1()
+            .border_color(chrome::divider())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }));
+        for (index, item) in menu.items.iter().enumerate() {
+            if item.op.is_none() {
+                list = list.child(div().my_1().h(px(1.0)).bg(chrome::divider()));
+                continue;
+            }
+            let highlighted = index == menu.selected;
+            list = list.child(
+                div()
+                    .id(("file-tree-menu-item", index))
+                    .flex()
+                    .justify_between()
+                    .gap_4()
+                    .px_3()
+                    .py(px(2.0))
+                    .cursor_pointer()
+                    .when(item.danger, |d| d.text_color(chrome::error_text()))
+                    .when(highlighted, |d| {
+                        d.bg(chrome::accent()).text_color(chrome::text_on_accent())
+                    })
+                    .hover(|d| d.bg(chrome::divider()))
+                    .child(item.label.clone())
+                    .child(div().text_color(chrome::hint_text()).child(item.key))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx))),
+            );
+        }
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(list),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
     // ----- Rendering --------------------------------------------------------
 
     /// Builds the rows in `range` (only the visible ones are requested).
@@ -368,6 +535,15 @@ impl FileTreeView {
                         this.select(index, cx);
                         this.activate_row(index, cx);
                     }))
+                    // Right-click: the file commands for this row.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus_handle, cx);
+                            this.open_menu(Some(index), event.position, cx);
+                        }),
+                    )
                     .into_any_element()
             })
             .collect()
@@ -388,9 +564,20 @@ impl Render for FileTreeView {
             .map(GitStatus::changed_count)
             .filter(|count| *count > 0);
 
+        // While a menu, name or question is up, keys go there: a different
+        // key context turns the tree's own bindings (j, k, Enter) off.
         let mut view = div()
-            .key_context("FileTree")
+            .key_context(if self.is_busy() { "FileTreeInput" } else { "FileTree" })
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            // Right-click on empty space: commands for the project folder.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.open_menu(None, event.position, cx);
+                }),
+            )
             .flex()
             .flex_col()
             .size_full()
@@ -422,6 +609,7 @@ impl Render for FileTreeView {
                     }),
             );
 
+        view = view.children(self.render_status());
         if let Some(error) = &self.error {
             view = view.child(
                 div()
@@ -440,5 +628,6 @@ impl Render for FileTreeView {
             .track_scroll(&self.scroll)
             .flex_1(),
         )
+        .children(self.render_menu(cx))
     }
 }
