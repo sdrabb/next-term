@@ -569,9 +569,21 @@ impl Render for FileTreeView {
         // While a menu, name or question is up, keys go there: a different
         // key context turns the tree's own bindings (j, k, Enter) off.
         let mut view = div()
-            .key_context(if self.is_busy() { "FileTreeInput" } else { "FileTree" })
+            .key_context(crate::line_input::key_context(
+                self.prompt.is_some().then_some("FileTreeInput"),
+                if self.is_busy() { "FileTreeInput" } else { "FileTree" },
+            ))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            // Typing a name: Ctrl+V pastes.
+            .on_action(cx.listener(|this, _: &crate::actions::Paste, _, cx| {
+                if let Some(prompt) = &mut this.prompt
+                    && let Some(line) = crate::line_input::clipboard_line(cx)
+                {
+                    prompt.text.push_str(&line);
+                    cx.notify();
+                }
+            }))
             // Right-click on empty space: commands for the project folder.
             .on_mouse_down(
                 MouseButton::Right,
@@ -585,6 +597,16 @@ impl Render for FileTreeView {
             .size_full()
             .bg(chrome::bar_background())
             .text_xs()
+            .on_action(cx.listener(|this, _: &crate::actions::CopyFilePath, _, cx| {
+                if let Some(path) = this.target() {
+                    this.run(menu::TreeOp::CopyPath(path), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::CopyRelativeFilePath, _, cx| {
+                if let Some(path) = this.target() {
+                    this.run(menu::TreeOp::CopyRelativePath(path), cx);
+                }
+            }))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::activate))

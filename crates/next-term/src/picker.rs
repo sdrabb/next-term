@@ -721,9 +721,21 @@ impl Render for Picker {
         };
 
         div()
-            .key_context("Picker")
+            .key_context({
+                // Always typing: Ctrl+V pastes into the query.
+                let mut context = gpui::KeyContext::default();
+                context.add("Picker");
+                context.add("TextArea");
+                context
+            })
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(|this, _: &crate::actions::Paste, _, cx| {
+                if let Some(line) = crate::line_input::clipboard_line(cx) {
+                    this.typed().push_str(&line);
+                    this.refresh(cx);
+                }
+            }))
             .flex()
             .flex_col()
             .w(px(760.0))

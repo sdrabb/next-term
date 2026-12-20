@@ -126,6 +126,8 @@ actions!(
         ToggleWhitespace,
         ToggleLineNumbers,
         CopyFilePath,
+        // The file's path from the project folder (SPC f Y, Ctrl+Alt+Shift+C).
+        CopyRelativeFilePath,
         // The selected lines on the repository's website (GitHub, GitLab,
         // Azure DevOps...): open them in the browser, or copy the link.
         OpenOnRemote,
@@ -247,6 +249,12 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", ToggleDiff, editor),
         KeyBinding::new("ctrl-shift-a", ToggleAnalyze, editor),
         KeyBinding::new("ctrl-shift-c", Copy, editor),
+        // The file's path, as VS Code: Alt+Shift+C full, with Ctrl relative
+        // (in the file tree: the selected file's).
+        KeyBinding::new("alt-shift-c", CopyFilePath, editor),
+        KeyBinding::new("ctrl-alt-shift-c", CopyRelativeFilePath, editor),
+        KeyBinding::new("alt-shift-c", CopyFilePath, file_tree),
+        KeyBinding::new("ctrl-alt-shift-c", CopyRelativeFilePath, file_tree),
         // The History view: copy the selected text (or the commit id).
         KeyBinding::new("ctrl-shift-c", Copy, history),
         KeyBinding::new("ctrl-c", Copy, history),

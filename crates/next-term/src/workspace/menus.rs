@@ -16,7 +16,7 @@ use nt_workspace::PaneId;
 use super::Workspace;
 use crate::actions::{
     FileHistory, ShowInvestments, ToggleInvestmentsTab,
-    BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, CopyRemoteLink,
+    BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink,
     Cut, OpenOnRemote,
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
     OpenFile, OpenFolder, OpenMenu, Paste, RecentFiles, RecentFilesEverywhere, Redo, ResetFontSize, ResetTerminal,
@@ -113,7 +113,8 @@ impl Workspace {
             MenuEntry::item("File history", "SPC g f", FileHistory),
             MenuEntry::item("Analyze (grep the file)", "SPC t a", ToggleAnalyze),
             MenuEntry::item("Show in file tree", "", RevealInTree),
-            MenuEntry::item("Copy file path", "SPC f y", CopyFilePath),
+            MenuEntry::item("Copy file path", "Alt+Shift+C", CopyFilePath),
+            MenuEntry::item("Copy relative path", "Ctrl+Alt+Shift+C", CopyRelativeFilePath),
             MenuEntry::item("Open on the website (GitHub…)", "SPC g o", OpenOnRemote),
             MenuEntry::item("Copy web link to the lines", "SPC g y", CopyRemoteLink),
             MenuEntry::Separator,

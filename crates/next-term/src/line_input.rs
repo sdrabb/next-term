@@ -162,6 +162,15 @@ impl LineInput {
 
 /// The key context of a view with an input: `typing` (plus "TextArea",
 /// for Ctrl+V / Ctrl+C) while the input is open, else `list`.
+/// The clipboard's text as one line, for a search or name box: its first
+/// non-empty line, tabs as spaces, other control characters dropped.
+pub fn clipboard_line(cx: &gpui::App) -> Option<String> {
+    let text = cx.read_from_clipboard()?.text()?;
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    let line: String = line.replace('\t', " ").chars().filter(|ch| !ch.is_control()).collect();
+    (!line.is_empty()).then_some(line)
+}
+
 pub fn key_context(typing: Option<&str>, list: &str) -> gpui::KeyContext {
     let mut context = gpui::KeyContext::default();
     match typing {

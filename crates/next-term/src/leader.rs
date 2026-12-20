@@ -20,7 +20,7 @@
 use gpui::{Action, Keystroke};
 
 use crate::actions::{
-    BalanceSplits, ClosePane, CloseProjectFiles, CommandPalette, CopyFilePath, CopyRemoteLink,
+    BalanceSplits, ClosePane, CloseProjectFiles, CommandPalette, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink,
     FindFile, OpenOnRemote,
     FindFolder, FocusDown, FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3,
     FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
@@ -155,7 +155,8 @@ pub const BINDINGS: &[Binding] = &[
     bind("fr", "recent files (all projects)", || Box::new(RecentFilesEverywhere)),
     bind("fs", "save", || Box::new(Save)),
     bind("fed", "open settings file", || Box::new(OpenSettings)),
-    bind("fy", "copy file path", || Box::new(CopyFilePath)),
+    bind("fy", "copy file path (full)", || Box::new(CopyFilePath)),
+    bind("fY", "copy file path (from the project folder)", || Box::new(CopyRelativeFilePath)),
     bind("ft", "file tree", || Box::new(ToggleFileTree)),
     bind("gd", "diff against HEAD", || Box::new(ToggleDiff)),
     bind("gl", "history (log, all branches)", || Box::new(ShowHistory)),

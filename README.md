@@ -537,7 +537,8 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC TAB` | Back to the previous file; again to come back (reopens it if it was closed) |
 | `SPC b d` | Close the file |
 | `SPC f s` | Save |
-| `SPC f y` | Copy the file's path |
+| `SPC f y` | Copy the file's full path (also Alt+Shift+C) |
+| `SPC f Y` | Copy the file's path from the project folder (also Ctrl+Alt+Shift+C) |
 | `SPC f e d` | Open the settings file |
 | `SPC f t` | Show/hide the file tree (also the "Files" button in the bar) |
 | `SPC t v` | Switch the editor between Vim and VS Code keys |
@@ -637,6 +638,23 @@ The gutter marks lines changed since the last git commit: green for added,
 blue for modified, red where lines were deleted. Spaces and tabs show as
 faint `·` and `→` marks (setting `render_whitespace`, or `SPC t w`). Closing an editor with
 unsaved changes warns first; close again to discard them.
+
+**Copying a file's path:** Alt+Shift+C copies the full path, and
+Ctrl+Alt+Shift+C the path from the project folder (as VS Code), in the
+editor (the open file) and in the file tree (the selected file; there
+also `c` / `C`). Also `SPC f y` / `SPC f Y`, the editor's right-click
+menu and the command palette.
+
+**Pasting into a search:** Ctrl+V (or Ctrl+Shift+V) pastes the
+clipboard's first line into whatever search or name you're typing: the
+editor's `/` and Ctrl+F, `:` commands, Analyze mode's filter, the file
+finder, project search and command palette, the History view's search
+and filter, and the file tree's new / rename box.
+
+**Long lines** don't wrap: scroll sideways with Shift + the mouse wheel,
+a touchpad swipe, or the scrollbar along the bottom of the editor (shown
+when a line is wider than the pane). Moving the cursor past the edge
+scrolls along with it; the line numbers stay in place.
 
 **Feedback on file actions:** saving (Ctrl+S, `:w`, `:wq`), a failed
 save, copying a path or a web link, reverting or staging a change, and

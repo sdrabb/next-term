@@ -46,7 +46,7 @@ use nt_editor::{
 use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 
 use crate::actions::{
-    Copy, CopyFilePath, CopyRemoteLink, Cut, OpenOnRemote, ToggleAnalyze, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
+    Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink, Cut, OpenOnRemote, ToggleAnalyze, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
     Save, SelectAll, SelectLine, ToggleComment, ToggleDiff, ToggleKeymap, ToggleLineNumbers,
     ToggleWhitespace, Undo,
 };
@@ -227,6 +227,15 @@ pub struct EditorView {
     /// Top-left corner of the text area in window coordinates (written
     /// while painting, read to turn clicks into positions).
     origin: Rc<Cell<Point<Pixels>>>,
+    /// Width of the text area with the gutter (written while painting).
+    area_width: Rc<Cell<f32>>,
+    /// The sideways scroll, for lines wider than the pane.
+    hscroll: crate::scrollbar::HScroll,
+    /// The widest line in display columns, and the buffer version it was
+    /// measured for (tabs count as one; drawing lines corrects that).
+    widest: Cell<(u64, usize)>,
+    /// A character's width, from the last frame.
+    cell_width: f32,
     _load_task: Task<()>,
     /// Re-reads the git version now and then (a commit, a checkout or a
     /// stash changes what the file is compared with).
@@ -286,6 +295,10 @@ impl EditorView {
             peek: None,
             font,
             origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
+            area_width: Rc::new(Cell::new(0.0)),
+            hscroll: Default::default(),
+            widest: Cell::new((u64::MAX, 0)),
+            cell_width: 0.0,
         }
     }
 
@@ -374,11 +387,18 @@ impl EditorView {
         let mut context = KeyContext::default();
         context.add("Editor");
         if let Some(analyze) = &self.analyze {
-            // Analyze mode has its own keys; Space is free unless typing.
+            // Analyze mode has its own keys; Space is free unless typing
+            // (then Ctrl+V pastes into the filter).
             if analyze.input.is_none() {
                 context.add("vim_normal");
+            } else {
+                context.add("TextArea");
             }
             return context;
+        }
+        // A search (/, Ctrl+F) or command (:) being typed: Ctrl+V pastes.
+        if self.editor.as_ref().is_some_and(|editor| editor.command_line().is_some()) {
+            context.add("TextArea");
         }
         if self.keymap == Keymap::VsCode {
             context.add("vscode");
@@ -615,9 +635,16 @@ impl EditorView {
                 }
             }
         }
-        let cursor_line = editor.cursor().line;
+        let cursor = editor.cursor();
         self.scroll
-            .scroll_to_item(cursor_line, ScrollStrategy::Nearest);
+            .scroll_to_item(cursor.line, ScrollStrategy::Nearest);
+        // And sideways, to the cursor's column.
+        if self.cell_width > 0.0 {
+            let raw = editor.buffer().line(cursor.line);
+            let column = layout_line(&raw, &[], None, None, false).column_of(cursor.column);
+            let width = self.cell_width;
+            self.hscroll.reveal(column as f32 * width, width, width * 4.0);
+        }
 
         let modified = self.is_modified();
         if modified != self.was_modified {
@@ -694,7 +721,7 @@ impl EditorView {
         let editor = self.editor.as_ref()?;
         let metrics = CellMetrics::measure(&self.font, window);
         let gutter = self.gutter_width(metrics);
-        let text_x = f32::from(x - self.origin.get().x - gutter).max(0.0);
+        let text_x = (f32::from(x - self.origin.get().x - gutter) + self.hscroll.offset()).max(0.0);
         // Round to the nearest gap between chars, as text editors do.
         let display_column = (text_x / f32::from(metrics.width) + 0.5) as usize;
         let raw = editor.buffer().line(line);
@@ -780,7 +807,15 @@ impl EditorView {
         self.set_message(format!("Line numbers {state}"), cx);
     }
 
-    /// `SPC f y`: puts the file's full path on the clipboard.
+    /// `SPC f Y`, Ctrl+Alt+Shift+C: the path from the project folder (the
+    /// full path for a file outside it).
+    fn copy_relative_file_path(&mut self, _: &CopyRelativeFilePath, _: &mut Window, cx: &mut Context<Self>) {
+        let path = self.display_path.clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        self.notify_file(format!("Copied {path}"), false, cx);
+    }
+
+    /// `SPC f y`, Alt+Shift+C: puts the file's full path on the clipboard.
     fn copy_file_path(&mut self, _: &CopyFilePath, _: &mut Window, cx: &mut Context<Self>) {
         let path = self.path().display().to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
@@ -925,6 +960,13 @@ impl EditorView {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.analyze.as_mut().and_then(|analyze| analyze.input.as_mut()) {
+            if let Some(line) = crate::line_input::clipboard_line(cx) {
+                input.push_str(&line);
+                cx.notify();
+            }
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -1336,6 +1378,7 @@ impl EditorView {
         let insert_mode = editor.mode() == Mode::Insert;
         let digits = buffer.line_count().to_string().len().max(3);
         let show_numbers = self.show_line_numbers;
+        let shift = px(self.hscroll.offset());
 
         range
             .map(|line| {
@@ -1366,6 +1409,13 @@ impl EditorView {
                 let block_cursor =
                     (is_cursor_line && is_focused && !insert_mode).then_some(cursor.column);
                 let layout = layout_line(&raw, spans, selected, block_cursor, self.show_whitespace);
+                // Tabs make a line wider than its char count: keep the
+                // widest line's measure right for the sideways scroll.
+                let (version, widest) = self.widest.get();
+                let width = layout.column_of(usize::MAX);
+                if width > widest {
+                    self.widest.set((version, width));
+                }
 
                 // Gutter: git change marker, then the line number.
                 let marker = match self.line_changes.status(line) {
@@ -1413,9 +1463,9 @@ impl EditorView {
                     }));
 
                 // Text, with the cursor drawn underneath it.
-                let mut text_area = div().relative().flex_1().h_full();
+                let mut text_area = div().relative().flex_1().h_full().overflow_hidden();
                 if is_cursor_line && is_focused {
-                    let x = metrics.width * layout.column_of(cursor.column) as f32;
+                    let x = metrics.width * layout.column_of(cursor.column) as f32 - shift;
                     let width = if insert_mode { px(2.0) } else { metrics.width };
                     text_area = text_area.child(
                         div()
@@ -1427,7 +1477,7 @@ impl EditorView {
                             .bg(syntax_theme::cursor()),
                     );
                 }
-                text_area = text_area.child(styled_text(&layout));
+                text_area = text_area.child(div().absolute().top_0().left(-shift).child(styled_text(&layout)));
 
                 let mut row = div()
                     .flex()
@@ -1748,6 +1798,7 @@ const MARKER_WIDTH: Pixels = px(7.0);
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let origin = self.origin.clone();
+        let area_width = self.area_width.clone();
         // The scrollbar needs the list's size from a layout: right after the
         // file appears there's none yet, so draw once more.
         if self.editor.is_some()
@@ -1780,6 +1831,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::toggle_whitespace))
             .on_action(cx.listener(Self::toggle_line_numbers))
             .on_action(cx.listener(Self::copy_file_path))
+            .on_action(cx.listener(Self::copy_relative_file_path))
             .on_action(cx.listener(Self::open_on_remote))
             .on_action(cx.listener(Self::copy_remote_link))
             .on_action(cx.listener(Self::copy))
@@ -1827,10 +1879,36 @@ impl Render for EditorView {
             .into_any_element()
         } else {
             let line_count = self.editor.as_ref().map_or(0, |e| e.buffer().line_count());
-            uniform_list("editor-lines", line_count, cx.processor(Self::render_lines))
+            let mut list = uniform_list("editor-lines", line_count, cx.processor(Self::render_lines))
                 .track_scroll(&self.scroll)
-                .size_full()
-                .into_any_element()
+                .size_full();
+            // A sideways swipe scrolls sideways (below), not down.
+            list.style().restrict_scroll_to_axis = Some(true);
+            list.into_any_element()
+        };
+
+        // The sideways scroll: how wide the text is, and how much shows.
+        let metrics = CellMetrics::measure(&self.font, window);
+        self.cell_width = f32::from(metrics.width);
+        let gutter = self.gutter_width(metrics);
+        let sideways = self.editor.is_some() && self.analyze.is_none() && self.diff_view.is_none();
+        if let Some(editor) = self.editor.as_ref().filter(|_| sideways) {
+            let buffer = editor.buffer();
+            let (version, _) = self.widest.get();
+            if version != buffer.version() {
+                let widest = (0..buffer.line_count()).map(|line| buffer.line_len(line)).max().unwrap_or(0);
+                self.widest.set((buffer.version(), widest));
+            }
+            let columns = self.widest.get().1 + 2;
+            let viewport = self.area_width.get() - f32::from(gutter) - crate::scrollbar::WIDTH;
+            self.hscroll.set_sizes(viewport, columns as f32 * self.cell_width);
+        } else {
+            self.hscroll.set_sizes(0.0, 0.0);
+        }
+        let hscrollbar = if sideways {
+            crate::scrollbar::horizontal_scrollbar("editor-hscrollbar", &self.hscroll, gutter, px(crate::scrollbar::WIDTH))
+        } else {
+            None
         };
 
         // The scrollbar: where you are in the file, with the changed lines
@@ -1851,14 +1929,29 @@ impl Render for EditorView {
                 // Records where the text area is, for mouse clicks.
                 .child(
                     canvas(
-                        move |bounds, _, _| origin.set(bounds.origin),
+                        move |bounds, _, _| {
+                            origin.set(bounds.origin);
+                            area_width.set(f32::from(bounds.size.width));
+                        },
                         |_, _, _, _| {},
                     )
                     .absolute()
                     .size_full(),
                 )
+                // Sideways: a touchpad swipe, or Shift + the wheel.
+                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height()).x;
+                    if delta != px(0.0) {
+                        let before = this.hscroll.offset();
+                        this.hscroll.scroll_by(-f32::from(delta));
+                        if this.hscroll.offset() != before {
+                            cx.notify();
+                        }
+                    }
+                }))
                 .child(body)
-                .children(scrollbar),
+                .children(scrollbar)
+                .children(hscrollbar),
         );
         let peek = if self.analyze.is_none() && self.diff_view.is_none() {
             self.render_peek(window, cx)

@@ -703,10 +703,19 @@ impl Render for HistoryView {
             .child(bottom);
 
         div()
-            .key_context("HistoryList")
+            .key_context({
+                // Typing a search, filter or name: Ctrl+V pastes there.
+                let mut context = gpui::KeyContext::default();
+                context.add("HistoryList");
+                if self.is_typing() {
+                    context.add("TextArea");
+                }
+                context
+            })
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::copy_action))
+            .on_action(cx.listener(Self::paste_action))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.selecting = false),

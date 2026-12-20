@@ -534,6 +534,28 @@ impl HistoryView {
     }
 
     /// Copy (Ctrl+Shift+C, Ctrl+C, Cmd+C): the selection, else the id.
+    /// Whether a search, filter or name is being typed.
+    pub(super) fn is_typing(&self) -> bool {
+        self.prompt.is_some()
+            || self.filter_input.is_some()
+            || self.search.as_ref().is_some_and(|search| search.typing)
+    }
+
+    /// Ctrl+V while typing: the clipboard's first line goes in.
+    fn paste_action(&mut self, _: &crate::actions::Paste, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(line) = crate::line_input::clipboard_line(cx) else { return };
+        if let Some(prompt) = &mut self.prompt {
+            prompt.text.push_str(&line);
+        } else if let Some(input) = &mut self.filter_input {
+            input.push_str(&line);
+        } else if let Some(search) = self.search.as_mut().filter(|search| search.typing) {
+            search.text.push_str(&line);
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
     fn copy_action(&mut self, _: &crate::actions::Copy, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected_text().is_some() {
             self.copy_selection(cx);

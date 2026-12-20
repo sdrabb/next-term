@@ -1,4 +1,8 @@
-//! A vertical scrollbar for a `uniform_list`, laid over its right edge:
+//! Scrollbars. [`scrollbar`]: a vertical one for a `uniform_list`, laid
+//! over its right edge. [`horizontal_scrollbar`]: one along the bottom for
+//! content scrolled sideways by the view itself ([`HScroll`]).
+//!
+//! The vertical one:
 //! the thumb shows which part of the content is on screen and can be
 //! dragged; a click elsewhere on the track jumps there. Marks along the
 //! track (changed lines, the cursor, ...) show where things are in the
@@ -183,6 +187,140 @@ pub fn scrollbar(
     )
 }
 
+/// Height of the horizontal track.
+pub const HEIGHT: f32 = 12.0;
+
+/// A sideways scroll position shared by a view and its horizontal bar:
+/// the view sets how wide the visible part and the content are, and reads
+/// the offset; the bar (and the mouse wheel) change it.
+#[derive(Clone, Default)]
+pub struct HScroll(Rc<HScrollState>);
+
+#[derive(Default)]
+struct HScrollState {
+    offset: Cell<f32>,
+    viewport: Cell<f32>,
+    content: Cell<f32>,
+    /// Where the mouse grabbed the thumb (pixels right of its left edge).
+    grab: Cell<f32>,
+    /// The track's left edge in the window, for clicks on it.
+    track_left: Cell<f32>,
+}
+
+impl HScroll {
+    /// How far it's scrolled right, in pixels.
+    pub fn offset(&self) -> f32 {
+        self.0.offset.get()
+    }
+
+    fn max(&self) -> f32 {
+        (self.0.content.get() - self.0.viewport.get()).max(0.0)
+    }
+
+    pub fn set_offset(&self, offset: f32) {
+        self.0.offset.set(offset.clamp(0.0, self.max()));
+    }
+
+    pub fn scroll_by(&self, delta: f32) {
+        self.set_offset(self.offset() + delta);
+    }
+
+    /// The visible width and the content's.
+    pub fn set_sizes(&self, viewport: f32, content: f32) {
+        self.0.viewport.set(viewport.max(0.0));
+        self.0.content.set(content.max(0.0));
+        self.set_offset(self.offset());
+    }
+
+    /// Scrolls the least so `x..x + width` is visible, with `margin` room
+    /// at the sides when it scrolls.
+    pub fn reveal(&self, x: f32, width: f32, margin: f32) {
+        let viewport = self.0.viewport.get();
+        if viewport <= 0.0 {
+            return;
+        }
+        let offset = self.offset();
+        if x < offset {
+            self.set_offset(x - margin);
+        } else if x + width > offset + viewport {
+            self.set_offset(x + width - viewport + margin);
+        }
+    }
+}
+
+/// The horizontal bar for `scroll`, or nothing if the content fits. Put it
+/// in a `relative()` parent; `left` / `right` leave room (a gutter, the
+/// vertical bar).
+pub fn horizontal_scrollbar(id: &'static str, scroll: &HScroll, left: Pixels, right: Pixels) -> Option<AnyElement> {
+    let viewport = scroll.0.viewport.get();
+    let max = scroll.max();
+    if max <= 0.5 || viewport <= 0.0 {
+        return None;
+    }
+    let (thumb_width, thumb_left) = thumb(viewport, max, scroll.offset());
+    let key = Rc::as_ptr(&scroll.0) as usize;
+    // Thumb position (left edge) to offset.
+    let to_offset = move |state: &HScroll, thumb_left: f32| {
+        let room = (viewport - thumb_width).max(1.0);
+        state.set_offset((thumb_left / room).clamp(0.0, 1.0) * state.max());
+    };
+
+    let on_start = scroll.clone();
+    let thumb_element = div()
+        .id("hscrollbar-thumb")
+        .absolute()
+        .top(px(2.0))
+        .bottom(px(2.0))
+        .left(px(thumb_left))
+        .w(px(thumb_width))
+        .rounded_sm()
+        .bg(thumb_color(false))
+        .hover(|style| style.bg(thumb_color(true)))
+        .on_drag(ThumbDrag(key), move |_, offset, _, cx| {
+            on_start.0.grab.set(f32::from(offset.x));
+            cx.stop_propagation();
+            cx.new(|_| gpui::Empty)
+        });
+
+    let on_click = scroll.clone();
+    let on_move = scroll.clone();
+    let track = scroll.clone();
+    Some(
+        div()
+            .id(id)
+            .absolute()
+            .left(left)
+            .right(right)
+            .bottom_0()
+            .h(px(HEIGHT))
+            .bg(track_color())
+            // A click on the track jumps there, centring the thumb.
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                cx.stop_propagation();
+                let x = f32::from(event.position.x) - on_click.0.track_left.get();
+                if x < thumb_left || x > thumb_left + thumb_width {
+                    to_offset(&on_click, x - thumb_width / 2.0);
+                    window.refresh();
+                }
+            })
+            .on_drag_move(move |event: &gpui::DragMoveEvent<ThumbDrag>, window, cx| {
+                if event.drag(cx).0 != key {
+                    return; // Another bar.
+                }
+                let x = f32::from(event.event.position.x - event.bounds.origin.x);
+                to_offset(&on_move, x - on_move.0.grab.get());
+                window.refresh();
+            })
+            .child(
+                canvas(move |bounds, _, _| track.0.track_left.set(f32::from(bounds.origin.x)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(thumb_element)
+            .into_any_element(),
+    )
+}
+
 fn track_color() -> Rgba {
     let mut color = chrome::divider();
     color.a = 0.35;
@@ -206,5 +344,27 @@ mod tests {
         assert_eq!(thumb(500.0, 4500.0, 4500.0), (50.0, 450.0));
         // Huge content: never thinner than MIN_THUMB.
         assert_eq!(thumb(500.0, 1e7, 0.0).0, MIN_THUMB);
+    }
+
+    #[test]
+    fn sideways_scroll_stays_in_range_and_follows_the_cursor() {
+        let scroll = HScroll::default();
+        scroll.set_sizes(400.0, 1000.0);
+        scroll.scroll_by(-50.0);
+        assert_eq!(scroll.offset(), 0.0);
+        scroll.scroll_by(5000.0);
+        assert_eq!(scroll.offset(), 600.0);
+        // The cursor at x = 100 is off to the left: scroll back to it.
+        scroll.reveal(100.0, 10.0, 20.0);
+        assert_eq!(scroll.offset(), 80.0);
+        // Already visible: no change.
+        scroll.reveal(200.0, 10.0, 20.0);
+        assert_eq!(scroll.offset(), 80.0);
+        // Off to the right.
+        scroll.reveal(700.0, 10.0, 20.0);
+        assert_eq!(scroll.offset(), 330.0);
+        // The content shrinks (lines deleted): back in range.
+        scroll.set_sizes(400.0, 500.0);
+        assert_eq!(scroll.offset(), 100.0);
     }
 }
