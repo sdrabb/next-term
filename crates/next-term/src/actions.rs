@@ -87,6 +87,8 @@ actions!(
         ToggleKeymap, // Vim <-> VS Code editing (SPC t v)
         RevealInTree, // show the focused file in the file tree
         ShowChanges,  // the Changes view: review, stage, commit (F9, SPC g s)
+        ShowHistory,  // the History view: commits, like gitk (F10, SPC g l)
+        FileHistory,  // the History view of the focused file (SPC g f)
         OpenMenu,     // the "Open" menu of the bar (Ctrl+Alt+O)
         OpenFile,     // open any file with the system's file chooser (SPC f o)
         OpenFolder,   // open any folder as the project (SPC p o)
@@ -207,6 +209,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-`", SwitchView, workspace),
         // The Changes view (git review, stage, commit), like git-cola.
         KeyBinding::new("f9", ShowChanges, workspace),
+        KeyBinding::new("f10", ShowHistory, workspace),
         // Opening a file or a folder (the "Open" menu of the bar). Plain
         // Ctrl+O belongs to the shell, so the window-wide key adds Alt.
         KeyBinding::new("ctrl-alt-o", OpenMenu, workspace),

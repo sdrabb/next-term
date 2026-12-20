@@ -36,6 +36,7 @@ mod editor_view;
 mod file_colors;
 mod file_tree_view;
 mod font;
+mod history;
 mod leader;
 mod picker;
 mod syntax_theme;

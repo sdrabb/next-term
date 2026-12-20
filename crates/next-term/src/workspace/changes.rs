@@ -30,6 +30,7 @@ impl Workspace {
     /// focused terminal's folder; from the Code view, the focused file's
     /// folder (or the file tree's project).
     pub(super) fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_history(cx);
         self.showing_changes = true;
         let root = nt_project::project_root_of(&self.current_folder(cx));
         self.changes.update(cx, |changes, cx| {
@@ -43,7 +44,7 @@ impl Workspace {
 
     /// The folder you're working in, in the view shown: the focused
     /// terminal's, or the focused file's; the project folder otherwise.
-    fn current_folder(&self, cx: &App) -> std::path::PathBuf {
+    pub(super) fn current_folder(&self, cx: &App) -> std::path::PathBuf {
         let focused = self.views.active_tabs().map(|tabs| tabs.active().focused());
         let folder = focused
             .and_then(|id| self.panes.get(&id))
@@ -56,14 +57,18 @@ impl Workspace {
             .unwrap_or_else(|| self.project_root.clone())
     }
 
-    /// Leaves the Changes view, back to the Terminals or Code view.
+    /// Leaves the Changes (or History) view, back to the Terminals or
+    /// Code view.
     pub(super) fn hide_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.showing_changes {
+        if !self.showing_changes && !self.showing_history {
             return;
         }
-        self.showing_changes = false;
-        self.changes
-            .update(cx, |changes, cx| changes.set_visible(false, cx));
+        self.leave_history(cx);
+        if self.showing_changes {
+            self.showing_changes = false;
+            self.changes
+                .update(cx, |changes, cx| changes.set_visible(false, cx));
+        }
         self.focus_active_pane(window, cx);
     }
 

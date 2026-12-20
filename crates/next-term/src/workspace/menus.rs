@@ -15,6 +15,7 @@ use nt_workspace::PaneId;
 
 use super::Workspace;
 use crate::actions::{
+    FileHistory,
     BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, Cut,
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
     OpenFile, OpenFolder, OpenMenu, Paste, RecentFiles, RecentFilesEverywhere, Redo, ResetFontSize, ResetTerminal,
@@ -108,6 +109,7 @@ impl Workspace {
             MenuEntry::item("Go to line…", key("Ctrl+G", ":"), GoToLine),
             MenuEntry::Separator,
             MenuEntry::item("Diff against last commit", "SPC g d", ToggleDiff),
+            MenuEntry::item("File history", "SPC g f", FileHistory),
             MenuEntry::item("Analyze (grep the file)", "SPC t a", ToggleAnalyze),
             MenuEntry::item("Show in file tree", "", RevealInTree),
             MenuEntry::item("Copy file path", "SPC f y", CopyFilePath),

@@ -214,6 +214,34 @@ Changes view; F9 or `q` goes back.
 Git runs as the `git` command, so your settings, hooks and commit signing
 apply. Not there yet: branches, stash and history.
 
+## History view (commits, like gitk)
+
+**F10** (or `SPC g l`, or "History" in the bar) shows the commit history
+of the repository you're in (the focused terminal's or file's, as the
+Changes view does); F10, `q` or Escape go back.
+
+- Top: the commit graph, with branches, tags, `HEAD` and remote branches
+  as badges, and each commit's id, message, author and age. **All
+  branches** is on by default, like `gitk --all` (every branch, tag,
+  remote branch and stash): `a` or the button switches to only what
+  `HEAD` reaches. The first 2000 commits load at once, more as you
+  scroll to the end.
+- Bottom: the selected commit's details and message, the diff of the
+  selected file, and (right) the files it changed, against its first
+  parent.
+- Keys: `j` / `k`, PgUp / PgDn, `g` / `G` move through the commits; Tab
+  (or Enter) goes to the files, then the diff, where `j` / `k`, `d` /
+  `u` scroll and `J` / `K` change file; `h` or Escape come back.
+- `/` finds text in the messages, authors, ids and branch names; `S`
+  finds the commits that add or remove some text (`git log -S`, gitk's
+  "containing"). `n` / `N` go to the next / previous match.
+- `y` copies the commit id; `o` (or a double-click on a file) opens the
+  file in the editor; `r` refreshes.
+- **File history:** `SPC g f` (or "File history" in the editor's
+  right-click menu) shows only the commits that changed the focused
+  file (under its current name). Click the `file: …` button (or `F`) to see the
+  whole history again.
+
 ## Sessions
 
 next-term remembers each project folder's window: both views, their tabs

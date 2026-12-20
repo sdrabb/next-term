@@ -44,6 +44,7 @@
 
 mod appearance;
 mod changes;
+mod history;
 mod menus;
 mod project;
 mod session;
@@ -76,6 +77,7 @@ use crate::actions::{
     ToggleKeymap, ToggleMaximize, OpenMenu,
 };
 use crate::changes::ChangesView;
+use crate::history::HistoryView;
 use crate::chrome;
 use crate::context_menu::ContextMenu;
 use crate::editor_view::{EditorView, EditorViewEvent};
@@ -210,6 +212,10 @@ pub struct Workspace {
     changes: Entity<ChangesView>,
     showing_changes: bool,
     _changes_subscription: Subscription,
+    /// The History view (commits, like gitk), and whether it's shown.
+    history: Entity<HistoryView>,
+    showing_history: bool,
+    _history_subscription: Subscription,
 }
 
 impl Workspace {
@@ -228,6 +234,9 @@ impl Workspace {
             ChangesView::new(&project_root, FontSettings::from_config(config), window, cx)
         });
         let changes_subscription = cx.subscribe_in(&changes, window, Self::on_changes_event);
+        let history =
+            cx.new(|cx| HistoryView::new(&project_root, FontSettings::from_config(config), cx));
+        let history_subscription = cx.subscribe_in(&history, window, Self::on_history_event);
 
         // Sees every keystroke before key bindings do, for the leader.
         let this = cx.entity().downgrade();
@@ -269,6 +278,9 @@ impl Workspace {
             changes,
             showing_changes: false,
             _changes_subscription: changes_subscription,
+            history,
+            showing_history: false,
+            _history_subscription: history_subscription,
             keymap: Keymap::parse(&config.editor.keymap).unwrap_or_default(),
             recent: nt_session::Recent::path()
                 .map(|path| nt_session::Recent::load(&path))
@@ -614,6 +626,10 @@ impl Workspace {
             window.focus(&self.changes.focus_handle(cx), cx);
             return cx.notify();
         }
+        if self.showing_history {
+            window.focus(&self.history.focus_handle(cx), cx);
+            return cx.notify();
+        }
         if let Some(id) = self.views.focused_pane() {
             self.note_file_used(id, cx);
         }
@@ -636,7 +652,7 @@ impl Workspace {
     /// so switching to it always lands somewhere you can type. Going from
     /// Terminals to Code opens the file tree where the terminal is.
     fn show_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.showing_changes {
+        if self.showing_changes || self.showing_history {
             self.hide_changes(window, cx);
         }
         let previous = self.views.active_kind();
@@ -757,6 +773,7 @@ impl Workspace {
                 context.contains("vim_normal")
                     || context.contains("FileTree")
                     || context.contains("ChangesList")
+                    || context.contains("HistoryList")
             });
             let space_starts = plain && keystroke.key == "space" && space_is_free;
             if self.picker.is_none() && (space_starts || second_leader.is_some()) {
@@ -1112,8 +1129,8 @@ impl Workspace {
 
     /// Ctrl+Shift+Space: switches between the Terminals and Code views.
     fn switch_view(&mut self, _: &SwitchView, window: &mut Window, cx: &mut Context<Self>) {
-        // From the Changes view: back to where you were.
-        if self.showing_changes {
+        // From the Changes or History view: back to where you were.
+        if self.showing_changes || self.showing_history {
             return self.hide_changes(window, cx);
         }
         self.show_view(self.views.active_kind().other(), window, cx);
@@ -1336,7 +1353,9 @@ impl Workspace {
             .child(render_divider(Axis::Horizontal));
 
         for kind in ViewKind::ALL {
-            let is_shown = kind == self.views.active_kind() && !self.showing_changes;
+            let is_shown = kind == self.views.active_kind()
+                && !self.showing_changes
+                && !self.showing_history;
             bar = bar.child(
                 div()
                     .id(kind.label())
@@ -1381,7 +1400,31 @@ impl Workspace {
         );
 
         // In the Code view: a button showing / hiding the file tree.
-        if self.views.active_kind() == ViewKind::Code && !self.showing_changes {
+        // The History view (commits, like gitk).
+        bar = bar.child(
+            div()
+                .id("history-view")
+                .flex()
+                .items_center()
+                .px_3()
+                .when(self.showing_history, |pill| {
+                    pill.bg(chrome::view_active())
+                        .text_color(chrome::text_on_accent())
+                })
+                .child("History")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.showing_history {
+                        this.hide_changes(window, cx);
+                    } else {
+                        this.show_history(None, window, cx);
+                    }
+                })),
+        );
+
+        if self.views.active_kind() == ViewKind::Code
+            && !self.showing_changes
+            && !self.showing_history
+        {
             let tree_shown = self.file_tree_visible || self.views.active_tabs().is_none();
             bar = bar.child(render_divider(Axis::Horizontal)).child(
                 div()
@@ -1499,6 +1542,8 @@ impl Workspace {
                         let view_key = if cfg!(target_os = "macos") { "Cmd" } else { "Alt" };
                         let back = if self.showing_changes {
                             format!("F9 or q → {}", self.views.active_kind().label())
+                        } else if self.showing_history {
+                            format!("F10 or q → {}", self.views.active_kind().label())
                         } else {
                             format!(
                                 "Ctrl+Shift+Space → {}",
@@ -1845,6 +1890,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::toggle_keymap))
             .on_action(cx.listener(Self::toggle_changes))
+            .on_action(cx.listener(Self::toggle_history))
+            .on_action(cx.listener(Self::file_history))
             .on_action(cx.listener(Self::reveal_in_tree_action))
             .on_action(cx.listener(Self::switch_project))
             .on_action(cx.listener(Self::find_folder))
@@ -1880,6 +1927,10 @@ impl Render for Workspace {
         if self.showing_changes {
             // The Changes view replaces the panes and the tree.
             body = body.child(div().size_full().child(self.changes.clone()));
+            return self.render_overlays(root.relative().child(body), cx);
+        }
+        if self.showing_history {
+            body = body.child(div().size_full().child(self.history.clone()));
             return self.render_overlays(root.relative().child(body), cx);
         }
         let tabs = self.views.active_tabs();

@@ -8,6 +8,7 @@
 //! - [`status`]: which files changed, split into staged and unstaged.
 //! - [`diff`]: one file's diff, split into hunks that can be staged or
 //!   unstaged one at a time.
+//! - [`log`]: the commit history and its graph, for the History view.
 //!
 //! Staging a hunk sends a patch holding just that hunk to
 //! `git apply --cached` (unstaging: the same, reversed); staging some
@@ -21,6 +22,7 @@
 //! No UI code lives in this crate.
 
 pub mod diff;
+pub mod log;
 pub mod status;
 
 use std::io::Write as _;
@@ -30,6 +32,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, bail};
 
 pub use diff::{DiffLine, FileDiff, Hunk, LineKind};
+pub use log::{
+    Commit, CommitDetails, CommitFile, GraphLine, GraphRow, LogOptions, RefKind, RefLabel, graph,
+};
 pub use status::{ChangeKind, FileEntry, Status};
 
 /// A git working tree.

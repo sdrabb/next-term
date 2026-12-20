@@ -25,7 +25,7 @@ use crate::actions::{
     FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
     ProjectTree, Quit, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
-    ShowChanges, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
+    ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
     ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
 
@@ -157,6 +157,8 @@ pub const BINDINGS: &[Binding] = &[
     bind("fy", "copy file path", || Box::new(CopyFilePath)),
     bind("ft", "file tree", || Box::new(ToggleFileTree)),
     bind("gd", "diff against HEAD", || Box::new(ToggleDiff)),
+    bind("gl", "history (log, all branches)", || Box::new(ShowHistory)),
+    bind("gf", "history of this file", || Box::new(FileHistory)),
     bind("gs", "changes: review, stage, commit", || {
         Box::new(ShowChanges)
     }),

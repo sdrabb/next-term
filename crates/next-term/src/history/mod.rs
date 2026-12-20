@@ -1,0 +1,732 @@
+//! The History view: browse commits, like gitk.
+//!
+//! ```text
+//! ┌ History · next-term   [● All branches]  file: src/main.rs ×   [Refresh] ┐
+//! │ ●   d213c0d  (main) (origin/main)  File tabs, Analyze…   Alberto   2h   │
+//! │ │ ● 91ab2c3  (feature/x)  WIP lanes                       Alberto   1d   │
+//! │ ●─╯ adf5dfb  (v0.1.1)  Device tree highlighting           Alberto   3d   │
+//! ├───────────────────────────────────────────────┬─────────────────────────┤
+//! │ commit d213c0d…  Author, date, parents         │ M README.md             │
+//! │ message                                        │ A crates/…/analyze.rs   │
+//! │ diff of the selected file                      │                         │
+//! └───────────────────────────────────────────────┴─────────────────────────┘
+//! ```
+//!
+//! - **All branches** (`a`, or the button) shows every branch, tag, remote
+//!   branch and stash, like `gitk --all`; off, only what `HEAD` reaches.
+//! - The graph is drawn from lanes computed by `nt_git::graph`.
+//! - Keys: `j` / `k` move, `g` / `G` first / last, Tab goes commits →
+//!   files → diff; `/` finds text in messages, authors, ids and branch
+//!   names (`n` / `N` next / previous); `S` finds commits that add or
+//!   remove some text (`git log -S`); `y` copies the commit id; `o` opens
+//!   the file; `r` refreshes; `q` or Escape leaves.
+//! - With a file set (`SPC g f` in an editor) only its history is shown.
+//!
+//! Git runs on background threads, so the view never waits for it.
+
+mod render;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui::{
+    App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
+    ScrollStrategy, Task, UniformListScrollHandle, Window,
+};
+use nt_git::{Commit, CommitDetails, GraphRow, LineKind, LogOptions, Repository};
+
+use crate::font::FontSettings;
+
+/// How many commits are read at first; scrolling to the end reads more.
+const PAGE: usize = 2000;
+/// Moving through commits quickly loads only where it stops.
+const DETAILS_DELAY: Duration = Duration::from_millis(60);
+
+/// What the History view asks the workspace to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryEvent {
+    /// Open this file in the editor.
+    OpenFile(PathBuf),
+    /// Leave the view.
+    Close,
+}
+
+/// Which part of the view the keys go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Commits,
+    Files,
+    Diff,
+}
+
+/// What a search looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchKind {
+    /// Text in the commit lines (message, author, id, branch names).
+    Text,
+    /// Commits adding or removing the text (`git log -S`).
+    Pickaxe,
+}
+
+/// The search being typed or in use.
+struct Search {
+    kind: SearchKind,
+    text: String,
+    /// Still typing it.
+    typing: bool,
+    /// For a pickaxe search: the commits found (once git answered).
+    found: Option<HashSet<String>>,
+}
+
+/// One row of the diff shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffRow {
+    kind: DiffRowKind,
+    text: String,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffRowKind {
+    Hunk,
+    Context,
+    Added,
+    Removed,
+    Note,
+}
+
+/// The History view.
+pub struct HistoryView {
+    /// Where to look for the repository.
+    folder: PathBuf,
+    repo: Option<Repository>,
+    /// Show every branch (`--all`).
+    all: bool,
+    /// Only the history of this path (relative to the repository).
+    path: Option<String>,
+    /// How many commits to read.
+    limit: usize,
+    commits: Vec<Commit>,
+    graph: Vec<GraphRow>,
+    /// The selected commit's row.
+    selected: usize,
+    details: Option<CommitDetails>,
+    /// The selected file of the commit.
+    file: usize,
+    diff: Vec<DiffRow>,
+    focus: Focus,
+    search: Option<Search>,
+    /// The last result or error: (text, is_error).
+    message: Option<(String, bool)>,
+    font: FontSettings,
+    visible: bool,
+    focus_handle: FocusHandle,
+    list_scroll: UniformListScrollHandle,
+    diff_scroll: UniformListScrollHandle,
+    /// The first diff row shown (moved by the keys in the diff).
+    diff_top: usize,
+    load_task: Option<Task<()>>,
+    details_task: Option<Task<()>>,
+    diff_task: Option<Task<()>>,
+    search_task: Option<Task<()>>,
+}
+
+impl EventEmitter<HistoryEvent> for HistoryView {}
+
+impl Focusable for HistoryView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl HistoryView {
+    pub fn new(folder: &Path, font: FontSettings, cx: &mut Context<Self>) -> Self {
+        Self {
+            folder: folder.to_path_buf(),
+            repo: None,
+            all: true,
+            path: None,
+            limit: PAGE,
+            commits: Vec::new(),
+            graph: Vec::new(),
+            selected: 0,
+            details: None,
+            file: 0,
+            diff: Vec::new(),
+            focus: Focus::Commits,
+            search: None,
+            message: None,
+            font,
+            visible: false,
+            focus_handle: cx.focus_handle(),
+            list_scroll: UniformListScrollHandle::new(),
+            diff_scroll: UniformListScrollHandle::new(),
+            diff_top: 0,
+            load_task: None,
+            details_task: None,
+            diff_task: None,
+            search_task: None,
+        }
+    }
+
+    /// Shows the repository containing `folder`, and only the history of
+    /// `file` if one is given (else all of it). Reloads if either changed.
+    pub fn show(&mut self, folder: &Path, file: Option<&Path>, cx: &mut Context<Self>) {
+        let path = file.and_then(|file| {
+            let root = nt_project::project_root_of(file.parent().unwrap_or(file));
+            file.strip_prefix(root).ok().map(|path| path.to_string_lossy().into_owned())
+        });
+        let changed = self.folder != folder || self.path != path;
+        self.folder = folder.to_path_buf();
+        self.path = path;
+        if changed {
+            self.commits.clear();
+            self.graph.clear();
+            self.selected = 0;
+            self.details = None;
+            self.diff.clear();
+            self.search = None;
+            self.limit = PAGE;
+        }
+        self.visible = true;
+        self.focus = Focus::Commits;
+        self.reload(cx);
+    }
+
+    /// Hides the view (it does nothing while hidden).
+    pub fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    /// The options of the log shown.
+    fn options(&self) -> LogOptions {
+        LogOptions {
+            all: self.all,
+            path: self.path.clone(),
+            limit: self.limit,
+        }
+    }
+
+    // ----- Loading ------------------------------------------------------------------
+
+    /// Re-reads the log (keeping the selected commit if it's still there).
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let folder = self.folder.clone();
+        let options = self.options();
+        let work = cx.background_executor().spawn(async move {
+            let repo = Repository::discover(&folder)?;
+            let commits = repo.log(&options);
+            Some((repo, commits))
+        });
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.load_task = None;
+                match result {
+                    None => {
+                        this.repo = None;
+                        this.commits.clear();
+                        this.graph.clear();
+                        this.details = None;
+                        this.diff.clear();
+                        this.message = Some(("Not in a git repository".into(), true));
+                    }
+                    Some((repo, Ok(commits))) => {
+                        let selected_id = this.selected_commit().map(|commit| commit.id.clone());
+                        this.repo = Some(repo);
+                        this.graph = nt_git::graph(&commits);
+                        this.commits = commits;
+                        this.selected = selected_id
+                            .and_then(|id| this.commits.iter().position(|c| c.id == id))
+                            .unwrap_or(0);
+                        this.message = None;
+                        this.list_scroll
+                            .scroll_to_item(this.selected, ScrollStrategy::Nearest);
+                        this.load_details(cx);
+                    }
+                    Some((repo, Err(error))) => {
+                        this.repo = Some(repo);
+                        this.message = Some((format!("{error:#}"), true));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The commit on the selected row.
+    fn selected_commit(&self) -> Option<&Commit> {
+        self.commits.get(self.selected)
+    }
+
+    /// Loads the selected commit's details and its first file's diff.
+    fn load_details(&mut self, cx: &mut Context<Self>) {
+        let (Some(repo), Some(commit)) = (self.repo.clone(), self.selected_commit()) else {
+            self.details = None;
+            self.diff.clear();
+            return;
+        };
+        let id = commit.id.clone();
+        if self.details.as_ref().is_some_and(|details| details.id == id) {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        self.details_task = Some(cx.spawn(async move |this, cx| {
+            executor.timer(DETAILS_DELAY).await;
+            let work_id = id.clone();
+            let result = executor
+                .spawn(async move { repo.commit_details(&work_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.details_task = None;
+                if this.selected_commit().map(|c| c.id.as_str()) != Some(id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(details) => {
+                        this.details = Some(details);
+                        this.file = 0;
+                        this.load_diff(cx);
+                    }
+                    Err(error) => this.message = Some((format!("{error:#}"), true)),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Loads the diff of the selected file of the commit.
+    fn load_diff(&mut self, cx: &mut Context<Self>) {
+        self.diff.clear();
+        self.diff_top = 0;
+        self.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        let (Some(repo), Some(details)) = (self.repo.clone(), self.details.clone()) else {
+            return;
+        };
+        let Some(file) = details.files.get(self.file).cloned() else {
+            return;
+        };
+        let wanted = (details.id.clone(), self.file);
+        let work = cx
+            .background_executor()
+            .spawn(async move { repo.commit_file_diff(&details, &file) });
+        self.diff_task = Some(cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.diff_task = None;
+                let current = this.details.as_ref().map(|d| (d.id.clone(), this.file));
+                if current != Some(wanted) {
+                    return;
+                }
+                this.diff = match result {
+                    Ok(diff) => diff_rows(&diff),
+                    Err(error) => vec![note(format!("{error:#}"))],
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    // ----- Moving around ------------------------------------------------------------
+
+    /// Selects commit row `row` (clamped) and shows it.
+    fn select(&mut self, row: usize, cx: &mut Context<Self>) {
+        if self.commits.is_empty() {
+            return;
+        }
+        let row = row.min(self.commits.len() - 1);
+        if row != self.selected {
+            self.selected = row;
+            self.load_details(cx);
+        }
+        self.list_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        // Near the end of what's loaded: read more.
+        if row + 1 >= self.commits.len() && self.commits.len() >= self.limit {
+            self.limit += PAGE;
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+
+    /// Selects file `index` of the commit.
+    fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let count = self.details.as_ref().map_or(0, |details| details.files.len());
+        if count == 0 {
+            return;
+        }
+        let index = index.min(count - 1);
+        if index != self.file || self.diff.is_empty() {
+            self.file = index;
+            self.load_diff(cx);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls the diff so row `top` is first.
+    fn scroll_diff(&mut self, top: usize) {
+        self.diff_top = top.min(self.diff.len().saturating_sub(1));
+        self.diff_scroll
+            .scroll_to_item(self.diff_top, ScrollStrategy::Top);
+    }
+
+    fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        self.all = !self.all;
+        self.limit = PAGE;
+        self.reload(cx);
+    }
+
+    /// Shows the whole history again instead of one file's.
+    fn clear_path(&mut self, cx: &mut Context<Self>) {
+        self.path = None;
+        self.limit = PAGE;
+        self.reload(cx);
+    }
+
+    fn copy_id(&mut self, cx: &mut Context<Self>) {
+        if let Some(commit) = self.selected_commit() {
+            let id = commit.id.clone();
+            cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+            self.message = Some((format!("Copied {id}"), false));
+            cx.notify();
+        }
+    }
+
+    /// Opens the selected file (as it is now) in the editor.
+    fn open_file(&mut self, cx: &mut Context<Self>) {
+        let (Some(repo), Some(details)) = (&self.repo, &self.details) else {
+            return;
+        };
+        if let Some(file) = details.files.get(self.file) {
+            let path = repo.root().join(&file.path);
+            if path.is_file() {
+                cx.emit(HistoryEvent::OpenFile(path));
+            } else {
+                self.message = Some((format!("{} doesn't exist any more", file.path), true));
+                cx.notify();
+            }
+        }
+    }
+
+    // ----- Searching ----------------------------------------------------------------
+
+    fn start_search(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
+        self.search = Some(Search {
+            kind,
+            text: String::new(),
+            typing: true,
+            found: None,
+        });
+        self.focus = Focus::Commits;
+        cx.notify();
+    }
+
+    /// Whether commit row `row` matches the search.
+    fn matches(&self, row: usize) -> bool {
+        let (Some(search), Some(commit)) = (&self.search, self.commits.get(row)) else {
+            return false;
+        };
+        if search.text.is_empty() {
+            return false;
+        }
+        match search.kind {
+            SearchKind::Text => commit_matches(commit, &search.text),
+            SearchKind::Pickaxe => search
+                .found
+                .as_ref()
+                .is_some_and(|found| found.contains(&commit.id)),
+        }
+    }
+
+    /// Selects the next (or previous) matching commit, wrapping around.
+    fn next_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = self.commits.len();
+        if count == 0 {
+            return;
+        }
+        let found = (1..=count)
+            .map(|step| {
+                if forward {
+                    (self.selected + step) % count
+                } else {
+                    (self.selected + count - step % count) % count
+                }
+            })
+            .find(|&row| self.matches(row));
+        match found {
+            Some(row) => {
+                self.select(row, cx);
+                self.list_scroll.scroll_to_item(row, ScrollStrategy::Center);
+            }
+            None => {
+                self.message = Some(("No matching commit".into(), true));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Enter in the search box: a text search jumps to the next match; a
+    /// pickaxe search asks git first.
+    fn finish_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else { return };
+        search.typing = false;
+        if search.text.is_empty() {
+            self.search = None;
+            return cx.notify();
+        }
+        match search.kind {
+            SearchKind::Text => self.next_match(true, cx),
+            SearchKind::Pickaxe => {
+                let (Some(repo), text) = (self.repo.clone(), search.text.clone()) else {
+                    return;
+                };
+                let options = self.options();
+                self.message = Some((format!("Looking for commits changing \"{text}\"…"), false));
+                let work = cx
+                    .background_executor()
+                    .spawn(async move { repo.log_pickaxe(&options, &text) });
+                self.search_task = Some(cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.search_task = None;
+                        match result {
+                            Ok(ids) => {
+                                let count = ids.len();
+                                if let Some(search) = &mut this.search {
+                                    search.found = Some(ids.into_iter().collect());
+                                }
+                                this.message = Some((format!("{count} commits found"), false));
+                                // Start from the top: the newest match.
+                                this.selected = this.commits.len().saturating_sub(1);
+                                this.next_match(true, cx);
+                            }
+                            Err(error) => this.message = Some((format!("{error:#}"), true)),
+                        }
+                        cx.notify();
+                    });
+                }));
+                cx.notify();
+            }
+        }
+    }
+
+    // ----- Keys ---------------------------------------------------------------------
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return; // Shortcuts are for the app.
+        }
+        let key = if keystroke.key.chars().count() > 1 {
+            keystroke.key.as_str()
+        } else {
+            keystroke.key_char.as_deref().unwrap_or(keystroke.key.as_str())
+        };
+
+        // Typing a search.
+        if let Some(search) = &mut self.search
+            && search.typing
+        {
+            match key {
+                "escape" => self.search = None,
+                "enter" => self.finish_search(cx),
+                "backspace" => {
+                    search.text.pop();
+                }
+                "space" => search.text.push(' '),
+                _ => {
+                    if let Some(text) = &keystroke.key_char
+                        && !text.chars().any(char::is_control)
+                    {
+                        search.text.push_str(text);
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return cx.notify();
+        }
+
+        let rows = self.page_rows(window);
+        match (self.focus, key) {
+            // Anywhere.
+            (_, "a") => self.toggle_all(cx),
+            (_, "r") | (_, "f5") => self.reload(cx),
+            (_, "/") => self.start_search(SearchKind::Text, cx),
+            (_, "S") => self.start_search(SearchKind::Pickaxe, cx),
+            (_, "n") if self.search.is_some() => self.next_match(true, cx),
+            (_, "N") if self.search.is_some() => self.next_match(false, cx),
+            (_, "y") => self.copy_id(cx),
+            (_, "o") => self.open_file(cx),
+            (_, "F") if self.path.is_some() => self.clear_path(cx),
+            (_, "q") => cx.emit(HistoryEvent::Close),
+            (_, "escape") if self.search.is_some() => self.search = None,
+            (Focus::Commits, "escape") => cx.emit(HistoryEvent::Close),
+            (_, "escape") | (Focus::Files, "h") | (Focus::Files, "left") => {
+                self.focus = Focus::Commits;
+            }
+            (Focus::Diff, "h") | (Focus::Diff, "left") => self.focus = Focus::Files,
+            (Focus::Commits, "tab") | (Focus::Commits, "enter") | (Focus::Commits, "l") => {
+                self.focus = Focus::Files;
+            }
+            (Focus::Files, "tab") | (Focus::Files, "enter") | (Focus::Files, "l") => {
+                self.focus = Focus::Diff;
+            }
+            (Focus::Diff, "tab") => self.focus = Focus::Commits,
+
+            // The commits.
+            (Focus::Commits, "j") | (Focus::Commits, "down") => self.select(self.selected + 1, cx),
+            (Focus::Commits, "k") | (Focus::Commits, "up") => {
+                self.select(self.selected.saturating_sub(1), cx);
+            }
+            (Focus::Commits, "pagedown") => self.select(self.selected + rows, cx),
+            (Focus::Commits, "pageup") => self.select(self.selected.saturating_sub(rows), cx),
+            (Focus::Commits, "g") | (Focus::Commits, "home") => self.select(0, cx),
+            (Focus::Commits, "G") | (Focus::Commits, "end") => self.select(usize::MAX, cx),
+
+            // The files.
+            (Focus::Files, "j") | (Focus::Files, "down") => self.select_file(self.file + 1, cx),
+            (Focus::Files, "k") | (Focus::Files, "up") => {
+                self.select_file(self.file.saturating_sub(1), cx);
+            }
+
+            // The diff.
+            (Focus::Diff, "j") | (Focus::Diff, "down") => self.scroll_diff(self.diff_top + 1),
+            (Focus::Diff, "k") | (Focus::Diff, "up") => {
+                self.scroll_diff(self.diff_top.saturating_sub(1));
+            }
+            (Focus::Diff, "pagedown") | (Focus::Diff, "d") => self.scroll_diff(self.diff_top + rows),
+            (Focus::Diff, "pageup") | (Focus::Diff, "u") => {
+                self.scroll_diff(self.diff_top.saturating_sub(rows));
+            }
+            (Focus::Diff, "g") => self.scroll_diff(0),
+            (Focus::Diff, "G") => self.scroll_diff(usize::MAX),
+            // Next / previous file, from the diff.
+            (Focus::Diff, "J") => self.select_file(self.file + 1, cx),
+            (Focus::Diff, "K") => self.select_file(self.file.saturating_sub(1), cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// About how many rows a page is (half the window: each half shows
+    /// about that many).
+    fn page_rows(&self, window: &Window) -> usize {
+        let row = f32::from(self.font.row_height()).max(1.0);
+        ((f32::from(window.viewport_size().height) / 2.0 / row) as usize)
+            .saturating_sub(2)
+            .max(1)
+    }
+}
+
+/// Whether `commit` matches a text search (case-insensitive).
+fn commit_matches(commit: &Commit, text: &str) -> bool {
+    let text = text.to_lowercase();
+    commit.subject.to_lowercase().contains(&text)
+        || commit.author.to_lowercase().contains(&text)
+        || commit.id.starts_with(&text)
+        || commit
+            .refs
+            .iter()
+            .any(|label| label.name.to_lowercase().contains(&text))
+}
+
+/// A diff as rows to draw: each hunk's header, then its lines.
+fn diff_rows(diff: &nt_git::FileDiff) -> Vec<DiffRow> {
+    if diff.binary {
+        return vec![note("Binary file".into())];
+    }
+    if diff.hunks.is_empty() {
+        return vec![note("No changes to show (a mode change, or an empty file)".into())];
+    }
+    let mut rows = Vec::new();
+    for hunk in &diff.hunks {
+        rows.push(DiffRow {
+            kind: DiffRowKind::Hunk,
+            text: hunk.header.clone(),
+            old_line: None,
+            new_line: None,
+        });
+        for line in &hunk.lines {
+            rows.push(DiffRow {
+                kind: match line.kind {
+                    LineKind::Added => DiffRowKind::Added,
+                    LineKind::Removed => DiffRowKind::Removed,
+                    LineKind::Context => DiffRowKind::Context,
+                    LineKind::NoNewline => DiffRowKind::Note,
+                },
+                text: line.text.clone(),
+                old_line: line.old_line,
+                new_line: line.new_line,
+            });
+        }
+    }
+    rows
+}
+
+fn note(text: String) -> DiffRow {
+    DiffRow {
+        kind: DiffRowKind::Note,
+        text,
+        old_line: None,
+        new_line: None,
+    }
+}
+
+/// How long ago `time` (seconds since 1970) was, short: "5m", "3h", "2d",
+/// "4w", "7mo", "2y".
+fn ago(time: i64, now: i64) -> String {
+    let seconds = (now - time).max(0);
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
+    match () {
+        _ if minutes < 1 => "now".into(),
+        _ if hours < 1 => format!("{minutes}m"),
+        _ if days < 1 => format!("{hours}h"),
+        _ if days < 14 => format!("{days}d"),
+        _ if days < 60 => format!("{}w", days / 7),
+        _ if days < 365 => format!("{}mo", days / 30),
+        _ => format!("{}y", days / 365),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ages_are_short() {
+        assert_eq!(ago(0, 30), "now");
+        assert_eq!(ago(0, 5 * 60), "5m");
+        assert_eq!(ago(0, 3 * 3600), "3h");
+        assert_eq!(ago(0, 3 * 86_400), "3d");
+        assert_eq!(ago(0, 30 * 86_400), "4w");
+        assert_eq!(ago(0, 200 * 86_400), "6mo");
+        assert_eq!(ago(0, 800 * 86_400), "2y");
+    }
+
+    #[test]
+    fn text_search_looks_at_messages_authors_ids_and_refs() {
+        let commit = Commit {
+            id: "abc123".into(),
+            parents: Vec::new(),
+            refs: vec![nt_git::RefLabel {
+                kind: nt_git::RefKind::Branch,
+                name: "feature/lanes".into(),
+            }],
+            author: "Ann".into(),
+            email: String::new(),
+            time: 0,
+            subject: "Fix the Graph".into(),
+        };
+        assert!(commit_matches(&commit, "graph"));
+        assert!(commit_matches(&commit, "ann"));
+        assert!(commit_matches(&commit, "abc"));
+        assert!(commit_matches(&commit, "lanes"));
+        assert!(!commit_matches(&commit, "zzz"));
+    }
+}
