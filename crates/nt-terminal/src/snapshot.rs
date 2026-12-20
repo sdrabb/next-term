@@ -105,6 +105,8 @@ impl Snapshot {
         // When scrolled back, line numbers go negative: line `-display_offset`
         // is the top of the screen. Adding the offset gives a 0-based row.
         let display_offset = content.display_offset as i32;
+        // Copy the selection out before `display_iter` is consumed below.
+        let selection = content.selection;
 
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + display_offset;
@@ -122,6 +124,10 @@ impl Snapshot {
             }
             if flags.contains(Flags::HIDDEN) {
                 fg = bg;
+            }
+            // Selected cells get the selection background.
+            if selection.is_some_and(|range| range.contains(indexed.point)) {
+                bg = theme.selection;
             }
 
             // The second half of a wide character holds no glyph of its own;

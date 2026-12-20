@@ -16,6 +16,7 @@ license = "MIT OR Apache-2.0"
 # Our own crates.
 nt-config = { path = "crates/nt-config" }
 nt-terminal = { path = "crates/nt-terminal" }
+nt-workspace = { path = "crates/nt-workspace" }
 
 # UI: Zed's GPU UI framework, plus the crate that picks the platform backend
 # (Metal on macOS, Vulkan/Wayland/X11 on Linux).

@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
@@ -54,6 +56,29 @@ pub enum TerminalEvent {
     CopyToClipboard(String),
     /// The program exited.
     Exited,
+}
+
+/// What a mouse selection grabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    /// Exactly the cells dragged over (single click and drag).
+    Simple,
+    /// Whole words (double click).
+    Word,
+    /// Whole lines (triple click).
+    Line,
+}
+
+/// A cell position in the visible screen, for mouse selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellPosition {
+    /// Row in the visible screen (0 = top).
+    pub row: usize,
+    /// Column (0 = left).
+    pub column: usize,
+    /// True if the mouse is over the right half of the cell. Selections
+    /// include a cell only once the mouse passes its middle.
+    pub right_half: bool,
 }
 
 /// Stream of [`TerminalEvent`]s for one terminal. Await it from the UI.
@@ -270,6 +295,40 @@ impl Terminal {
         }
     }
 
+    /// Starts a mouse selection at `position`, replacing any previous one.
+    pub fn start_selection(&self, position: CellPosition, kind: SelectionKind) {
+        let mut term = self.term.lock();
+        let (point, side) = grid_point(&term, position);
+        let selection_type = match kind {
+            SelectionKind::Simple => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(selection_type, point, side));
+    }
+
+    /// Extends the current selection to `position` (while dragging).
+    pub fn update_selection(&self, position: CellPosition) {
+        let mut term = self.term.lock();
+        let (point, side) = grid_point(&term, position);
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(point, side);
+        }
+    }
+
+    /// Removes the selection.
+    pub fn clear_selection(&self) {
+        self.term.lock().selection = None;
+    }
+
+    /// The selected text, if anything is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term
+            .lock()
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
+    }
+
     /// Copies the visible screen, for drawing. See [`Snapshot`].
     pub fn snapshot(&self) -> Snapshot {
         Snapshot::capture(&self.term.lock(), &self.theme)
@@ -386,6 +445,24 @@ impl EventListener for EventProxy {
     }
 }
 
+/// Converts a position on the visible screen into Alacritty's grid
+/// coordinates, which count lines from the bottom of the history: when the
+/// user has scrolled back, the top visible row has a negative line number.
+fn grid_point<T>(term: &Term<T>, position: CellPosition) -> (Point, Side) {
+    let display_offset = term.grid().display_offset() as i32;
+    let last_column = term.grid().columns().saturating_sub(1);
+    let point = Point::new(
+        Line(position.row as i32 - display_offset),
+        Column(position.column.min(last_column)),
+    );
+    let side = if position.right_half {
+        Side::Right
+    } else {
+        Side::Left
+    };
+    (point, side)
+}
+
 /// Sets environment variables that programs inside the terminal rely on
 /// (`TERM`, `COLORTERM`), once per process.
 fn set_up_environment_once() {
@@ -452,6 +529,25 @@ mod tests {
         assert!(wait_until(|| screen_rows(&terminal)
             .iter()
             .any(|row| row == "got:abc")));
+    }
+
+    #[test]
+    fn selection_returns_the_selected_text() {
+        let (terminal, _events) = spawn_script("printf 'hello world'; sleep 1");
+        assert!(wait_until(|| screen_rows(&terminal)[0] == "hello world"));
+
+        // Drag from the left half of column 0 to the right half of column 4.
+        let at = |column, right_half| CellPosition {
+            row: 0,
+            column,
+            right_half,
+        };
+        terminal.start_selection(at(0, false), SelectionKind::Simple);
+        terminal.update_selection(at(4, true));
+        assert_eq!(terminal.selection_text().as_deref(), Some("hello"));
+
+        terminal.clear_selection();
+        assert_eq!(terminal.selection_text(), None);
     }
 
     #[test]

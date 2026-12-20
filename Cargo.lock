@@ -3201,6 +3201,7 @@ dependencies = [
  "log",
  "nt-config",
  "nt-terminal",
+ "nt-workspace",
 ]
 
 [[package]]
@@ -3261,6 +3262,10 @@ dependencies = [
  "futures",
  "log",
 ]
+
+[[package]]
+name = "nt-workspace"
+version = "0.1.0"
 
 [[package]]
 name = "ntapi"

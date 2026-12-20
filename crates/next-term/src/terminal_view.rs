@@ -7,31 +7,54 @@
 //!   screen and hands it to [`terminal_paint`](crate::terminal_paint).
 //! - **Input:** key presses are translated into a framework-neutral
 //!   [`KeyInput`] and encoded into bytes for the program.
+//! - **Mouse:** click and drag selects text (double click: words, triple
+//!   click: lines); the wheel scrolls the history.
 //! - **Size:** while painting we know how many pixels the pane has, so we
 //!   work out how many rows and columns fit and resize the terminal.
 //!
-//! The view tells its parent about title changes and the program exiting by
-//! emitting [`TerminalViewEvent`]s.
+//! The view reports to its owner (the workspace) by emitting
+//! [`TerminalViewEvent`]s: title changes, focus, exit, and, while
+//! broadcasting, the input it received so the workspace can copy it to the
+//! other terminals.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt as _;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, ScrollEvent, Styled as _, Task, Window, canvas, div, px,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
+    Styled as _, Task, Window, canvas, div, point, px,
 };
 use nt_config::Config;
-use nt_terminal::{KeyInput, Terminal, TerminalEvent, TerminalEvents, TerminalOptions, Theme};
+use nt_terminal::{
+    CellPosition, KeyInput, SelectionKind, Terminal, TerminalEvent, TerminalEvents,
+    TerminalOptions, Theme,
+};
 
-use crate::actions::{Paste, ScrollPageDown, ScrollPageUp};
+use crate::actions::{
+    Copy, DecreaseFontSize, IncreaseFontSize, Paste, ResetFontSize, ScrollPageDown, ScrollPageUp,
+};
 use crate::terminal_paint::{self, CellMetrics, FontSettings};
 
+/// Smallest font size the zoom shortcuts go down to.
+const MIN_FONT_SIZE: f32 = 6.0;
+/// Largest font size the zoom shortcuts go up to.
+const MAX_FONT_SIZE: f32 = 72.0;
+
 /// Events a terminal pane reports to whoever owns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalViewEvent {
     /// The program changed the title; read it with [`TerminalView::title`].
     TitleChanged,
+    /// The user clicked into this pane.
+    Focused,
+    /// While broadcasting: bytes typed into this pane, for the others.
+    BroadcastInput(Vec<u8>),
+    /// While broadcasting: text pasted into this pane, for the others.
+    BroadcastPaste(String),
     /// The program exited; the pane has nothing more to show.
     Exited,
 }
@@ -43,12 +66,22 @@ pub struct TerminalView {
     terminal: Arc<Terminal>,
     /// Lets GPUI know whether this pane has keyboard focus.
     focus_handle: FocusHandle,
-    /// Font used to draw the grid.
+    /// Font used to draw the grid. The size changes with zoom shortcuts.
     font: FontSettings,
+    /// The configured font size, restored by "reset font size".
+    default_font_size: Pixels,
     /// Title set by the program, if any.
     title: Option<String>,
     /// Whether Option/Alt acts as Meta (see `nt_config::TerminalConfig`).
     option_as_meta: bool,
+    /// When true, input is also reported as `BroadcastInput` events.
+    broadcasting: bool,
+    /// True while the left mouse button is held after starting a selection.
+    selecting: bool,
+    /// Top-left corner of the character grid in window coordinates, as of
+    /// the last frame. Written by the paint code, read to turn mouse
+    /// positions into cells. `Rc<Cell<..>>` lets both sides share it.
+    grid_origin: Rc<Cell<Point<Pixels>>>,
     /// Trackpads scroll by fractions of a line; we keep the remainder so
     /// slow scrolling still moves eventually.
     pending_scroll_lines: f32,
@@ -91,9 +124,13 @@ impl TerminalView {
         Ok(cx.new(|cx| Self {
             terminal: Arc::new(terminal),
             focus_handle: cx.focus_handle(),
+            default_font_size: font.size,
             font,
             title: None,
             option_as_meta,
+            broadcasting: false,
+            selecting: false,
+            grid_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
             pending_scroll_lines: 0.0,
             _event_task: Self::forward_events(events, cx),
         }))
@@ -102,6 +139,23 @@ impl TerminalView {
     /// The title the program set, if any.
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// Turns broadcasting on or off for this pane (see
+    /// [`TerminalViewEvent::BroadcastInput`]).
+    pub fn set_broadcasting(&mut self, broadcasting: bool) {
+        self.broadcasting = broadcasting;
+    }
+
+    /// Sends bytes to the program, as if typed. Used for broadcast input
+    /// coming from another pane.
+    pub fn write_input(&self, bytes: Vec<u8>) {
+        self.terminal.write(bytes);
+    }
+
+    /// Pastes text into the program. Used for broadcast pastes.
+    pub fn paste_text(&self, text: &str) {
+        self.terminal.paste(text);
     }
 
     /// Starts a task that waits for terminal events and applies them to the
@@ -152,6 +206,8 @@ impl TerminalView {
         }
     }
 
+    // ----- Keyboard -------------------------------------------------------
+
     /// Sends a key press to the program.
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
@@ -168,19 +224,62 @@ impl TerminalView {
             shift: keystroke.modifiers.shift,
         };
         let modes = self.terminal.key_modes(self.option_as_meta);
-        if let Some(bytes) = nt_terminal::encode_key(&input, modes) {
-            self.terminal.write(bytes);
-            // We handled the key: don't let anything else act on it.
-            cx.stop_propagation();
+        let Some(bytes) = nt_terminal::encode_key(&input, modes) else {
+            return;
+        };
+
+        // Typing replaces the selection highlight, as in other terminals.
+        self.terminal.clear_selection();
+        if self.broadcasting {
+            cx.emit(TerminalViewEvent::BroadcastInput(bytes.clone()));
+        }
+        self.terminal.write(bytes);
+        // We handled the key: don't let anything else act on it.
+        cx.stop_propagation();
+    }
+
+    // ----- Clipboard --------------------------------------------------------
+
+    /// Copies the selected text to the clipboard.
+    fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.terminal.selection_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
     /// Pastes the clipboard's text into the terminal.
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.terminal.paste(&text);
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if self.broadcasting {
+            cx.emit(TerminalViewEvent::BroadcastPaste(text.clone()));
         }
+        self.terminal.paste(&text);
     }
+
+    // ----- Font size --------------------------------------------------------
+
+    fn increase_font_size(&mut self, _: &IncreaseFontSize, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_font_size(self.font.size + px(1.0), cx);
+    }
+
+    fn decrease_font_size(&mut self, _: &DecreaseFontSize, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_font_size(self.font.size - px(1.0), cx);
+    }
+
+    fn reset_font_size(&mut self, _: &ResetFontSize, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_font_size(self.default_font_size, cx);
+    }
+
+    /// Changes the font size. The grid is re-measured on the next frame,
+    /// which also resizes the terminal to the new number of cells.
+    fn set_font_size(&mut self, size: Pixels, cx: &mut Context<Self>) {
+        self.font.size = px(f32::from(size).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
+        cx.notify();
+    }
+
+    // ----- Scrolling --------------------------------------------------------
 
     /// Scrolls the history up by one screen.
     fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
@@ -190,12 +289,7 @@ impl TerminalView {
     }
 
     /// Scrolls the history down by one screen.
-    fn scroll_page_down(
-        &mut self,
-        _: &ScrollPageDown,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn scroll_page_down(&mut self, _: &ScrollPageDown, _: &mut Window, cx: &mut Context<Self>) {
         let rows = self.terminal.size().rows as i32;
         self.terminal.scroll(-rows);
         cx.notify();
@@ -229,9 +323,61 @@ impl TerminalView {
         }
     }
 
-    /// Clicking the pane gives it keyboard focus.
-    fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    // ----- Mouse selection --------------------------------------------------
+
+    /// Mouse button pressed: focus this pane and start a selection.
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus_handle, cx);
+        cx.emit(TerminalViewEvent::Focused);
+
+        let kind = match event.click_count {
+            2 => SelectionKind::Word,
+            3.. => SelectionKind::Line,
+            _ => SelectionKind::Simple,
+        };
+        let position = self.cell_at(event.position, window);
+        self.terminal.start_selection(position, kind);
+        self.selecting = true;
+        cx.notify();
+    }
+
+    /// Mouse moved: extend the selection while the button is held.
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let position = self.cell_at(event.position, window);
+        self.terminal.update_selection(position);
+        cx.notify();
+    }
+
+    /// Mouse button released: the selection is complete.
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.selecting = false;
+    }
+
+    /// The cell under a point in window coordinates.
+    fn cell_at(&self, position: Point<Pixels>, window: &Window) -> CellPosition {
+        let metrics = CellMetrics::measure(&self.font, window);
+        let origin = self.grid_origin.get();
+        let x = f32::from(position.x - origin.x).max(0.0) / f32::from(metrics.width);
+        let y = f32::from(position.y - origin.y).max(0.0) / f32::from(metrics.height);
+        let size = self.terminal.size();
+        CellPosition {
+            row: (y as usize).min(size.rows.saturating_sub(1) as usize),
+            column: x as usize,
+            right_half: x.fract() >= 0.5,
+        }
     }
 }
 
@@ -244,6 +390,7 @@ impl Render for TerminalView {
         // Values moved into the paint closures below.
         let terminal = self.terminal.clone();
         let font = self.font.clone();
+        let grid_origin = self.grid_origin.clone();
 
         div()
             .key_context("Terminal")
@@ -251,11 +398,17 @@ impl Render for TerminalView {
             .size_full()
             .bg(background)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::scroll_page_up))
             .on_action(cx.listener(Self::scroll_page_down))
+            .on_action(cx.listener(Self::increase_font_size))
+            .on_action(cx.listener(Self::decrease_font_size))
+            .on_action(cx.listener(Self::reset_font_size))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(
                 canvas(
                     // Layout is done: we now know the pane's size in pixels.
@@ -270,8 +423,10 @@ impl Render for TerminalView {
                         }
                         (font, metrics)
                     },
-                    // Draw the screen.
+                    // Draw the screen, remembering where we drew it for
+                    // mouse handling.
                     move |bounds, (font, metrics), window, cx| {
+                        grid_origin.set(bounds.origin);
                         terminal_paint::paint(
                             &snapshot,
                             bounds.origin,

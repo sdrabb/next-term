@@ -55,6 +55,8 @@ pub struct Theme {
     pub background: Rgb,
     /// Colour of the text cursor.
     pub cursor: Rgb,
+    /// Background of selected text.
+    pub selection: Rgb,
     /// The 16 standard colours: black, red, green, yellow, blue, magenta,
     /// cyan, white, then the bright version of each in the same order.
     pub ansi: [Rgb; 16],
@@ -67,6 +69,7 @@ impl Default for Theme {
             foreground: Rgb::hex(0xcdd6f4),
             background: Rgb::hex(0x1e1e2e),
             cursor: Rgb::hex(0xf5e0dc),
+            selection: Rgb::hex(0x45475a),
             ansi: [
                 Rgb::hex(0x45475a), // black
                 Rgb::hex(0xf38ba8), // red

@@ -9,11 +9,13 @@
 //!
 //! Module overview:
 //! - [`actions`]: named commands (Quit, Paste, ...) and their shortcuts.
-//! - [`workspace`]: the root view of a window; owns the panes.
+//! - [`chrome`]: colours and sizes of tab bar, title bars and dividers.
+//! - [`workspace`]: the root view of a window; owns and lays out the panes.
 //! - [`terminal_view`]: a pane showing one terminal session.
 //! - [`terminal_paint`]: draws a terminal screen snapshot with the GPU.
 
 mod actions;
+mod chrome;
 mod terminal_paint;
 mod terminal_view;
 mod workspace;

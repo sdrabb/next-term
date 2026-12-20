@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 nt-config.workspace = true
 nt-terminal.workspace = true
+nt-workspace.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
 futures.workspace = true

@@ -24,4 +24,7 @@ pub mod terminal;
 pub use colors::{Rgb, Theme};
 pub use input::{KeyInput, KeyModes, encode_key};
 pub use snapshot::{CellSnapshot, CellStyle, CursorShape, CursorSnapshot, Snapshot};
-pub use terminal::{Terminal, TerminalEvent, TerminalEvents, TerminalOptions, TerminalSize};
+pub use terminal::{
+    CellPosition, SelectionKind, Terminal, TerminalEvent, TerminalEvents, TerminalOptions,
+    TerminalSize,
+};
