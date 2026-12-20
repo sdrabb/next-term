@@ -57,6 +57,7 @@ pub enum PickerKind {
     Folders,
     Projects,
     RecentFiles,
+    RecentFilesEverywhere,
 }
 
 impl PickerKind {
@@ -71,6 +72,7 @@ impl PickerKind {
             PickerKind::Folders => "Find folder",
             PickerKind::Projects => "Switch project",
             PickerKind::RecentFiles => "Recent files",
+            PickerKind::RecentFilesEverywhere => "Recent files (all projects)",
         }
     }
 
@@ -89,6 +91,7 @@ impl PickerKind {
                 | PickerKind::Folders
                 | PickerKind::Projects
                 | PickerKind::RecentFiles
+                | PickerKind::RecentFilesEverywhere
         )
     }
 }
@@ -177,6 +180,11 @@ impl Focusable for Picker {
 }
 
 impl Picker {
+    /// Which list this is.
+    pub fn kind(&self) -> PickerKind {
+        self.kind
+    }
+
     fn empty(kind: PickerKind, cx: &mut Context<Self>) -> Self {
         Self {
             kind,
@@ -276,14 +284,7 @@ impl Picker {
         let items = projects
             .into_iter()
             .map(|project| PickerItem {
-                // "~/src/app" reads better than "/Users/me/src/app".
-                label: match home
-                    .as_deref()
-                    .and_then(|home| project.strip_prefix(home).ok())
-                {
-                    Some(relative) => format!("~/{}", relative.display()),
-                    None => project.display().to_string(),
-                },
+                label: home_relative(&project, home.as_deref()),
                 detail: String::new(),
                 target: PickTarget::Project(project),
             })
@@ -309,6 +310,25 @@ impl Picker {
             })
             .collect();
         Self::items(PickerKind::RecentFiles, items, cx)
+    }
+
+    /// Recently opened files of every project, most recent first, shown
+    /// from the home folder ("~/src/app/main.rs") so the project's folder
+    /// can be typed to narrow them.
+    pub fn recent_files_everywhere(files: Vec<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let home = dirs::home_dir();
+        let items = files
+            .into_iter()
+            .map(|path| PickerItem {
+                label: home_relative(&path, home.as_deref()),
+                detail: String::new(),
+                target: PickTarget::File {
+                    path,
+                    position: None,
+                },
+            })
+            .collect();
+        Self::items(PickerKind::RecentFilesEverywhere, items, cx)
     }
 
     /// A fuzzy list of fixed items (e.g. the open files).
@@ -687,4 +707,13 @@ fn highlighted(text: &str, positions: &[usize]) -> StyledText {
         }
     }
     StyledText::new(text.to_string()).with_highlights(ranges)
+}
+
+/// `path` from the home folder: "~/src/app" reads better than
+/// "/home/me/src/app".
+fn home_relative(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(relative) => format!("~/{}", relative.display()),
+        None => path.display().to_string(),
+    }
 }

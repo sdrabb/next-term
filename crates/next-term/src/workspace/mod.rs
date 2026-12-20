@@ -6,7 +6,7 @@
 //! focus, resize, maximise, tabs, broadcast) by updating that layout and
 //! re-rendering.
 //!
-//! The two views, switched with F8 or by clicking their names in the bar at
+//! The two views, switched with Ctrl+Shift+Space or by clicking their names in the bar at
 //! the top:
 //! - **Terminals**: shells and AI agent sessions, one per tab or split;
 //! - **Code**: the project's file tree (Ctrl+Shift+B) and editors.
@@ -16,7 +16,7 @@
 //! it has no unsaved changes, and a file that's already open is focused.
 //!
 //! Switching from Terminals to Code follows the terminal: the file tree
-//! opens at the folder the terminal is in (`cd` somewhere, press F8). A
+//! opens at the folder the terminal is in (`cd` somewhere, switch to Code). A
 //! folder outside the project makes its own project (git root) the tree's.
 //!
 //! The workspace also owns:
@@ -54,9 +54,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    AnyElement, App, AppContext as _, ClickEvent, Context, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeystrokeEvent, ParentElement as _, Pixels, Point,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use nt_config::Config;
 use nt_editor::Keymap;
@@ -66,13 +66,14 @@ use nt_syntax::SyntaxSet;
 use nt_workspace::{Axis, Direction, Node, PaneId, Tabs, ViewKind, Views};
 
 use crate::actions::{
+    AlternateFile,
     BalanceSplits, BroadcastAll, BroadcastOff, ClosePane, CommandPalette, FindFile, FocusDown,
     FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3, FocusPane4, FocusPane5,
     FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusPreviousPane, FocusRight, FocusUp, NewTab,
     NextTab, OpenSettings, PreviousTab, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
     RevealInTree, SearchBuffer, SearchProject, ShowCode, ShowInCode, ShowTerminals,
     SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen,
-    ToggleKeymap, ToggleMaximize,
+    ToggleKeymap, ToggleMaximize, OpenMenu,
 };
 use crate::changes::ChangesView;
 use crate::chrome;
@@ -82,13 +83,23 @@ use crate::file_tree_view::{FileTreeEvent, FileTreeView};
 use crate::font::FontSettings;
 use crate::leader::{self, LeaderKey, Step};
 use crate::picker::{PickTarget, Picker, PickerEvent, PickerItem, PickerKind};
+use crate::system_monitor::SystemMonitor;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 
 /// Title used when the program in a pane hasn't set one.
 const DEFAULT_TITLE: &str = "next-term";
 
-/// Width of the file tree sidebar.
+/// Default width of the file tree sidebar.
 const SIDEBAR_WIDTH: f32 = 260.0;
+/// The narrowest the file tree can be dragged to.
+const SIDEBAR_MIN_WIDTH: f32 = 120.0;
+/// How much room dragging the file tree wider leaves for the panes.
+const SIDEBAR_MIN_REMAINING: f32 = 200.0;
+/// Width of the invisible strip over the tree's edge that can be dragged.
+const SIDEBAR_HANDLE_WIDTH: f32 = 6.0;
+
+/// What's dragged when the file tree's edge is dragged to resize it.
+struct SidebarResize;
 
 /// The kinds of view a pane can show.
 #[derive(Clone)]
@@ -153,6 +164,12 @@ pub struct Workspace {
     /// Whether the file tree is shown (in the Code view; it's always shown
     /// while the Code view has no panes, since there's nothing else to see).
     file_tree_visible: bool,
+    /// The file tree's width in pixels (its edge can be dragged).
+    sidebar_width: f32,
+    /// CPU, memory and network, at the right of the bar.
+    system_monitor: Entity<SystemMonitor>,
+    /// Files used, most recent first (for `SPC TAB`, the previous file).
+    file_history: Vec<PathBuf>,
     /// The most recent error to show, e.g. a terminal that failed to start.
     error: Option<String>,
     /// Keeps our subscription to the file tree's events alive.
@@ -173,9 +190,10 @@ pub struct Workspace {
     last_synced_dir: Option<PathBuf>,
     /// Keeps our keystroke interceptor (the leader) registered.
     _keystroke_interceptor: Subscription,
-    /// The open right-click menu: the menu, where it's shown, the pane it
-    /// was opened for, and our subscription to it.
-    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, PaneId, Subscription)>,
+    /// The open menu (a pane's right-click menu or the bar's "Open"
+    /// menu): the menu, where it's shown, the pane it was opened for (none
+    /// for the bar's), and our subscription to it.
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Option<PaneId>, Subscription)>,
     /// While the theme picker previews themes: the theme to go back to if
     /// it's closed without choosing.
     theme_before_preview: Option<&'static str>,
@@ -230,6 +248,9 @@ impl Workspace {
             broadcasting: false,
             file_tree,
             file_tree_visible: true,
+            sidebar_width: SIDEBAR_WIDTH,
+            system_monitor: cx.new(SystemMonitor::new),
+            file_history: Vec::new(),
             syntax: Arc::new(SyntaxSet::new()),
             picker: None,
             leader: None,
@@ -400,7 +421,49 @@ impl Workspace {
         {
             tabs.active_mut().focus(id);
         }
+        self.note_file_used(id, cx);
         cx.notify();
+    }
+
+    /// If pane `id` is an editor, puts its file first in the history.
+    fn note_file_used(&mut self, id: PaneId, cx: &App) {
+        let Some(PaneView::Editor(view)) = self.panes.get(&id).map(|pane| &pane.view) else {
+            return;
+        };
+        let path = view.read(cx).path().to_path_buf();
+        if self.file_history.first() == Some(&path) {
+            return;
+        }
+        self.file_history.retain(|old| *old != path);
+        self.file_history.insert(0, path);
+        self.file_history.truncate(50);
+    }
+
+    /// `SPC TAB`: back to the file used before this one (Spacemacs'
+    /// "last buffer"); again to come back. It's reopened if it was closed.
+    fn alternate_file(&mut self, _: &AlternateFile, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .views
+            .tabs(ViewKind::Code)
+            .map(|tabs| tabs.active().focused())
+            .and_then(|id| self.editor(id))
+            .map(|view| view.read(cx).path().to_path_buf());
+        // The most recent file that isn't the one shown and still exists.
+        let previous = self
+            .file_history
+            .iter()
+            .find(|path| Some(*path) != current.as_ref() && path.is_file())
+            .cloned();
+        match previous {
+            Some(path) => {
+                self.hide_changes(window, cx);
+                self.open_file(path, window, cx);
+            }
+            None => {
+                self.error = Some("No previous file".into());
+                cx.notify();
+            }
+        }
     }
 
     /// Reacts to the file tree: open a file, or hand focus back.
@@ -444,36 +507,55 @@ impl Workspace {
             return Some(view);
         }
 
-        let Some(tabs) = self.views.tabs(ViewKind::Code) else {
-            let id = self.spawn_editor(path, window, cx);
-            self.views.open_tab(ViewKind::Code, id);
-            self.focus_active_pane(window, cx);
-            return self.editor(id);
-        };
-        let reusable = tabs.active().tree.panes().into_iter().find(|id| {
-            matches!(self.panes.get(id).map(|pane| &pane.view),
-                Some(PaneView::Editor(view)) if !view.read(cx).is_modified())
-        });
-
-        let new_id = self.spawn_editor(path, window, cx);
-        if let Some(tabs) = self.views.tabs_mut(ViewKind::Code) {
-            let tab = tabs.active_mut();
-            match reusable {
-                // Put the new editor where the old one was.
-                Some(old_id) => {
-                    tab.focus(old_id);
-                    tab.split_focused(Axis::Horizontal, new_id);
-                    tab.remove(old_id);
-                }
-                None => tab.split_focused(Axis::Horizontal, new_id),
-            }
-            tab.focus(new_id);
-        }
-        if let Some(old_id) = reusable {
-            self.panes.remove(&old_id);
-        }
+        // Like VS Code: each file opened gets its own tab (with a × to
+        // close it), so several files stay open side by side in the bar.
+        let id = self.spawn_editor(path, window, cx);
+        self.views.open_tab(ViewKind::Code, id);
         self.focus_active_pane(window, cx);
-        self.editor(new_id)
+        self.editor(id)
+    }
+
+    /// Closes tab `index` of the shown view, with all its panes. An editor
+    /// with unsaved changes stops it the first time (showing a warning);
+    /// closing again confirms.
+    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tabs) = self.views.active_tabs() else { return };
+        let Some(tab) = tabs.iter().nth(index) else { return };
+        let panes = tab.tree.panes();
+        for &id in &panes {
+            if let Some(PaneView::Editor(view)) = self.panes.get(&id).map(|pane| &pane.view) {
+                let view = view.clone();
+                if !view.update(cx, |view, cx| view.request_close(cx)) {
+                    // Show the file that has unsaved changes.
+                    self.update_tabs(window, cx, |tabs| {
+                        tabs.select(index);
+                        tabs.active_mut().focus(id);
+                    });
+                    return;
+                }
+            }
+        }
+        for id in panes {
+            self.close_pane(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A tab's name in the bar, and whether it has unsaved changes: for a
+    /// file, its name (VS Code style); otherwise the pane's title.
+    fn tab_label(&self, id: PaneId, cx: &App) -> (String, bool) {
+        match self.panes.get(&id).map(|pane| &pane.view) {
+            Some(PaneView::Editor(view)) => {
+                let view = view.read(cx);
+                let name = view
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| view.title());
+                (name, view.is_modified())
+            }
+            _ => (self.pane_title(id, cx), false),
+        }
     }
 
     /// Opens a picked file, at its line if it has one.
@@ -531,6 +613,9 @@ impl Workspace {
         if self.showing_changes {
             window.focus(&self.changes.focus_handle(cx), cx);
             return cx.notify();
+        }
+        if let Some(id) = self.views.focused_pane() {
+            self.note_file_used(id, cx);
         }
         let pane = self.views.focused_pane().and_then(|id| self.panes.get(&id));
         match pane {
@@ -647,6 +732,18 @@ impl Workspace {
         let modifiers = keystroke.modifiers;
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
 
+        // Escape closes the popup on top (finder, menu) wherever the focus
+        // is: a click or a terminal can take the focus away from the popup,
+        // and Escape must still close it rather than reach the pane.
+        if self.leader.is_none()
+            && keystroke.key == "escape"
+            && plain
+            && self.close_overlay(window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+
         let second_leader = self
             .leader_key
             .as_ref()
@@ -684,6 +781,8 @@ impl Workspace {
         cx.stop_propagation();
         let key = if keystroke.key == "space" {
             Some(' ')
+        } else if keystroke.key == "tab" {
+            Some('\t')
         } else {
             keystroke
                 .key_char
@@ -722,6 +821,22 @@ impl Workspace {
             self.leader = None;
         }
         cx.notify();
+    }
+
+    /// Closes the open picker, or else the open menu, and returns to the
+    /// pane. Returns false if neither was open.
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.picker.take().is_some() {
+            self.end_theme_preview(cx);
+        } else if let Some((_, _, pane, _)) = self.context_menu.take() {
+            if let Some(pane) = pane {
+                self.on_pane_clicked(pane, cx);
+            }
+        } else {
+            return false;
+        }
+        self.focus_active_pane(window, cx);
+        true
     }
 
     // ----- Commands only reachable through the leader -------------------------
@@ -870,7 +985,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let subscription = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
+        let subscription = cx.subscribe_in(&picker, window, |this, picker, event, window, cx| {
             match event {
                 PickerEvent::Previewed(PickTarget::Theme(name)) => {
                     this.preview_theme(name, cx);
@@ -897,6 +1012,13 @@ impl Workspace {
                     let root = root.clone();
                     this.picker = None;
                     return this.open_project(root, window, cx);
+                }
+                // A recent file of another project: switch to that
+                // project too (like opening it with `SPC f o`).
+                PickerEvent::Picked(PickTarget::File { path, .. })
+                    if picker.read(cx).kind() == PickerKind::RecentFilesEverywhere =>
+                {
+                    this.open_path(path.clone(), window, cx);
                 }
                 PickerEvent::Picked(target) => this.open_target(target.clone(), window, cx),
                 PickerEvent::Dismissed => {
@@ -988,7 +1110,7 @@ impl Workspace {
         self.focus_active_pane(window, cx);
     }
 
-    /// F8: switches between the Terminals and Code views.
+    /// Ctrl+Shift+Space: switches between the Terminals and Code views.
     fn switch_view(&mut self, _: &SwitchView, window: &mut Window, cx: &mut Context<Self>) {
         // From the Changes view: back to where you were.
         if self.showing_changes {
@@ -1181,8 +1303,9 @@ impl Workspace {
             .unwrap_or_else(|| DEFAULT_TITLE.to_string())
     }
 
-    /// The bar at the top: the two views (the shown one highlighted), then
-    /// the shown view's tabs, then a reminder of the F8 shortcut.
+    /// The bar at the top: the "Open" button, the views (the shown one
+    /// highlighted), then the shown view's tabs, then a reminder of the
+    /// keys that switch views.
     fn render_view_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = div()
             .flex()
@@ -1192,6 +1315,25 @@ impl Workspace {
             .bg(chrome::bar_background())
             .text_color(chrome::bar_text())
             .text_xs();
+
+        // "Open": a folder (the project) or a file, with the mouse; its
+        // menu is the same as Ctrl+Alt+O's.
+        bar = bar
+            .child(
+                div()
+                    .id("open-menu")
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .cursor_pointer()
+                    .text_color(chrome::view_active())
+                    .hover(|button| button.bg(chrome::divider()))
+                    .child("Open ▾")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_menu(&OpenMenu, window, cx);
+                    })),
+            )
+            .child(render_divider(Axis::Horizontal));
 
         for kind in ViewKind::ALL {
             let is_shown = kind == self.views.active_kind() && !self.showing_changes;
@@ -1206,7 +1348,7 @@ impl Workspace {
                             .text_color(chrome::text_on_accent())
                     })
                     .child(self.view_label(kind, cx))
-                    // Clicking a view's name shows it, like F8.
+                    // Clicking a view's name shows it.
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_view(kind, window, cx);
                     })),
@@ -1264,25 +1406,79 @@ impl Workspace {
         if let Some(tabs) = self.views.active_tabs() {
             for (index, tab) in tabs.iter().enumerate() {
                 let is_active = index == tabs.active_index();
-                let title = self.pane_title(tab.focused(), cx);
+                let (title, modified) = self.tab_label(tab.focused(), cx);
+                let full_title = self.pane_title(tab.focused(), cx);
+                let group = SharedString::from(format!("tab-{index}"));
+                let text = if is_active {
+                    chrome::text_on_accent()
+                } else {
+                    chrome::bar_text()
+                };
+                // The close button, as in VS Code: × on the active tab and
+                // when the tab is hovered; ● for unsaved changes, which turns
+                // into × when the button itself is hovered.
+                let button_group = SharedString::from(format!("close-tab-{index}"));
+                let transparent = gpui::transparent_black();
+                let mark = |symbol: &'static str| div().absolute().child(symbol);
+                let cross = mark("×")
+                    .when(!is_active || modified, |cross| cross.text_color(transparent))
+                    .when(!modified, |cross| {
+                        cross.group_hover(group.clone(), |cross| cross.text_color(text))
+                    })
+                    .group_hover(button_group.clone(), |cross| cross.text_color(text));
+                let close = div()
+                    .id(("close-tab", index))
+                    .group(button_group.clone())
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded_sm()
+                    .flex_shrink_0()
+                    .hover(|button| button.bg(chrome::divider()))
+                    .when(modified, |button| {
+                        button.child(
+                            mark("●").group_hover(button_group.clone(), |dot| {
+                                dot.text_color(transparent)
+                            }),
+                        )
+                    })
+                    .child(cross)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(index, window, cx);
+                    }));
                 bar = bar.child(
                     div()
                         .id(("tab", index))
+                        .group(group)
                         .flex()
                         .items_center()
-                        .px_3()
-                        .max_w(px(220.0))
-                        .when(is_active, |tab| {
-                            tab.bg(chrome::accent())
-                                .text_color(chrome::text_on_accent())
-                        })
+                        .gap_1()
+                        .pl_3()
+                        .pr_1()
+                        .max_w(px(240.0))
+                        .text_color(text)
+                        .when(is_active, |tab| tab.bg(chrome::accent()))
                         .border_r_1()
                         .border_color(chrome::divider())
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| TabTooltip(full_title.clone())).into()
+                        })
                         .child(div().truncate().child(title))
-                        // Clicking a tab shows it.
+                        .child(close)
+                        // Clicking a tab shows it; a middle-click closes it.
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.update_tabs(window, cx, |tabs| tabs.select(index));
-                        })),
+                        }))
+                        .on_mouse_up(
+                            gpui::MouseButton::Middle,
+                            cx.listener(move |this, _, window, cx| {
+                                this.close_tab(index, window, cx);
+                            }),
+                        ),
                 );
             }
         }
@@ -1293,16 +1489,30 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .px_3()
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(chrome::hint_text())
-                    .child(if self.showing_changes {
-                        format!("F9 or q → back to {}", self.views.active_kind().label())
-                    } else {
+                    .child({
+                        // Alt+1/2/3 (Cmd on macOS) go straight to a view.
+                        let view_key = if cfg!(target_os = "macos") { "Cmd" } else { "Alt" };
+                        let back = if self.showing_changes {
+                            format!("F9 or q → {}", self.views.active_kind().label())
+                        } else {
+                            format!(
+                                "Ctrl+Shift+Space → {}",
+                                self.views.active_kind().other().label()
+                            )
+                        };
                         format!(
-                            "Ctrl+Shift+Space or F8 → {} · F9 → Changes",
-                            self.views.active_kind().other().label()
+                            "{view_key}+1 Terminals · {view_key}+2 Code · {view_key}+3 Changes · \
+                             {back} · Ctrl+Alt+O Open"
                         )
                     }),
             )
+            .child(render_divider(Axis::Horizontal))
+            .child(self.system_monitor.clone())
             .into_any_element()
     }
 
@@ -1324,7 +1534,7 @@ impl Workspace {
     fn render_empty_view(&self) -> AnyElement {
         let hint = match self.views.active_kind() {
             ViewKind::Terminals => "No terminals. Ctrl+Shift+T opens one.",
-            ViewKind::Code => "Open a file from the tree (Enter), or F8 for the terminals.",
+            ViewKind::Code => "Open a file from the tree (Enter), or Ctrl+Shift+Space for the terminals.",
         };
         div()
             .size_full()
@@ -1336,8 +1546,15 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Renders a layout node: a pane, or a split of child nodes.
-    fn render_node(&self, node: &Node, focused: PaneId, cx: &App) -> AnyElement {
+    /// Renders a layout node: a pane, or a split of child nodes. `path` is
+    /// where the node is in the tree (see `PaneTree::set_divider`).
+    fn render_node(
+        &self,
+        node: &Node,
+        focused: PaneId,
+        path: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let split = match node {
             Node::Pane(id) => return self.render_pane(*id, *id == focused, cx),
             Node::Split(split) => split,
@@ -1348,10 +1565,53 @@ impl Workspace {
             Axis::Horizontal => container.flex_row(),
             Axis::Vertical => container.flex_col(),
         };
+        // While one of this split's dividers is dragged, it follows the
+        // mouse (as a share of the split's size).
+        let axis = split.axis;
+        let own_path = path.clone();
+        container = container.on_drag_move(cx.listener(
+            move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
+                let drag = event.drag(cx);
+                if drag.path != own_path {
+                    return;
+                }
+                let divider = drag.divider;
+                let (mouse, start, size) = match axis {
+                    Axis::Horizontal => {
+                        (event.event.position.x, event.bounds.origin.x, event.bounds.size.width)
+                    }
+                    Axis::Vertical => {
+                        (event.event.position.y, event.bounds.origin.y, event.bounds.size.height)
+                    }
+                };
+                if f32::from(size) <= 0.0 {
+                    return;
+                }
+                let position = f32::from(mouse - start) / f32::from(size);
+                if let Some(tabs) = this.views.active_tabs_mut()
+                    && tabs.active_mut().tree.set_divider(&own_path, divider, position)
+                {
+                    cx.notify();
+                }
+            },
+        ));
+        let mut before = 0.0;
         for (index, (child, &ratio)) in split.children.iter().zip(&split.ratios).enumerate() {
             if index > 0 {
-                container = container.child(render_divider(split.axis));
+                // Double-clicking a divider shares the space of the two
+                // panes next to it equally.
+                let middle = before - split.ratios[index - 1] / 2.0 + ratio / 2.0;
+                container = container.child(render_split_divider(
+                    split.axis,
+                    &path,
+                    index - 1,
+                    middle,
+                    cx,
+                ));
             }
+            before += ratio;
+            let mut child_path = path.clone();
+            child_path.push(index);
             // A zero basis plus a grow factor equal to the ratio makes the
             // children share the space in exactly those proportions.
             container = container.child(
@@ -1361,7 +1621,7 @@ impl Workspace {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.render_node(child, focused, cx)),
+                    .child(self.render_node(child, focused, child_path, cx)),
             );
         }
         container.into_any_element()
@@ -1399,6 +1659,90 @@ impl Workspace {
             .child(div().flex_1().min_h_0().child(pane.view.element()))
             .into_any_element()
     }
+}
+
+/// The tooltip of a tab in the bar: the file's full path (or the pane's
+/// title).
+struct TabTooltip(String);
+
+impl Render for TabTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
+            .border_1()
+            .border_color(chrome::divider())
+            .rounded_sm()
+            .child(self.0.clone())
+    }
+}
+
+/// What's dragged when a divider between split panes is dragged: which
+/// split (its path in the tree) and which of its dividers.
+struct DividerDrag {
+    path: Vec<usize>,
+    divider: usize,
+}
+
+/// How wide the invisible strip over a pane divider is, to grab it.
+const DIVIDER_HANDLE_SIZE: f32 = 6.0;
+
+/// The line between two panes of a split, with a wider invisible strip
+/// over it that can be dragged to resize them. `middle` is where the
+/// divider goes on a double-click (halfway between its neighbours).
+fn render_split_divider(
+    axis: Axis,
+    path: &[usize],
+    divider: usize,
+    middle: f32,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let offset = px((f32::from(chrome::DIVIDER_THICKNESS) - DIVIDER_HANDLE_SIZE) / 2.0);
+    let id = ElementId::Name(format!("divider-{path:?}-{divider}").into());
+    let handle = div().id(id).absolute();
+    let handle = match axis {
+        Axis::Horizontal => handle
+            .top_0()
+            .bottom_0()
+            .left(offset)
+            .w(px(DIVIDER_HANDLE_SIZE))
+            .cursor_col_resize(),
+        Axis::Vertical => handle
+            .left_0()
+            .right_0()
+            .top(offset)
+            .h(px(DIVIDER_HANDLE_SIZE))
+            .cursor_row_resize(),
+    };
+    let drag = DividerDrag {
+        path: path.to_vec(),
+        divider,
+    };
+    let click_path = path.to_vec();
+    let handle = handle
+        .on_drag(drag, |_, _, _, cx| {
+            cx.stop_propagation();
+            cx.new(|_| gpui::Empty)
+        })
+        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            if event.click_count() == 2
+                && let Some(tabs) = this.views.active_tabs_mut()
+                && tabs.active_mut().tree.set_divider(&click_path, divider, middle)
+            {
+                cx.notify();
+            }
+        }));
+    let line = div().flex_shrink_0().relative().bg(chrome::divider());
+    match axis {
+        Axis::Horizontal => line.w(chrome::DIVIDER_THICKNESS).h_full(),
+        Axis::Vertical => line.h(chrome::DIVIDER_THICKNESS).w_full(),
+    }
+    // Drawn after the panes, so the strip is above them on both sides.
+    .child(gpui::deferred(handle))
+    .into_any_element()
 }
 
 /// The line between two split children.
@@ -1505,6 +1849,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::switch_project))
             .on_action(cx.listener(Self::find_folder))
             .on_action(cx.listener(Self::recent_files))
+            .on_action(cx.listener(Self::recent_files_everywhere))
             .on_action(cx.listener(Self::project_buffers))
             .on_action(cx.listener(Self::project_tree))
             .on_action(cx.listener(Self::project_terminal))
@@ -1512,6 +1857,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::refresh_project))
             .on_action(cx.listener(Self::balance_splits))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::open_menu))
+            .on_action(cx.listener(Self::open_folder))
+            .on_action(cx.listener(Self::open_file_dialog))
             .on_action(cx.listener(|this, _: &FocusPane1, w, cx| this.focus_pane_number(1, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane2, w, cx| this.focus_pane_number(2, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane3, w, cx| this.focus_pane_number(3, w, cx)))
@@ -1524,10 +1872,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::find_file))
             .on_action(cx.listener(Self::search_project))
             .on_action(cx.listener(Self::switch_buffer))
+            .on_action(cx.listener(Self::alternate_file))
             .on_action(cx.listener(Self::search_buffer))
             .child(self.render_view_bar(cx));
 
-        let mut body = div().flex().flex_row().flex_1().min_h_0();
+        let mut body = div().flex().flex_row().flex_1().min_h_0().relative();
         if self.showing_changes {
             // The Changes view replaces the panes and the tree.
             body = body.child(div().size_full().child(self.changes.clone()));
@@ -1541,7 +1890,7 @@ impl Render for Workspace {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .w(px(SIDEBAR_WIDTH))
+                        .w(px(self.sidebar_width))
                         .h_full()
                         .child(self.file_tree.clone()),
                 )
@@ -1567,18 +1916,59 @@ impl Render for Workspace {
                     // Maximised: only the focused pane, filling the tab.
                     self.render_pane(tab.focused(), true, cx)
                 } else {
-                    self.render_node(tab.tree.root(), tab.focused(), cx)
+                    self.render_node(tab.tree.root(), tab.focused(), Vec::new(), cx)
                 }
             }
             None => self.render_empty_view(),
         };
         main = main.child(div().flex_1().min_h_0().child(content));
-        let root = root.relative().child(body.child(main));
+        body = body.child(main);
+        if show_tree {
+            // Added last so it's above the panes next to the edge.
+            body = body.child(self.render_sidebar_handle(cx));
+        }
+        let root = root.relative().child(body);
         self.render_overlays(root, cx)
     }
 }
 
 impl Workspace {
+    /// The strip over the file tree's right edge: drag it to make the tree
+    /// narrower or wider; double-click it to go back to the default width.
+    fn render_sidebar_handle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let edge = self.sidebar_width + f32::from(chrome::DIVIDER_THICKNESS) / 2.0;
+        div()
+            .id("file-tree-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(edge - SIDEBAR_HANDLE_WIDTH / 2.0))
+            .w(px(SIDEBAR_HANDLE_WIDTH))
+            .cursor_col_resize()
+            .on_drag(SidebarResize, |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| gpui::Empty)
+            })
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<SidebarResize>, window, cx| {
+                    let window_width = f32::from(window.viewport_size().width);
+                    let max = (window_width - SIDEBAR_MIN_REMAINING).max(SIDEBAR_MIN_WIDTH);
+                    let width = f32::from(event.event.position.x).clamp(SIDEBAR_MIN_WIDTH, max);
+                    if width != this.sidebar_width {
+                        this.sidebar_width = width;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.sidebar_width = SIDEBAR_WIDTH;
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
     /// Adds what's drawn over the views: the which-key hints at the bottom,
     /// the context menu, the picker on top.
     fn render_overlays(&self, mut root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {

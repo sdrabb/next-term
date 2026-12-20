@@ -23,9 +23,9 @@ use crate::actions::{
     BalanceSplits, ClosePane, CloseProjectFiles, CommandPalette, CopyFilePath, FindFile,
     FindFolder, FocusDown, FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3,
     FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
-    NewTab, NextTab, NextTheme, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
-    ProjectTree, Quit, RecentFiles, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
-    ShowChanges, SplitHorizontally, SplitVertically, SwitchBuffer, SwitchProject, SwitchView,
+    NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
+    ProjectTree, Quit, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
+    ShowChanges, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
     ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
 
@@ -145,10 +145,13 @@ pub const BINDINGS: &[Binding] = &[
     bind("8", "pane 8", || Box::new(FocusPane8)),
     bind("9", "pane 9", || Box::new(FocusPane9)),
     bind("/", "search in project", || Box::new(SearchProject)),
-    bind("'", "terminals (F8)", || Box::new(SwitchView)),
+    bind("'", "terminals / code", || Box::new(SwitchView)),
     bind("bb", "open files", || Box::new(SwitchBuffer)),
+    bind("\t", "previous file", || Box::new(AlternateFile)),
     bind("bd", "close file", || Box::new(ClosePane)),
     bind("ff", "find file", || Box::new(FindFile)),
+    bind("fo", "open file… (any folder)", || Box::new(OpenFile)),
+    bind("fr", "recent files (all projects)", || Box::new(RecentFilesEverywhere)),
     bind("fs", "save", || Box::new(Save)),
     bind("fed", "open settings file", || Box::new(OpenSettings)),
     bind("fy", "copy file path", || Box::new(CopyFilePath)),
@@ -160,6 +163,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("pf", "find file in project", || Box::new(FindFile)),
     bind("p/", "search in project", || Box::new(SearchProject)),
     bind("pp", "switch project", || Box::new(SwitchProject)),
+    bind("po", "open folder as project…", || Box::new(OpenFolder)),
     bind("pd", "find folder", || Box::new(FindFolder)),
     bind("pr", "recent files", || Box::new(RecentFiles)),
     bind("pb", "project's open files", || Box::new(ProjectBuffers)),
@@ -182,6 +186,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("tw", "whitespace marks", || Box::new(ToggleWhitespace)),
     bind("tn", "line numbers", || Box::new(ToggleLineNumbers)),
     bind("tv", "VS Code / Vim keys", || Box::new(ToggleKeymap)),
+    bind("ta", "analyze mode (grep the file)", || Box::new(ToggleAnalyze)),
     bind("ln", "next tab", || Box::new(NextTab)),
     bind("lp", "previous tab", || Box::new(PreviousTab)),
     bind("lc", "new tab", || Box::new(NewTab)),
@@ -280,6 +285,8 @@ pub fn hints(sequence: &str) -> Vec<(char, String)> {
 pub fn key_name(key: char) -> String {
     if key == ' ' {
         "SPC".to_string()
+    } else if key == '\t' {
+        "TAB".to_string()
     } else {
         key.to_string()
     }

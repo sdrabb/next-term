@@ -57,7 +57,7 @@ pub fn view_active() -> Rgba {
     rgb(theme().ui.accent_alt)
 }
 
-/// Faint text for hints, e.g. "F8 → Code".
+/// Faint text for hints, e.g. "Ctrl+Shift+Space → Code".
 pub fn hint_text() -> Rgba {
     rgb(theme().ui.muted)
 }

@@ -126,6 +126,10 @@ pub struct ChangesView {
     anchor: Option<usize>,
     /// The mouse is selecting diff lines (button held since a click).
     dragging: bool,
+    /// Width of the file lists column, and height of the commit area, in
+    /// pixels (their edges can be dragged; see `render.rs`).
+    list_width: f32,
+    commit_height: f32,
     focus: Focus,
     /// The last result or error, for the bottom line: (text, is_error).
     message: Option<(String, bool)>,
@@ -184,6 +188,8 @@ impl ChangesView {
             cursor: 0,
             anchor: None,
             dragging: false,
+            list_width: render::LIST_WIDTH,
+            commit_height: render::COMMIT_HEIGHT,
             focus: Focus::Files,
             message: None,
             question: None,

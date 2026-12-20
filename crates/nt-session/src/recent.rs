@@ -66,6 +66,11 @@ impl Recent {
             .collect()
     }
 
+    /// All the recent files that still exist, from any project.
+    pub fn existing_files(&self) -> Vec<PathBuf> {
+        self.files.iter().filter(|file| file.is_file()).cloned().collect()
+    }
+
     /// The recent projects that still exist.
     pub fn existing_projects(&self) -> Vec<PathBuf> {
         self.projects

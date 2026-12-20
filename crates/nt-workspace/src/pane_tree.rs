@@ -171,6 +171,37 @@ impl PaneTree {
         equalize(&mut self.root);
     }
 
+    /// Moves a divider, e.g. dragged with the mouse. `path` picks the split:
+    /// the child index to follow at each level from the root (empty: the
+    /// root). `divider` is between children `divider` and `divider + 1`;
+    /// `position` is where it should be, as a share of the split's size
+    /// (0 = its start, 1 = its end). Only those two children change, and
+    /// neither gets smaller than the minimum. Returns false if there's no
+    /// such split or divider.
+    pub fn set_divider(&mut self, path: &[usize], divider: usize, position: f32) -> bool {
+        let mut node = &mut self.root;
+        for &index in path {
+            let Node::Split(split) = node else { return false };
+            let Some(child) = split.children.get_mut(index) else {
+                return false;
+            };
+            node = child;
+        }
+        let Node::Split(split) = node else { return false };
+        if divider + 1 >= split.ratios.len() {
+            return false;
+        }
+        let before: f32 = split.ratios[..divider].iter().sum();
+        let pair = split.ratios[divider] + split.ratios[divider + 1];
+        if pair <= 2.0 * MIN_RATIO {
+            return false;
+        }
+        let first = (position - before).clamp(MIN_RATIO, pair - MIN_RATIO);
+        split.ratios[divider] = first;
+        split.ratios[divider + 1] = pair - first;
+        true
+    }
+
     /// The root node, for the UI to render recursively.
     pub fn root(&self) -> &Node {
         &self.root
@@ -606,4 +637,25 @@ mod tests {
         tree.split(A, Axis::Horizontal, B);
         assert!(!tree.resize(A, Direction::Up, 0.1));
     }
+
+    #[test]
+    fn set_divider_moves_one_divider_of_a_nested_split() {
+        let mut tree = PaneTree::new(A);
+        tree.split(A, Axis::Horizontal, B);
+        tree.split(B, Axis::Vertical, C);
+        // The root: A | (B / C). Move its divider to 30%.
+        assert!(tree.set_divider(&[], 0, 0.3));
+        assert!((rect_of(&tree, A).width - 0.3).abs() < EPSILON);
+        assert!((rect_of(&tree, B).width - 0.7).abs() < EPSILON);
+        // The nested split (child 1): B / C, divider to 80%.
+        assert!(tree.set_divider(&[1], 0, 0.8));
+        assert!((rect_of(&tree, B).height - 0.8).abs() < EPSILON);
+        // Past the end stops at the minimum share.
+        assert!(tree.set_divider(&[], 0, 1.5));
+        assert!((rect_of(&tree, B).width - MIN_RATIO).abs() < EPSILON);
+        // No such split or divider.
+        assert!(!tree.set_divider(&[0], 0, 0.5));
+        assert!(!tree.set_divider(&[], 1, 0.5));
+    }
+
 }

@@ -101,7 +101,7 @@ sudo apt install build-essential pkg-config cmake clang libfontconfig-dev \
 cargo run --release -- [PROJECT_FOLDER]   # default: the current folder
 ```
 
-## Two views: Terminals and Code (F8)
+## Two views: Terminals and Code (Ctrl+Shift+Space)
 
 The window has two views, each with its own tabs and splits:
 
@@ -109,14 +109,19 @@ The window has two views, each with its own tabs and splits:
   Ctrl+Shift+T opens another session in a new tab.
 - **Code**: the project file tree and editors.
 
-**Ctrl+Shift+Space** switches between them on any keyboard. Also: F8
-(Fn+F8 on Mac keyboards, where F8 is a media key), Ctrl+` (on layouts
-with a backtick key), Cmd+1 / Cmd+2 on macOS, `SPC '` in the editor or
+**Ctrl+Shift+Space** switches between them on any keyboard. Also:
+Ctrl+` (on layouts with a backtick key), Cmd+1 / Cmd+2 on macOS, `SPC '` in the editor or
 file tree, or a click on the view names in the bar at the top.
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
+Each file opens in its own tab in the bar, as in VS Code (a file that's
+already open just shows its tab). Click a tab's **×** (or middle-click
+the tab) to close it; **●** marks unsaved changes, and closing such a tab
+warns first: click again to discard them. Hover a tab for the full path.
+Drag the file tree's right edge to make it narrower or wider (double-click
+the edge for the default width); the width is remembered with the session.
 
-The Code view follows your terminal: `cd` somewhere, press F8, and the file
+The Code view follows your terminal: `cd` somewhere, switch to Code, and the file
 tree opens at that folder. A folder outside the current project switches
 the tree (and the finder and search) to that folder's git repository.
 With several terminals, it follows the one you last used in the Terminals
@@ -127,15 +132,57 @@ Right-click a terminal for a menu: copy/paste, split, new tab, maximise,
 close, broadcast, clear scrollback, reset, zoom, open its folder in Code,
 and themes.
 
+## Analyze mode (grep a file)
+
+Besides Vim and VS Code keys, an editor has a third mode for *reading*
+a file, such as a big log: **Analyze**. Turn it on with `SPC t a`,
+Ctrl+Shift+A, or "Analyze" in the editor's right-click menu, and off the
+same way, or with Esc / `q`. The file is read-only there.
+
+- `/` (or `|`) types a grep: its options and pattern, as you would after
+  `grep` in a shell, e.g. `-i error`, `-v debug`, `-E "disk (full|gone)"`,
+  `-w id`, `-C 2 panic`. The lines update as you type: only the matching
+  ones stay, with their line numbers in the file and the matches
+  highlighted. Enter keeps the grep, Esc drops it.
+- Each grep narrows the previous one, like a pipe:
+  `grep -i error | grep -v timeout`. Backspace (or `u`) undoes the last
+  one, `c` clears them all.
+- `j` / `k`, arrows, Ctrl+D / Ctrl+U, PgUp / PgDn, `g` / `G` move; `n` / `N`
+  jump between matches (skipping `-C` context lines).
+- Enter, `o` or a double-click opens the line in the editor. The greps are
+  kept: Analyze mode comes back to them, run again on the current text.
+- `y` copies the line, `Y` every line shown.
+
+It runs your system's `grep`, so all of its options work.
+
+## Split panes and the system monitor
+
+Drag the line between two split panes (terminals or editors) to give one
+more room; double-click it to share the space equally again. The sizes
+are saved with the session. Ctrl+Shift+arrows still resize from the
+keyboard.
+
+The right end of the bar always shows CPU and memory use, network
+traffic (↓ received, ↑ sent per second) and the main interface with its
+IPv4 address; CPU or memory above 85% turns red. Click it for the
+details: host and uptime, load, swap, the default gateway, DNS servers,
+and every interface with its addresses, MAC and traffic (click an
+address to copy it).
+
 ## Changes view (git, like git-cola)
 
 **F9** (Cmd+3 on macOS, `SPC g s`, Ctrl/Cmd+Shift+G in VS Code mode, or
 "Changes" in the bar, which also shows how many files changed) opens the
 Changes view; F9 or `q` goes back.
 
+- It shows the repository of where you are: from the Terminals view, the
+  focused terminal's folder (after a `cd`); from the Code view, the
+  focused file's (or the file tree's project).
 - Left: the **Unstaged** files (including new ones) and the **Staged**
   ones. Right: the diff of the selected file. The header shows the branch
-  and how many commits are to push (↑) and to pull (↓).
+  and how many commits are to push (↑) and to pull (↓). Drag the edge
+  between the lists and the diff, or the top edge of the commit area, to
+  resize them (double-click an edge for the default size).
 - **Files:** `j` / `k` (or arrows) select a file; `s` or Enter stages it
   (in the staged list: unstages it); double-click does the same. `S`
   stages everything, `U` unstages everything.
@@ -243,7 +290,10 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC 1` … `SPC 9` | Go to pane 1–9 of the tab (left to right, top to bottom) |
 | `SPC p f` / `SPC f f` | Find a file in the project (fuzzy) — also Cmd+P |
 | `SPC p p` | Switch to a recently used project (then find a file in it) |
+| `SPC p o` | Open any folder as the project (system file chooser) |
+| `SPC f o` | Open any file (system file chooser); its repository becomes the project |
 | `SPC p r` | Recently opened files of this project |
+| `SPC f r` | Recently opened files of every project (type part of the project's folder to narrow); opening one switches to its project |
 | `SPC p d` | Find a folder and show it in the tree |
 | `SPC p b` | This project's open files |
 | `SPC p t` / `SPC p D` | File tree at the project's top folder |
@@ -253,6 +303,7 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC /` / `SPC s p` | Search text in the project (regex, smart case) — also Cmd+Shift+F |
 | `SPC s s` | Search lines in the current file |
 | `SPC b b` | Jump to an open file |
+| `SPC TAB` | Back to the previous file; again to come back (reopens it if it was closed) |
 | `SPC b d` | Close the file |
 | `SPC f s` | Save |
 | `SPC f y` | Copy the file's path |
@@ -279,7 +330,10 @@ Terminator's defaults, on macOS and Linux alike.
 
 | Action | Shortcut |
 |---|---|
-| Switch Terminals / Code view | Ctrl+Shift+Space, F8, Ctrl+` (not Terminator keys) |
+| Switch Terminals / Code view | Ctrl+Shift+Space, Ctrl+` (not Terminator keys) |
+| Go to Terminals / Code / Changes | Alt+1 / Alt+2 / Alt+3 (Cmd+1/2/3 on macOS) |
+| Open a folder or file | Ctrl+Alt+O (also Cmd+O on macOS, Ctrl+O in VS Code mode), or the "Open" button at the left of the bar |
+| Close the finder or a menu | Escape, wherever the focus is |
 | Split top/bottom | Ctrl+Shift+O |
 | Split left/right | Ctrl+Shift+E |
 | Close pane | Ctrl+Shift+W |

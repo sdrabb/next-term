@@ -3248,6 +3248,7 @@ dependencies = [
  "nt-terminal",
  "nt-theme",
  "nt-workspace",
+ "sysinfo",
 ]
 
 [[package]]

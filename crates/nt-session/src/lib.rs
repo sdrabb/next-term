@@ -41,6 +41,8 @@ pub struct Session {
     pub active_view: ViewState,
     /// Whether the Code view's file tree was shown.
     pub file_tree_visible: bool,
+    /// The file tree's width in pixels, if it was resized.
+    pub file_tree_width: Option<f32>,
     /// The folder the file tree showed (it may have followed a terminal).
     pub tree_root: Option<PathBuf>,
     pub terminals: Option<TabsState>,
@@ -392,6 +394,7 @@ mod tests {
             keymap: Some("vscode".into()),
             active_view: ViewState::Code,
             file_tree_visible: true,
+            file_tree_width: Some(320.0),
             tree_root: None,
             terminals: capture_tabs(&sample_tabs(), |_| {
                 Some(PaneState::Terminal {

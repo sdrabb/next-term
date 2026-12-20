@@ -46,6 +46,9 @@ impl Workspace {
             self.project_root = root.to_path_buf();
         }
         self.file_tree_visible = session.file_tree_visible;
+        if let Some(width) = session.file_tree_width {
+            self.sidebar_width = width;
+        }
 
         for (kind, saved) in [
             (ViewKind::Terminals, &session.terminals),
@@ -121,6 +124,8 @@ impl Workspace {
                 ViewKind::Code => ViewState::Code,
             },
             file_tree_visible: self.file_tree_visible,
+            file_tree_width: (self.sidebar_width != super::SIDEBAR_WIDTH)
+                .then_some(self.sidebar_width),
             tree_root: self.file_tree.read(cx).root().map(Into::into),
             terminals: capture(ViewKind::Terminals),
             code: capture(ViewKind::Code),

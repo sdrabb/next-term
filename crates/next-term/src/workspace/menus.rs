@@ -1,4 +1,5 @@
-//! The right-click menus of panes: terminals and editors.
+//! The right-click menus of panes (terminals and editors), and the bar's
+//! "Open" menu.
 //!
 //! Every entry runs the same action as its keyboard shortcut (shown next
 //! to it), on the pane that was right-clicked: the pane is focused first,
@@ -7,7 +8,7 @@
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, Pixels, Point, Styled as _, Window, anchored,
-    div, px,
+    div, point, px,
 };
 use nt_editor::Keymap;
 use nt_workspace::PaneId;
@@ -15,11 +16,12 @@ use nt_workspace::PaneId;
 use super::Workspace;
 use crate::actions::{
     BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, Cut,
-    DecreaseFontSize, DeleteLine, FindInFile, GoToLine, IncreaseFontSize, NewTab, Paste, Redo,
-    ResetFontSize, ResetTerminal, RevealInTree, SelectAll, SelectTheme, ShowInCode,
-    SplitHorizontally, SplitVertically, ToggleComment, ToggleDiff, ToggleKeymap, ToggleMaximize,
-    Undo,
+    DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
+    OpenFile, OpenFolder, OpenMenu, Paste, RecentFiles, RecentFilesEverywhere, Redo, ResetFontSize, ResetTerminal,
+    RevealInTree, SelectAll, SelectTheme, ShowInCode, SplitHorizontally, SplitVertically,
+    SwitchProject, ToggleAnalyze, ToggleComment, ToggleDiff, ToggleKeymap, ToggleMaximize, Undo,
 };
+use crate::chrome;
 use crate::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry};
 
 /// "Ctrl" or "Cmd": VS Code's main modifier on this system, for labels.
@@ -106,6 +108,7 @@ impl Workspace {
             MenuEntry::item("Go to line…", key("Ctrl+G", ":"), GoToLine),
             MenuEntry::Separator,
             MenuEntry::item("Diff against last commit", "SPC g d", ToggleDiff),
+            MenuEntry::item("Analyze (grep the file)", "SPC t a", ToggleAnalyze),
             MenuEntry::item("Show in file tree", "", RevealInTree),
             MenuEntry::item("Copy file path", "SPC f y", CopyFilePath),
             MenuEntry::Separator,
@@ -123,7 +126,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let entries = self.terminal_menu_entries();
-        self.show_pane_menu(pane, entries, position, window, cx);
+        self.show_menu(Some(pane), entries, position, window, cx);
     }
 
     /// Shows the menu for editor pane `pane` at `position`.
@@ -135,14 +138,35 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let entries = self.editor_menu_entries();
-        self.show_pane_menu(pane, entries, position, window, cx);
+        self.show_menu(Some(pane), entries, position, window, cx);
     }
 
-    /// Shows a menu of `entries` for `pane` at `position`. A chosen entry's
-    /// action runs on that pane.
-    fn show_pane_menu(
+    /// The entries of the bar's "Open" menu.
+    fn open_menu_entries(&self) -> Vec<MenuEntry> {
+        vec![
+            MenuEntry::item("Open folder…", "SPC p o", OpenFolder),
+            MenuEntry::item("Open file…", "SPC f o", OpenFile),
+            MenuEntry::Separator,
+            MenuEntry::item("Recent project…", "SPC p p", SwitchProject),
+            MenuEntry::item("Find file in project…", "SPC p f", FindFile),
+            MenuEntry::item("Recent file in project…", "SPC p r", RecentFiles),
+            MenuEntry::item("Recent file, any project…", "SPC f r", RecentFilesEverywhere),
+        ]
+    }
+
+    /// Ctrl+Alt+O (or the "Open" button): the "Open" menu, under the
+    /// button at the left end of the bar.
+    pub(super) fn open_menu(&mut self, _: &OpenMenu, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.open_menu_entries();
+        let position = point(px(0.0), chrome::TAB_BAR_HEIGHT);
+        self.show_menu(None, entries, position, window, cx);
+    }
+
+    /// Shows a menu of `entries` at `position`. A chosen entry's action runs
+    /// on `pane` (or, without one, on the shown view's focused pane).
+    fn show_menu(
         &mut self,
-        pane: PaneId,
+        pane: Option<PaneId>,
         entries: Vec<MenuEntry>,
         position: Point<Pixels>,
         window: &mut Window,
@@ -153,7 +177,9 @@ impl Workspace {
             this.context_menu = None;
             // Back to the pane first, so the action reaches it (and the
             // workspace above it), as if its shortcut had been pressed.
-            this.on_pane_clicked(pane, cx);
+            if let Some(pane) = pane {
+                this.on_pane_clicked(pane, cx);
+            }
             this.focus_active_pane(window, cx);
             if let ContextMenuEvent::Chosen(action) = event {
                 window.dispatch_action(action.boxed_clone(), cx);
@@ -175,7 +201,7 @@ impl Workspace {
     ) -> AnyElement {
         // Any click outside the menu closes it and returns to the pane.
         let close = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            if let Some((_, _, pane, _)) = this.context_menu.take() {
+            if let Some((_, _, Some(pane), _)) = this.context_menu.take() {
                 this.on_pane_clicked(pane, cx);
             }
             this.focus_active_pane(window, cx);

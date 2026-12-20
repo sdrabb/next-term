@@ -4,9 +4,9 @@
 //! while it's shown it fills the window below the bar, and leaving it
 //! returns to the Terminals or Code view as it was.
 
-use gpui::{Context, Entity, Focusable as _, Window};
+use gpui::{App, Context, Entity, Focusable as _, Window};
 
-use super::Workspace;
+use super::{PaneView, Workspace};
 use crate::actions::ShowChanges;
 use crate::changes::{ChangesEvent, ChangesView};
 
@@ -25,10 +25,13 @@ impl Workspace {
         }
     }
 
-    /// Shows the Changes view (refreshed) and gives it the keys.
+    /// Shows the Changes view (refreshed) and gives it the keys. It shows
+    /// the repository of where you are: from the Terminals view, the
+    /// focused terminal's folder; from the Code view, the focused file's
+    /// folder (or the file tree's project).
     pub(super) fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.showing_changes = true;
-        let root = self.project_root.clone();
+        let root = nt_project::project_root_of(&self.current_folder(cx));
         self.changes.update(cx, |changes, cx| {
             changes.set_folder(&root, cx);
             changes.set_visible(true, cx);
@@ -36,6 +39,21 @@ impl Workspace {
         window.focus(&self.changes.focus_handle(cx), cx);
         window.set_window_title("Changes");
         cx.notify();
+    }
+
+    /// The folder you're working in, in the view shown: the focused
+    /// terminal's, or the focused file's; the project folder otherwise.
+    fn current_folder(&self, cx: &App) -> std::path::PathBuf {
+        let focused = self.views.active_tabs().map(|tabs| tabs.active().focused());
+        let folder = focused
+            .and_then(|id| self.panes.get(&id))
+            .and_then(|pane| match &pane.view {
+                PaneView::Terminal(view) => view.read(cx).working_directory(),
+                PaneView::Editor(view) => view.read(cx).path().parent().map(Into::into),
+            });
+        folder
+            .filter(|folder| folder.is_dir())
+            .unwrap_or_else(|| self.project_root.clone())
     }
 
     /// Leaves the Changes view, back to the Terminals or Code view.

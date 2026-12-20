@@ -52,10 +52,11 @@ actions!(
         BroadcastAll,
         BroadcastOff,
         ToggleFileTree,
-        SwitchView,        // F8: Terminals <-> Code
+        SwitchView,        // Ctrl+Shift+Space: Terminals <-> Code
         FindFile,          // fuzzy file finder (SPC p f)
         SearchProject,     // search text in the project (SPC /)
         SwitchBuffer,      // list of open files (SPC b b)
+        AlternateFile,     // back to the previous file (SPC TAB)
         SearchBuffer,      // search lines of the current file (SPC s s)
         ShowTerminals,     // go to the Terminals view
         ShowCode,          // go to the Code view
@@ -66,6 +67,7 @@ actions!(
         SwitchProject,     // a recently used project (SPC p p)
         FindFolder,        // a folder of the project, in the tree (SPC p d)
         RecentFiles,       // files of the project opened recently (SPC p r)
+        RecentFilesEverywhere, // files of any project opened recently (SPC f r)
         ProjectBuffers,    // the project's open files (SPC p b)
         ProjectTree,       // the file tree at the project root (SPC p t)
         ProjectTerminal,   // a terminal tab at the project root (SPC p ')
@@ -85,6 +87,9 @@ actions!(
         ToggleKeymap, // Vim <-> VS Code editing (SPC t v)
         RevealInTree, // show the focused file in the file tree
         ShowChanges,  // the Changes view: review, stage, commit (F9, SPC g s)
+        OpenMenu,     // the "Open" menu of the bar (Ctrl+Alt+O)
+        OpenFile,     // open any file with the system's file chooser (SPC f o)
+        OpenFolder,   // open any folder as the project (SPC p o)
     ]
 );
 
@@ -108,6 +113,7 @@ actions!(
     [
         Save,
         ToggleDiff,
+        ToggleAnalyze, // Analyze mode: read the file through grep (SPC t a)
         ToggleWhitespace,
         ToggleLineNumbers,
         CopyFilePath,
@@ -194,15 +200,16 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-b", ToggleFileTree, workspace),
         // Not a Terminator shortcut: switches between the Terminals view
         // (agent sessions) and the Code view (file tree and editors).
-        KeyBinding::new("f8", SwitchView, workspace),
-        // F8 is a media key on Mac keyboards (it needs Fn there), and many
-        // layouts have no backtick key for Ctrl+` (VS Code's "toggle
+        // Many layouts have no backtick key for Ctrl+` (VS Code's "toggle
         // terminal"), so Ctrl+Shift+Space works everywhere: every keyboard
         // has a space bar, and terminals have no use for this combination.
         KeyBinding::new("ctrl-shift-space", SwitchView, workspace),
         KeyBinding::new("ctrl-`", SwitchView, workspace),
         // The Changes view (git review, stage, commit), like git-cola.
         KeyBinding::new("f9", ShowChanges, workspace),
+        // Opening a file or a folder (the "Open" menu of the bar). Plain
+        // Ctrl+O belongs to the shell, so the window-wide key adds Alt.
+        KeyBinding::new("ctrl-alt-o", OpenMenu, workspace),
         // The commit message box: the clipboard.
         KeyBinding::new("ctrl-shift-v", Paste, text_area),
         KeyBinding::new("ctrl-v", Paste, text_area),
@@ -221,11 +228,22 @@ pub fn register(cx: &mut App) {
         // Editor: save, diff against git, and the clipboard.
         KeyBinding::new("ctrl-s", Save, editor),
         KeyBinding::new("ctrl-shift-d", ToggleDiff, editor),
+        KeyBinding::new("ctrl-shift-a", ToggleAnalyze, editor),
         KeyBinding::new("ctrl-shift-c", Copy, editor),
         KeyBinding::new("ctrl-shift-v", Paste, editor),
     ]);
 
     bind_vscode_keys(cx);
+
+    // Straight to a view: Alt+1 Terminals, Alt+2 Code, Alt+3 Changes (on
+    // macOS, Cmd+1/2/3 below; Alt+digit types characters there).
+    if !cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("alt-1", ShowTerminals, workspace),
+            KeyBinding::new("alt-2", ShowCode, workspace),
+            KeyBinding::new("alt-3", ShowChanges, workspace),
+        ]);
+    }
 
     // The usual macOS shortcuts, alongside Terminator's.
     if cfg!(target_os = "macos") {
@@ -243,6 +261,7 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("cmd-1", ShowTerminals, workspace),
             KeyBinding::new("cmd-2", ShowCode, workspace),
             KeyBinding::new("cmd-3", ShowChanges, workspace),
+            KeyBinding::new("cmd-o", OpenMenu, workspace),
             KeyBinding::new("cmd-v", Paste, text_area),
             KeyBinding::new("cmd-c", Copy, text_area),
             // VS Code's finder and project search.
@@ -292,6 +311,7 @@ fn bind_vscode_keys(cx: &mut App) {
         // VS Code's window-level shortcuts.
         KeyBinding::new(primary!("b"), ToggleFileTree, vscode),
         KeyBinding::new(primary!("p"), FindFile, vscode),
+        KeyBinding::new(primary!("o"), OpenFile, vscode),
         KeyBinding::new(primary!("shift-p"), CommandPalette, vscode),
         KeyBinding::new(primary!("shift-f"), SearchProject, vscode),
         KeyBinding::new(primary!("w"), ClosePane, vscode),

@@ -2,7 +2,7 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, uniform_list,
 };
@@ -11,10 +11,23 @@ use nt_git::{ChangeKind, FileDiff, FileEntry, LineKind};
 use super::{ChangesView, DiffAction, Focus, Remote, Selection};
 use crate::{chrome, syntax_theme};
 
-/// Width of the file lists column.
-const LIST_WIDTH: f32 = 340.0;
-/// Height of the commit area at the bottom.
-const COMMIT_HEIGHT: f32 = 130.0;
+/// Default width of the file lists column.
+pub(super) const LIST_WIDTH: f32 = 340.0;
+/// Default height of the commit area at the bottom.
+pub(super) const COMMIT_HEIGHT: f32 = 130.0;
+/// The smallest the lists and the commit area can be dragged to.
+const LIST_MIN_WIDTH: f32 = 160.0;
+const COMMIT_MIN_HEIGHT: f32 = 70.0;
+/// How much room dragging them bigger leaves for the diff.
+const DIFF_MIN_WIDTH: f32 = 200.0;
+const DIFF_MIN_HEIGHT: f32 = 120.0;
+/// Thickness of the invisible strip over an edge that can be dragged.
+const HANDLE_SIZE: f32 = 6.0;
+
+/// What's dragged when the lists' right edge is dragged.
+struct ListResize;
+/// What's dragged when the commit area's top edge is dragged.
+struct CommitResize;
 /// Height of one diff row.
 const DIFF_ROW_HEIGHT: f32 = 20.0;
 
@@ -562,11 +575,13 @@ impl ChangesView {
             .flex_row()
             .gap_2()
             .flex_shrink_0()
-            .h(px(COMMIT_HEIGHT))
+            .h(px(self.commit_height))
+            .relative()
             .p_2()
             .border_t_1()
             .border_color(chrome::divider())
             .bg(chrome::bar_background())
+            .child(self.render_commit_handle(cx))
             .child(div().flex_1().h_full().child(self.commit_box.clone()))
             .child(
                 div()
@@ -608,6 +623,79 @@ impl ChangesView {
     }
 }
 
+impl ChangesView {
+    /// The strip over the lists' right edge: drag it to make them
+    /// narrower or wider; double-click it for the default width.
+    fn render_list_handle(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("changes-list-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(self.list_width - HANDLE_SIZE / 2.0))
+            .w(px(HANDLE_SIZE))
+            .cursor_col_resize()
+            .on_drag(ListResize, |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| gpui::Empty)
+            })
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ListResize>, window, cx| {
+                // The view spans the window, so the edge is at the mouse.
+                let room = f32::from(window.viewport_size().width) - DIFF_MIN_WIDTH;
+                let width = f32::from(event.event.position.x)
+                    .clamp(LIST_MIN_WIDTH, room.max(LIST_MIN_WIDTH));
+                if width != this.list_width {
+                    this.list_width = width;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.list_width = LIST_WIDTH;
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// The strip over the commit area's top edge: drag it to make the
+    /// area shorter or taller; double-click it for the default height.
+    fn render_commit_handle(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("changes-commit-resize")
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(-HANDLE_SIZE / 2.0))
+            .h(px(HANDLE_SIZE))
+            .cursor_row_resize()
+            .on_drag(CommitResize, |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| gpui::Empty)
+            })
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<CommitResize>, window, cx| {
+                    // The area sits at the bottom of the window.
+                    let window_height = f32::from(window.viewport_size().height);
+                    let room = window_height - DIFF_MIN_HEIGHT;
+                    let height = (window_height - f32::from(event.event.position.y))
+                        .clamp(COMMIT_MIN_HEIGHT, room.max(COMMIT_MIN_HEIGHT));
+                    if height != this.commit_height {
+                        this.commit_height = height;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.commit_height = COMMIT_HEIGHT;
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+}
+
 impl Render for ChangesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view_focused = self.focus_handle.is_focused(window);
@@ -629,11 +717,12 @@ impl Render for ChangesView {
             .flex_row()
             .flex_1()
             .min_h_0()
+            .relative()
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(LIST_WIDTH))
+                    .w(px(self.list_width))
                     .flex_shrink_0()
                     .border_r_1()
                     .border_color(chrome::divider())
@@ -646,7 +735,9 @@ impl Render for ChangesView {
                     .min_w_0()
                     .h_full()
                     .child(self.render_diff(diff_focused, cx)),
-            );
+            )
+            // Added last so it's above the diff next to the edge.
+            .child(self.render_list_handle(cx));
 
         div()
             .flex()

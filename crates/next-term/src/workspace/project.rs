@@ -12,13 +12,14 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AppContext as _, Context, Focusable as _, Window};
+use gpui::{AppContext as _, Context, Focusable as _, PathPromptOptions, Window};
+use nt_project::project_root_of;
 use nt_workspace::ViewKind;
 
 use super::{PaneView, Workspace};
 use crate::actions::{
-    CloseProjectFiles, FindFolder, ProjectBuffers, ProjectTerminal, ProjectTree, RecentFiles,
-    RefreshProject, SwitchProject,
+    CloseProjectFiles, FindFolder, OpenFile, OpenFolder, ProjectBuffers, ProjectTerminal,
+    ProjectTree, RecentFiles, RecentFilesEverywhere, RefreshProject, SwitchProject,
 };
 use crate::picker::Picker;
 
@@ -94,6 +95,70 @@ impl Workspace {
         self.show_picker_entity(picker, window, cx);
     }
 
+    // ----- Opening any file or folder (the "Open" menu) ------------------------
+
+    /// `SPC p o` / "Open folder…": picks a folder with the system's file
+    /// chooser and makes it the project, shown in the Code view's tree.
+    pub(super) fn open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_path(true, window, cx);
+    }
+
+    /// `SPC f o` / "Open file…": picks a file with the system's file
+    /// chooser and opens it; its project (git root, or its folder) becomes
+    /// the project if it's outside the current one.
+    pub(super) fn open_file_dialog(
+        &mut self,
+        _: &OpenFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_path(false, window, cx);
+    }
+
+    /// Asks the system for a folder (`directory`) or a file, then opens it.
+    /// Cancelling changes nothing.
+    fn choose_path(&mut self, directory: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: !directory,
+            directories: directory,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = chosen.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        this.open_path(path, window, cx);
+                    }
+                }
+                Ok(Ok(None)) | Err(_) => {} // Cancelled.
+                Ok(Err(error)) => {
+                    this.error = Some(format!("Could not show the file chooser: {error:#}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens a chosen folder (as the project) or file (in the Code view).
+    pub(super) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_changes(window, cx);
+        self.error = None;
+        if path.is_dir() {
+            self.set_project_root(path.clone(), cx);
+            self.reveal_in_tree(&path, window, cx);
+            return;
+        }
+        if !path.starts_with(&self.project_root) {
+            let folder = path.parent().unwrap_or(&path);
+            self.set_project_root(project_root_of(folder), cx);
+        }
+        self.open_file(path, window, cx);
+    }
+
     /// `SPC p d`: find a folder of the project and show it in the tree.
     pub(super) fn find_folder(
         &mut self,
@@ -116,6 +181,18 @@ impl Workspace {
         let root = self.project_root.clone();
         let files = self.recent.files_in(&root);
         let picker = cx.new(|cx| Picker::recent_files(root, files, cx));
+        self.show_picker_entity(picker, window, cx);
+    }
+
+    /// `SPC f r`: recently opened files of every project.
+    pub(super) fn recent_files_everywhere(
+        &mut self,
+        _: &RecentFilesEverywhere,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files = self.recent.existing_files();
+        let picker = cx.new(|cx| Picker::recent_files_everywhere(files, cx));
         self.show_picker_entity(picker, window, cx);
     }
 

@@ -21,6 +21,8 @@
 //!   files stay smooth.
 //! - **Diff view** (`SPC g d` or Ctrl+Shift+D): the whole file as a unified
 //!   diff against the last commit, removed lines in red, added in green.
+//! - **Analyze mode** (`SPC t a` or Ctrl+Shift+A): the file read-only,
+//!   narrowed by `grep` commands (see `analyze.rs`).
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -42,10 +44,11 @@ use nt_editor::{
 use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 
 use crate::actions::{
-    Copy, CopyFilePath, Cut, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
+    Copy, CopyFilePath, Cut, ToggleAnalyze, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
     Save, SelectAll, SelectLine, ToggleComment, ToggleDiff, ToggleKeymap, ToggleLineNumbers,
     ToggleWhitespace, Undo,
 };
+use crate::analyze::{self, Row};
 use crate::chrome;
 use crate::editor_line::{DisplayLine, layout_line};
 use crate::font::{CellMetrics, FontSettings};
@@ -62,6 +65,95 @@ pub enum EditorViewEvent {
     Close,
     /// Right-click at this window position: show the editor menu.
     ContextMenu(Point<Pixels>),
+}
+
+/// Analyze mode's state (see `analyze.rs`).
+struct AnalyzeView {
+    /// The grep arguments applied, in order (each narrows the previous).
+    filters: Vec<String>,
+    /// The file's rows, then the rows after each filter: `stages[i + 1]`
+    /// is the result of `filters[i]`. Undoing a filter just drops one.
+    stages: Vec<Vec<Row>>,
+    /// The highlighted row.
+    selected: usize,
+    /// The grep being typed, if one is.
+    input: Option<String>,
+    /// While typing: the rows the typed grep keeps, updated as it's typed
+    /// (shown instead of the last stage), and the text they're for.
+    preview: Option<(String, Vec<Row>)>,
+    /// While typing: why the typed grep doesn't run (yet), e.g. an
+    /// unfinished regex. The last good preview stays shown.
+    preview_error: Option<String>,
+    /// The live grep waiting or running for the text typed.
+    preview_task: Option<Task<()>>,
+    /// The file line highlighted when typing started, to stay near.
+    anchor_line: Option<usize>,
+    /// Why the last grep failed.
+    error: Option<String>,
+    /// A grep running in the background.
+    task: Option<Task<()>>,
+    scroll: UniformListScrollHandle,
+}
+
+impl AnalyzeView {
+    /// The rows shown: the live preview while typing a grep, otherwise the
+    /// result of the last filter.
+    fn rows(&self) -> &[Row] {
+        match &self.preview {
+            Some((_, rows)) => rows,
+            None => self.base_rows(),
+        }
+    }
+
+    /// The result of the last filter: what the next grep reads.
+    fn base_rows(&self) -> &[Row] {
+        self.stages.last().map_or(&[], Vec::as_slice)
+    }
+
+    /// Stops the live preview and shows the last stage again.
+    fn end_preview(&mut self) {
+        self.preview = None;
+        self.preview_error = None;
+        self.preview_task = None;
+        let line = self.anchor_line.take().or(self.selected_line());
+        self.select_near(line);
+    }
+
+    /// Highlights row `index` (clamped) and scrolls to it.
+    fn select(&mut self, index: usize) {
+        let count = self.rows().len();
+        self.selected = index.min(count.saturating_sub(1));
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+    }
+
+    /// Highlights the first row at or after file line `line` (after the
+    /// rows changed, so the same place in the file stays in view).
+    fn select_near(&mut self, line: Option<usize>) {
+        let line = line.unwrap_or(0);
+        let index = self
+            .rows()
+            .iter()
+            .position(|row| row.line.is_some_and(|l| l >= line))
+            .unwrap_or(usize::MAX);
+        self.select(index);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Center);
+    }
+
+    /// The file line of the highlighted row.
+    fn selected_line(&self) -> Option<usize> {
+        self.rows().get(self.selected).and_then(|row| row.line)
+    }
+
+    /// The filters as a pipeline, for the status line.
+    fn pipeline(&self) -> String {
+        self.filters
+            .iter()
+            .map(|filter| format!("grep {filter}"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
 }
 
 /// An editor pane.
@@ -97,6 +189,10 @@ pub struct EditorView {
 
     /// The diff view's rows while it's shown.
     diff_view: Option<Vec<DiffRow>>,
+    /// Analyze mode, while it's on.
+    analyze: Option<AnalyzeView>,
+    /// Analyze mode's filters, kept while it's off to come back to them.
+    analyze_filters: Vec<String>,
     /// Draw spaces and tabs as faint `·` / `→` marks.
     show_whitespace: bool,
     /// Whether the gutter shows line numbers (`SPC t n`).
@@ -162,6 +258,8 @@ impl EditorView {
             changes_version: None,
             changes_task: None,
             diff_view: None,
+            analyze: None,
+            analyze_filters: Vec::new(),
             show_whitespace,
             show_line_numbers: true,
             pending_cursor: None,
@@ -214,6 +312,7 @@ impl EditorView {
     /// Moves the cursor to `position` and scrolls it to the middle of the
     /// view. If the file is still loading, this happens once it's loaded.
     pub fn go_to(&mut self, position: Position, cx: &mut Context<Self>) {
+        self.leave_analyze();
         let Some(editor) = &mut self.editor else {
             self.pending_cursor = Some(position);
             return;
@@ -240,6 +339,13 @@ impl EditorView {
     fn key_context(&self) -> KeyContext {
         let mut context = KeyContext::default();
         context.add("Editor");
+        if let Some(analyze) = &self.analyze {
+            // Analyze mode has its own keys; Space is free unless typing.
+            if analyze.input.is_none() {
+                context.add("vim_normal");
+            }
+            return context;
+        }
         if self.keymap == Keymap::VsCode {
             context.add("vscode");
         }
@@ -377,6 +483,12 @@ impl EditorView {
             return;
         };
         self.transient_message = None;
+
+        if self.analyze.is_some() {
+            self.analyze_key(press, window, cx);
+            cx.stop_propagation();
+            return;
+        }
 
         if self.diff_view.is_some() {
             // The diff view is read-only: Escape or q closes it.
@@ -582,6 +694,10 @@ impl EditorView {
 
     /// Copy: the selection (VS Code: the line, if nothing is selected).
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.analyze.is_some() {
+            self.copy_analyze_rows(false, cx);
+            return;
+        }
         let text = self.editor.as_mut().and_then(Editor::copy_selection);
         if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -591,6 +707,9 @@ impl EditorView {
 
     /// Cut: like copy, then deletes it.
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if self.analyze.is_some() {
+            return;
+        }
         let text = self.editor.as_mut().and_then(Editor::cut_selection);
         if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -600,6 +719,9 @@ impl EditorView {
 
     /// Runs `command` on the editor (if loaded), then updates the view.
     fn edit(&mut self, cx: &mut Context<Self>, command: impl FnOnce(&mut Editor)) {
+        if self.analyze.is_some() {
+            return; // Read-only.
+        }
         if let Some(editor) = &mut self.editor {
             self.transient_message = None;
             command(editor);
@@ -655,10 +777,377 @@ impl EditorView {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        if let Some(editor) = &mut self.editor {
+        if self.analyze.is_none()
+            && let Some(editor) = &mut self.editor
+        {
             editor.paste_text(&text);
             self.after_edit(cx);
         }
+    }
+
+    // ----- Analyze mode ---------------------------------------------------------
+
+    fn toggle_analyze(&mut self, _: &ToggleAnalyze, _: &mut Window, cx: &mut Context<Self>) {
+        if self.analyze.is_some() {
+            self.leave_analyze();
+            cx.notify();
+        } else {
+            self.enter_analyze(cx);
+        }
+    }
+
+    /// Turns Analyze mode on, with the filters it had last time (re-run,
+    /// as the file may have changed), at the cursor's line.
+    fn enter_analyze(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else { return };
+        self.diff_view = None;
+        let rows = analyze::file_rows(&editor.buffer().to_text());
+        let line = editor.cursor().line;
+        let mut view = AnalyzeView {
+            filters: Vec::new(),
+            stages: vec![rows],
+            selected: 0,
+            input: None,
+            preview: None,
+            preview_error: None,
+            preview_task: None,
+            anchor_line: None,
+            error: None,
+            task: None,
+            scroll: UniformListScrollHandle::new(),
+        };
+        view.select_near(Some(line));
+        self.analyze = Some(view);
+        let filters = std::mem::take(&mut self.analyze_filters);
+        self.run_filters(filters, cx);
+        cx.notify();
+    }
+
+    /// Turns Analyze mode off, keeping its filters for next time.
+    fn leave_analyze(&mut self) {
+        if let Some(analyze) = self.analyze.take() {
+            self.analyze_filters = analyze.filters;
+        }
+    }
+
+    /// Runs grep with each of `filters` in turn, on the rows shown, in the
+    /// background; then shows the result. Stops at the first that fails.
+    fn run_filters(&mut self, filters: Vec<String>, cx: &mut Context<Self>) {
+        let Some(analyze) = &mut self.analyze else { return };
+        if filters.is_empty() {
+            return;
+        }
+        let input = analyze.base_rows().to_vec();
+        let work = cx.background_executor().spawn(async move {
+            let mut stages = Vec::new();
+            let mut error = None;
+            let mut rows = input;
+            for filter in &filters {
+                match analyze::run_grep(filter, &rows) {
+                    Ok(result) => {
+                        rows = result;
+                        stages.push((filter.clone(), rows.clone()));
+                    }
+                    Err(message) => {
+                        error = Some(message);
+                        break;
+                    }
+                }
+            }
+            (stages, error)
+        });
+        analyze.error = None;
+        analyze.task = Some(cx.spawn(async move |this, cx| {
+            let (stages, error) = work.await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(analyze) = &mut view.analyze else { return };
+                let line = analyze.selected_line();
+                for (filter, rows) in stages {
+                    analyze.filters.push(filter);
+                    analyze.stages.push(rows);
+                }
+                analyze.error = error;
+                analyze.task = None;
+                analyze.preview = None;
+                analyze.preview_error = None;
+                let line = analyze.anchor_line.take().or(line);
+                analyze.select_near(line);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// A key in Analyze mode.
+    fn analyze_key(&mut self, press: KeyPress, window: &mut Window, cx: &mut Context<Self>) {
+        let row_height = f32::from(self.font.row_height());
+        let page = ((f32::from(window.viewport_size().height) / row_height) as usize)
+            .saturating_sub(3)
+            .max(1);
+        let Some(analyze) = &mut self.analyze else { return };
+
+        // Typing a grep: the rows follow what's typed.
+        if let Some(input) = &mut analyze.input {
+            let before = input.clone();
+            match press.key {
+                Key::Char('u') if press.ctrl => input.clear(),
+                Key::Char(c) if !press.ctrl => input.push(c),
+                Key::Backspace => {
+                    input.pop();
+                }
+                Key::Escape => {
+                    analyze.input = None;
+                    analyze.end_preview();
+                }
+                Key::Enter => {
+                    let filter = input.trim().to_string();
+                    analyze.input = None;
+                    let ready = analyze.preview_task.is_none() && analyze.preview_error.is_none();
+                    match analyze.preview.take() {
+                        // The preview is this grep's result: keep it.
+                        Some((typed, rows)) if ready && typed == filter => {
+                            analyze.filters.push(filter);
+                            analyze.stages.push(rows);
+                            analyze.preview_error = None;
+                            analyze.error = None;
+                            analyze.anchor_line = None;
+                        }
+                        preview => {
+                            // Still running (or failed): keep showing the
+                            // preview until the real run finishes.
+                            analyze.preview = preview;
+                            analyze.preview_task = None;
+                            if filter.is_empty() {
+                                analyze.end_preview();
+                            } else {
+                                self.run_filters(vec![filter], cx);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let changed = self
+                .analyze
+                .as_ref()
+                .and_then(|analyze| analyze.input.as_ref())
+                .is_some_and(|input| *input != before);
+            if changed {
+                self.update_preview(cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        let selected = analyze.selected;
+        let last = analyze.rows().len().saturating_sub(1);
+        match (press.key, press.ctrl) {
+            (Key::Char('j') | Key::Down, false) => analyze.select(selected + 1),
+            (Key::Char('k') | Key::Up, false) => analyze.select(selected.saturating_sub(1)),
+            (Key::Char('d'), true) => analyze.select(selected + page / 2),
+            (Key::Char('u'), true) => analyze.select(selected.saturating_sub(page / 2)),
+            (Key::PageDown, _) | (Key::Char('f'), true) => analyze.select(selected + page),
+            (Key::PageUp, _) | (Key::Char('b'), true) => {
+                analyze.select(selected.saturating_sub(page));
+            }
+            (Key::Char('g') | Key::Home, false) => analyze.select(0),
+            (Key::Char('G') | Key::End, false) => analyze.select(last),
+            // Next / previous match (skipping context lines).
+            (Key::Char('n'), false) => {
+                let next = analyze.rows()[selected.min(last)..]
+                    .iter()
+                    .skip(1)
+                    .position(|row| !row.context)
+                    .map_or(selected, |offset| selected + 1 + offset);
+                analyze.select(next);
+            }
+            (Key::Char('N'), false) => {
+                let previous = analyze.rows()[..selected.min(last + 1)]
+                    .iter()
+                    .rposition(|row| !row.context)
+                    .unwrap_or(selected);
+                analyze.select(previous);
+            }
+            // Type a grep.
+            (Key::Char('/' | '|' | 'i' | 'a'), false) => {
+                analyze.input = Some(String::new());
+                analyze.anchor_line = analyze.selected_line();
+                analyze.error = None;
+            }
+            // Undo the last grep, or all of them.
+            (Key::Backspace | Key::Char('u'), false) => {
+                if analyze.filters.pop().is_some() {
+                    let line = analyze.selected_line();
+                    analyze.stages.pop();
+                    analyze.error = None;
+                    analyze.select_near(line);
+                }
+            }
+            (Key::Char('c'), false) => {
+                let line = analyze.selected_line();
+                analyze.filters.clear();
+                analyze.stages.truncate(1);
+                analyze.error = None;
+                analyze.select_near(line);
+            }
+            // Copy the highlighted line, or every line shown.
+            (Key::Char('y'), false) => self.copy_analyze_rows(false, cx),
+            (Key::Char('Y'), false) => self.copy_analyze_rows(true, cx),
+            // Open the highlighted line in the editor.
+            (Key::Enter | Key::Char('o'), false) => self.open_analyze_line(cx),
+            (Key::Escape | Key::Char('q'), false) => self.leave_analyze(),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Runs the grep being typed, shortly after the last key (so fast
+    /// typing doesn't start a grep per key), and shows its result.
+    fn update_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(analyze) = &mut self.analyze else { return };
+        let Some(typed) = analyze.input.as_ref().map(|input| input.trim().to_string()) else {
+            return;
+        };
+        if typed.is_empty() {
+            // Nothing typed yet: the rows before this grep.
+            analyze.preview_task = None;
+            analyze.preview = None;
+            analyze.preview_error = None;
+            let line = analyze.anchor_line;
+            analyze.select_near(line);
+            return;
+        }
+        let input = analyze.base_rows().to_vec();
+        let executor = cx.background_executor().clone();
+        // Replacing the task cancels the previous key's grep.
+        analyze.preview_task = Some(cx.spawn(async move |this, cx| {
+            executor.timer(PREVIEW_DELAY).await;
+            let filter = typed.clone();
+            let result = executor
+                .spawn(async move { analyze::run_grep(&filter, &input) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(analyze) = &mut view.analyze else { return };
+                let still_typed = analyze
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input.trim() == typed);
+                if !still_typed {
+                    return;
+                }
+                analyze.preview_task = None;
+                match result {
+                    Ok(rows) => {
+                        analyze.preview = Some((typed, rows));
+                        analyze.preview_error = None;
+                        let line = analyze.anchor_line;
+                        analyze.select_near(line);
+                    }
+                    Err(message) => analyze.preview_error = Some(message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Leaves Analyze mode with the cursor on the highlighted row's line.
+    fn open_analyze_line(&mut self, cx: &mut Context<Self>) {
+        let Some(line) = self.analyze.as_ref().and_then(AnalyzeView::selected_line) else {
+            return;
+        };
+        self.go_to(Position::new(line, 0), cx);
+    }
+
+    /// Copies the highlighted row, or (`all`) every row shown.
+    fn copy_analyze_rows(&mut self, all: bool, cx: &mut Context<Self>) {
+        let Some(analyze) = &self.analyze else { return };
+        let rows = analyze.rows();
+        let (text, count) = if all {
+            let lines: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+            (lines.join("\n") + "\n", lines.len())
+        } else {
+            match rows.get(analyze.selected) {
+                Some(row) => (row.text.clone(), 1),
+                None => return,
+            }
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let noun = if count == 1 { "line" } else { "lines" };
+        self.set_message(format!("Copied {count} {noun}"), cx);
+    }
+
+    /// Builds Analyze mode's rows in `range`.
+    fn render_analyze_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(analyze) = &self.analyze else {
+            return Vec::new();
+        };
+        let metrics = CellMetrics::measure(&self.font, window);
+        let line_count = self
+            .editor
+            .as_ref()
+            .map_or(1, |editor| editor.buffer().line_count());
+        let digits = line_count.to_string().len().max(3);
+        let match_style = HighlightStyle {
+            color: Some(chrome::text_on_accent().into()),
+            background_color: Some(syntax_theme::color(nt_syntax::HighlightKind::Number).into()),
+            font_weight: Some(gpui::FontWeight::BOLD),
+            ..HighlightStyle::default()
+        };
+
+        range
+            .filter_map(|index| analyze.rows().get(index).map(|row| (index, row)))
+            .map(|(index, row)| {
+                let is_selected = index == analyze.selected;
+                let number = row
+                    .line
+                    .map_or(" ".repeat(digits), |line| format!("{:>digits$}", line + 1));
+                let (text, matches) = analyze::display_text(&row.text, &row.matches);
+                let highlights = matches.into_iter().map(|range| (range, match_style));
+                let text_color = if row.context {
+                    syntax_theme::line_number()
+                } else {
+                    syntax_theme::text()
+                };
+                let number_color = if is_selected {
+                    syntax_theme::current_line_number()
+                } else {
+                    syntax_theme::line_number()
+                };
+                div()
+                    .id(index)
+                    .flex()
+                    .h(metrics.height)
+                    .whitespace_nowrap()
+                    .when(is_selected, |d| d.bg(syntax_theme::current_line()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pl(MARKER_WIDTH)
+                            .text_color(number_color)
+                            .child(format!(" {number} ")),
+                    )
+                    .child(
+                        div()
+                            .text_color(text_color)
+                            .child(StyledText::new(text).with_highlights(highlights)),
+                    )
+                    // Click highlights the line; double-click opens it.
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if let Some(analyze) = &mut this.analyze {
+                            analyze.selected = index;
+                        }
+                        if event.click_count() == 2 {
+                            this.open_analyze_line(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect()
     }
 
     // ----- Rendering ------------------------------------------------------------
@@ -875,6 +1364,10 @@ impl EditorView {
             return bar.into_any_element();
         };
 
+        if let Some(analyze) = &self.analyze {
+            return self.render_analyze_status(bar, analyze).into_any_element();
+        }
+
         let (mode_name, mode_color) = if self.diff_view.is_some() {
             ("DIFF", syntax_theme::added())
         } else if self.keymap == Keymap::VsCode {
@@ -927,6 +1420,73 @@ impl EditorView {
     }
 }
 
+impl EditorView {
+    /// The status line in Analyze mode: the grep being typed, or the
+    /// filters applied and how many lines they kept.
+    fn render_analyze_status(&self, bar: gpui::Div, analyze: &AnalyzeView) -> gpui::Div {
+        let accent = syntax_theme::color(nt_syntax::HighlightKind::Function);
+        let bar = bar.child(
+            div()
+                .id("editor-mode")
+                .px_2()
+                .h_full()
+                .flex()
+                .items_center()
+                .bg(accent)
+                .text_color(chrome::text_on_accent())
+                .cursor_pointer()
+                .child("ANALYZE")
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleAnalyze), cx)),
+        );
+        let rows = analyze.rows();
+        let middle = if let Some(input) = &analyze.input {
+            let before = if analyze.filters.is_empty() {
+                String::new()
+            } else {
+                format!("{} | ", analyze.pipeline())
+            };
+            match &analyze.preview_error {
+                Some(error) => format!("{before}grep {input}▏   ({error})"),
+                None => format!("{before}grep {input}▏   (Enter: keep, Esc: cancel)"),
+            }
+        } else if analyze.task.is_some() {
+            format!("Running grep… {}", analyze.pipeline())
+        } else if let Some(error) = &analyze.error {
+            format!("grep: {error}")
+        } else if let Some(message) = &self.transient_message {
+            message.clone()
+        } else if analyze.filters.is_empty() {
+            "/ grep (e.g. -i error, -v debug, -C 2 panic) · Enter open line · Esc back".into()
+        } else {
+            format!(
+                "{}   (/ grep more, Backspace undo, c clear, Enter open line)",
+                analyze.pipeline()
+            )
+        };
+        let middle_color = if analyze.error.is_some() && analyze.input.is_none() {
+            chrome::error_text()
+        } else {
+            chrome::bar_text()
+        };
+        let matches = rows.iter().filter(|row| !row.context).count();
+        let position = match analyze.selected_line() {
+            Some(line) => format!("{matches} lines  {}:1", line + 1),
+            None => format!("{matches} lines"),
+        };
+        bar.child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_color(middle_color)
+                .child(middle),
+        )
+        .child(div().px_2().child(position))
+    }
+}
+
+/// How long typing must pause before the typed grep runs.
+const PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// Width of the git change marker at the left of the gutter.
 const MARKER_WIDTH: Pixels = px(3.0);
 
@@ -952,6 +1512,7 @@ impl Render for EditorView {
             )
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::toggle_analyze))
             .on_action(cx.listener(Self::toggle_whitespace))
             .on_action(cx.listener(Self::toggle_line_numbers))
             .on_action(cx.listener(Self::copy_file_path))
@@ -981,6 +1542,15 @@ impl Render for EditorView {
                 .text_color(syntax_theme::line_number())
                 .child("Loading…")
                 .into_any_element()
+        } else if let Some(analyze) = &self.analyze {
+            uniform_list(
+                "analyze-rows",
+                analyze.rows().len(),
+                cx.processor(Self::render_analyze_rows),
+            )
+            .track_scroll(&analyze.scroll)
+            .size_full()
+            .into_any_element()
         } else if let Some(rows) = &self.diff_view {
             uniform_list(
                 "diff-rows",
