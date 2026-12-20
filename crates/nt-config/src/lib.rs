@@ -126,8 +126,8 @@ pub struct EditorConfig {
     /// Show spaces as `·` and tabs as `→`, faintly, like VS Code's
     /// "render whitespace". Toggle while editing with `SPC t w`.
     pub render_whitespace: bool,
-    /// How keys work in the editor: "vim" (modal, the default) or
-    /// "vscode" (always typing; Shift selects; VS Code's shortcuts).
+    /// How keys work in the editor: "vscode" (the default: always typing;
+    /// Shift selects; VS Code's shortcuts) or "vim" (modal).
     /// Switch while working with `SPC t v`.
     pub keymap: String,
 }
@@ -136,7 +136,7 @@ impl Default for EditorConfig {
     fn default() -> Self {
         Self {
             render_whitespace: true,
-            keymap: "vim".to_string(),
+            keymap: "vscode".to_string(),
         }
     }
 }

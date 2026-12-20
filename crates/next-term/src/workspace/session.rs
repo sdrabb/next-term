@@ -109,7 +109,7 @@ impl Workspace {
         let theme = nt_theme::current().name;
         // The same for the keymap.
         let configured_keymap =
-            nt_editor::Keymap::parse(&self.config.editor.keymap).unwrap_or_default();
+            nt_editor::Keymap::parse(&self.config.editor.keymap).unwrap_or(nt_editor::Keymap::VsCode);
 
         let capture = |kind| {
             let tabs = self.views.tabs(kind)?;

@@ -3230,7 +3230,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "next-term"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "nt-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "nt-editor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "log",
@@ -3313,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "nt-git"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -3321,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "nt-project"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "globset",
@@ -3333,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "nt-session"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3346,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "nt-syntax"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cc",
  "log",
@@ -3375,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "nt-terminal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -3386,11 +3386,11 @@ dependencies = [
 
 [[package]]
 name = "nt-theme"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "nt-workspace"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "ntapi"

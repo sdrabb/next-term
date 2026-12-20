@@ -39,14 +39,14 @@ GitHub to download them (in the browser, or with the `gh` command).
    from the releases page or with the GitHub CLI:
 
    ```sh
-   gh release download v0.2.0 --repo sdrabb/next-term --pattern '*linux*'
-   tar -xzf next-term-v0.2.0-linux-x86_64.tar.gz
+   gh release download v0.2.1 --repo sdrabb/next-term --pattern '*linux*'
+   tar -xzf next-term-v0.2.1-linux-x86_64.tar.gz
    ```
 
 3. **Run it** with a project folder (default: the current folder):
 
    ```sh
-   ./next-term-v0.2.0-linux-x86_64/next-term ~/my/project
+   ./next-term-v0.2.1-linux-x86_64/next-term ~/my/project
    ```
 
 4. **Optional: install it** so `next-term` works from anywhere and is in
@@ -54,7 +54,7 @@ GitHub to download them (in the browser, or with the `gh` command).
    Pin to Dash):
 
    ```sh
-   ./next-term-v0.2.0-linux-x86_64/install.sh
+   ./next-term-v0.2.1-linux-x86_64/install.sh
    ```
 
    From a clone, after `cargo build --release`:
@@ -86,7 +86,7 @@ Privacy & Security.
 ### How releases are made
 
 GitHub Actions (`.github/workflows/release.yml`) builds and publishes them
-when a version tag such as `v0.2.0` is pushed.
+when a version tag such as `v0.2.1` is pushed.
 
 ## Build and run
 
@@ -453,9 +453,9 @@ to the panes.
 
 **Editor** (opens when you pick a file in the tree). Two ways of editing,
 switched with `SPC t v`, a click on the mode at the bottom left, the
-right-click menu, or `keymap = "vscode"` in the settings:
+right-click menu, or `keymap = "vim"` in the settings:
 
-- **Vim** (the default), starting in Normal mode:
+- **Vim**, starting in Normal mode:
 
 | | Keys |
 |---|---|
@@ -469,7 +469,7 @@ right-click menu, or `keymap = "vscode"` in the settings:
 | Save | Ctrl+S (Cmd+S on macOS), `SPC f s` |
 | Diff against the last commit | Ctrl+Shift+D or `SPC g d` (Esc closes) |
 
-- **VS Code**: no modes, you type right away. Ctrl below is Cmd on macOS,
+- **VS Code** (the default): no modes, you type right away. Ctrl below is Cmd on macOS,
   as in VS Code:
 
 | | Keys |
@@ -519,7 +519,7 @@ option_as_meta = false    # true: Option/Alt sends ESC+key
 
 [editor]
 render_whitespace = true  # show spaces as · and tabs as →
-keymap = "vim"            # or "vscode"
+keymap = "vscode"         # or "vim"
 
 # Top level (before any [section]):
 # theme = "tokyo-night"

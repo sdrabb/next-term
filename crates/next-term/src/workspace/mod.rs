@@ -281,7 +281,7 @@ impl Workspace {
             history,
             showing_history: false,
             _history_subscription: history_subscription,
-            keymap: Keymap::parse(&config.editor.keymap).unwrap_or_default(),
+            keymap: Keymap::parse(&config.editor.keymap).unwrap_or(Keymap::VsCode),
             recent: nt_session::Recent::path()
                 .map(|path| nt_session::Recent::load(&path))
                 .unwrap_or_default(),
