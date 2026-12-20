@@ -99,6 +99,9 @@ struct AnalyzeView {
     /// A grep running in the background.
     task: Option<Task<()>>,
     scroll: UniformListScrollHandle,
+    /// The widest row shown, in columns, and which rows it was measured
+    /// for (where they are and how many), for the sideways scroll.
+    widest: Option<(usize, usize, usize)>,
 }
 
 impl AnalyzeView {
@@ -233,6 +236,9 @@ pub struct EditorView {
     area_width: Rc<Cell<f32>>,
     /// The sideways scroll, for lines wider than the pane.
     hscroll: crate::scrollbar::HScroll,
+    /// The list last drawn (Analyze mode's or not) and its number of rows:
+    /// when they change, the scrollbar needs one more frame to measure.
+    drawn_rows: (bool, usize),
     /// The widest line in display columns, and the buffer version it was
     /// measured for (tabs count as one; drawing lines corrects that).
     widest: Cell<(u64, usize)>,
@@ -299,6 +305,7 @@ impl EditorView {
             origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
             area_width: Rc::new(Cell::new(0.0)),
             hscroll: Default::default(),
+            drawn_rows: (false, 0),
             widest: Cell::new((u64::MAX, 0)),
             cell_width: 0.0,
         }
@@ -1069,9 +1076,12 @@ impl EditorView {
             error: None,
             task: None,
             scroll: UniformListScrollHandle::new(),
+            widest: None,
         };
         view.select_near(Some(line));
         self.analyze = Some(view);
+        // Both start at the left; the editor scrolls to its cursor again.
+        self.hscroll.set_offset(0.0);
         let filters = std::mem::take(&mut self.analyze_filters);
         self.run_filters(filters, cx);
         cx.notify();
@@ -1081,6 +1091,7 @@ impl EditorView {
     fn leave_analyze(&mut self) {
         if let Some(analyze) = self.analyze.take() {
             self.analyze_filters = analyze.filters;
+            self.hscroll.set_offset(0.0);
         }
     }
 
@@ -1340,6 +1351,7 @@ impl EditorView {
             .as_ref()
             .map_or(1, |editor| editor.buffer().line_count());
         let digits = line_count.to_string().len().max(3);
+        let shift = px(self.hscroll.offset());
         let match_style = HighlightStyle {
             color: Some(chrome::text_on_accent().into()),
             background_color: Some(syntax_theme::color(nt_syntax::HighlightKind::Number).into()),
@@ -1394,10 +1406,14 @@ impl EditorView {
                             .text_color(number_color)
                             .child(format!(" {number} ")),
                     )
+                    // Moved left by the sideways scroll; the numbers stay.
                     .child(
-                        div()
-                            .text_color(text_color)
-                            .child(StyledText::new(text).with_highlights(highlights)),
+                        div().flex_1().h_full().overflow_hidden().child(
+                            div()
+                                .ml(-shift)
+                                .text_color(text_color)
+                                .child(StyledText::new(text).with_highlights(highlights)),
+                        ),
                     )
                     // Click highlights the line; double-click opens it.
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
@@ -1428,6 +1444,12 @@ impl EditorView {
         }
         let digits = lines.to_string().len().max(3);
         MARKER_WIDTH + metrics.width * (digits + 2) as f32
+    }
+
+    /// Width of Analyze mode's line numbers (they're always shown there).
+    fn analyze_gutter_width(&self, metrics: CellMetrics) -> Pixels {
+        let lines = self.editor.as_ref().map_or(1, |editor| editor.buffer().line_count());
+        MARKER_WIDTH + metrics.width * (lines.to_string().len().max(3) + 2) as f32
     }
 
     /// Builds the editor lines in `range` (only visible ones are asked for).
@@ -1895,10 +1917,20 @@ impl Render for EditorView {
         let area_width = self.area_width.clone();
         // The scrollbar needs the list's size from a layout: right after the
         // file appears there's none yet, so draw once more.
+        // The same when the rows changed (Analyze mode on or off, a grep,
+        // an edit): the bar would show the old ones until something redraws.
+        let shown_list = match &self.analyze {
+            Some(analyze) => Some(&analyze.scroll),
+            None => Some(&self.scroll).filter(|_| self.diff_view.is_none()),
+        };
+        let rows = match (&self.analyze, &self.editor) {
+            (Some(analyze), _) => (true, analyze.rows().len()),
+            (None, Some(editor)) => (false, editor.buffer().line_count()),
+            (None, None) => (false, 0),
+        };
+        let rows_changed = std::mem::replace(&mut self.drawn_rows, rows) != rows;
         if self.editor.is_some()
-            && self.analyze.is_none()
-            && self.diff_view.is_none()
-            && crate::scrollbar::visible_range(&self.scroll).is_none()
+            && shown_list.is_some_and(|list| rows_changed || crate::scrollbar::visible_range(list).is_none())
         {
             window.request_animation_frame();
         }
@@ -1963,14 +1995,16 @@ impl Render for EditorView {
                 .child("Loading…")
                 .into_any_element()
         } else if let Some(analyze) = &self.analyze {
-            uniform_list(
+            let mut list = uniform_list(
                 "analyze-rows",
                 analyze.rows().len(),
                 cx.processor(Self::render_analyze_rows),
             )
             .track_scroll(&analyze.scroll)
-            .size_full()
-            .into_any_element()
+            .size_full();
+            // A sideways swipe scrolls sideways (below), not down.
+            list.style().restrict_scroll_to_axis = Some(true);
+            list.into_any_element()
         } else if let Some(rows) = &self.diff_view {
             uniform_list(
                 "diff-rows",
@@ -2004,11 +2038,27 @@ impl Render for EditorView {
             let columns = self.widest.get().1 + 2;
             let viewport = self.area_width.get() - f32::from(gutter) - crate::scrollbar::WIDTH;
             self.hscroll.set_sizes(viewport, columns as f32 * self.cell_width);
+        } else if let Some(analyze) = &mut self.analyze {
+            let rows = analyze.rows();
+            let measured = (rows.as_ptr() as usize, rows.len());
+            let widest = match analyze.widest {
+                Some((at, count, widest)) if (at, count) == measured => widest,
+                _ => {
+                    let widest = rows.iter().map(|row| analyze::display_width(&row.text)).max().unwrap_or(0);
+                    analyze.widest = Some((measured.0, measured.1, widest));
+                    widest
+                }
+            };
+            let viewport = self.area_width.get() - f32::from(self.analyze_gutter_width(metrics)) - crate::scrollbar::WIDTH;
+            self.hscroll.set_sizes(viewport, (widest + 2) as f32 * self.cell_width);
         } else {
             self.hscroll.set_sizes(0.0, 0.0);
         }
         let hscrollbar = if sideways {
             crate::scrollbar::horizontal_scrollbar("editor-hscrollbar", &self.hscroll, gutter, px(crate::scrollbar::WIDTH))
+        } else if self.analyze.is_some() {
+            let gutter = self.analyze_gutter_width(metrics);
+            crate::scrollbar::horizontal_scrollbar("analyze-hscrollbar", &self.hscroll, gutter, px(crate::scrollbar::WIDTH))
         } else {
             None
         };

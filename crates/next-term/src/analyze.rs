@@ -250,6 +250,12 @@ pub fn split_args(text: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+/// How many columns `text` takes on screen, tabs expanded as
+/// [`display_text`] does.
+pub fn display_width(text: &str) -> usize {
+    text.chars().fold(0, |column, c| if c == '\t' { column + TAB_WIDTH - column % TAB_WIDTH } else { column + 1 })
+}
+
 /// Expands tabs to spaces for display, moving the byte ranges in
 /// `matches` along with the text.
 pub fn display_text(text: &str, matches: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
@@ -317,6 +323,14 @@ pub fn outside_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widths_count_tabs_to_the_next_stop() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("a\tb"), TAB_WIDTH + 1);
+        assert_eq!(display_width("perché"), 6);
+        assert_eq!(display_width(&display_text("x\ty\tz", &[]).0), display_width("x\ty\tz"));
+    }
 
     #[test]
     fn syntax_colours_follow_the_display_text() {

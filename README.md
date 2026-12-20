@@ -347,6 +347,9 @@ same way, or with Esc / `q`. The file is read-only there.
   one, `c` clears them all.
 - `j` / `k`, arrows, Ctrl+D / Ctrl+U, PgUp / PgDn, `g` / `G` move; `n` / `N`
   jump between matches (skipping `-C` context lines).
+- Scrollbars as in the editor: the one at the right for the lines shown,
+  and one along the bottom when lines are too long to fit (or Shift + the
+  mouse wheel, or a sideways swipe on a touchpad).
 - Enter, `o` or a double-click opens the line in the editor. The greps are
   kept: Analyze mode comes back to them, run again on the current text.
 - `y` copies the line, `Y` every line shown.

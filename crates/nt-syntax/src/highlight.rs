@@ -21,6 +21,10 @@ use crate::languages::{Grammar, LANGUAGES, LanguageSpec, by_name};
 /// responsive (highlighting re-reads the whole file).
 pub const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
+/// The same for logs, which are highlighted line by line with a few
+/// patterns, much faster than parsing: big logs are what they're read in.
+pub const MAX_LOG_HIGHLIGHT_BYTES: usize = 64 * 1024 * 1024;
+
 /// The kinds of syntax the UI colours differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HighlightKind {
@@ -158,11 +162,14 @@ impl SyntaxSet {
     /// Highlights `source` as `language`. Returns no spans if the file is
     /// too large or the language can't be set up.
     pub fn highlight(&self, language: &LanguageSpec, source: &str) -> Vec<HighlightSpan> {
+        if let Grammar::Log = language.grammar {
+            if source.len() > MAX_LOG_HIGHLIGHT_BYTES {
+                return Vec::new();
+            }
+            return crate::log::highlight(source);
+        }
         if source.len() > MAX_HIGHLIGHT_BYTES {
             return Vec::new();
-        }
-        if let Grammar::Log = language.grammar {
-            return crate::log::highlight(source);
         }
         let Some(config) = self.config(language) else {
             return Vec::new();
@@ -294,6 +301,19 @@ mod tests {
             .iter()
             .find(|span| span.range.start <= start && start < span.range.end)
             .map(|span| span.kind)
+    }
+
+    #[test]
+    fn big_logs_are_highlighted_but_not_big_code() {
+        let set = SyntaxSet::new();
+        let line = "Dec 18 02:31:37.199116 box unit[1]: request failed\n";
+        let log = line.repeat(MAX_HIGHLIGHT_BYTES / line.len() + 1);
+        let spans = set.highlight(by_name("log").unwrap(), &log);
+        assert_eq!(kind_of(&spans, &log, "request"), Some(HighlightKind::LogError));
+        let code = "fn a() {}\n".repeat(MAX_HIGHLIGHT_BYTES / 10 + 1);
+        assert!(set.highlight(by_name("rust").unwrap(), &code).is_empty());
+        let huge = " ".repeat(MAX_LOG_HIGHLIGHT_BYTES + 1);
+        assert!(set.highlight(by_name("log").unwrap(), &huge).is_empty());
     }
 
     #[test]
