@@ -346,17 +346,33 @@ impl Editor {
     /// Ctrl+F: starts typing a search on the status line (prefilled with
     /// the selection, if it's on one line). Enter jumps to the match.
     pub fn start_find(&mut self) {
-        let selected = self
-            .selection()
-            .filter(|selection| selection.start.line == selection.end.line)
-            .and_then(|_| self.selection_range())
-            .map(|range| self.buffer.slice(range.start, range.end));
+        // With text selected, that's what is looked for: it's typed in the
+        // find line (Enter: the next one) and is the search for F3 / n.
+        let selected = self.selected_search_text();
+        if let Some(text) = &selected {
+            self.last_search = Some(text.clone());
+        }
         self.reset_pending();
         if self.keymap == Keymap::Vim {
             self.mode = Mode::Normal;
         }
         self.command_line = selected.unwrap_or_default();
         self.mode = Mode::CommandLine(CommandKind::Search);
+    }
+
+    /// The selected text, if it's on one line (and not whole lines): what
+    /// Ctrl+F or a project search looks for. Works in both keymaps.
+    pub fn selected_search_text(&self) -> Option<String> {
+        let selection = self.selection()?;
+        if selection.linewise || selection.start.line != selection.end.line {
+            return None;
+        }
+        let start = selection.start.to_index(&self.buffer);
+        // `end` is inclusive.
+        let end = (selection.end.to_index(&self.buffer) + 1).min(self.buffer.len_chars());
+        let text = self.buffer.slice(start, end);
+        let text = text.trim_end_matches(['\n', '\r']);
+        (!text.trim().is_empty()).then(|| text.to_string())
     }
 
     /// Ctrl+G: starts typing a line number on the status line.
@@ -592,6 +608,35 @@ mod tests {
         assert_eq!(e.copy_selection().as_deref(), Some("value"));
         e.mouse_down(Position::new(0, 6), 3, false);
         assert_eq!(e.copy_selection().as_deref(), Some("let value = 1;\n"));
+    }
+
+    #[test]
+    fn find_starts_with_the_selection_in_both_keymaps() {
+        // VS Code: select "value" with Shift+arrows.
+        let mut e = editor("let value = 1;\nvalue", Keymap::VsCode);
+        e.set_cursor(Position::new(0, 4));
+        for _ in 0..5 {
+            e.handle_key(crate::KeyPress::plain(crate::Key::Right).shifted());
+        }
+        assert_eq!(e.selected_search_text().as_deref(), Some("value"));
+        e.start_find();
+        assert_eq!(e.command_line().map(|(_, text)| text.to_string()).as_deref(), Some("value"));
+        // Enter goes to the next one (on the second line).
+        e.handle_key(crate::KeyPress::plain(crate::Key::Enter));
+        assert_eq!(e.cursor().line, 1);
+
+        // Vim: Visual mode `v` then `e` selects "value".
+        let mut e = editor("let value = 1;\nvalue", Keymap::Vim);
+        e.set_cursor(Position::new(0, 4));
+        for key in ['v', 'e'] {
+            e.handle_key(crate::KeyPress::plain(crate::Key::Char(key)));
+        }
+        assert_eq!(e.selected_search_text().as_deref(), Some("value"));
+        // Several lines or none: nothing.
+        let mut e = editor("a\nb", Keymap::Vim);
+        assert_eq!(e.selected_search_text(), None);
+        e.handle_key(crate::KeyPress::plain(crate::Key::Char('V')));
+        assert_eq!(e.selected_search_text(), None);
     }
 
     #[test]

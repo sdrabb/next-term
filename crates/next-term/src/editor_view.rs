@@ -46,7 +46,7 @@ use nt_editor::{
 use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 
 use crate::actions::{
-    Copy, CopyFilePath, Cut, ToggleAnalyze, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
+    Copy, CopyFilePath, CopyRemoteLink, Cut, OpenOnRemote, ToggleAnalyze, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
     Save, SelectAll, SelectLine, ToggleComment, ToggleDiff, ToggleKeymap, ToggleLineNumbers,
     ToggleWhitespace, Undo,
 };
@@ -299,6 +299,12 @@ impl EditorView {
         self.refresh_background_work(cx);
         cx.emit(EditorViewEvent::TitleChanged);
         cx.notify();
+    }
+
+    /// The selected text, if on one line: what a project search starts
+    /// with (Ctrl+Shift+F).
+    pub fn selected_search_text(&self) -> Option<String> {
+        self.editor.as_ref()?.selected_search_text()
     }
 
     /// The file shown.
@@ -755,6 +761,62 @@ impl EditorView {
         let path = self.path().display().to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
         self.set_message(format!("Copied {path}"), cx);
+    }
+
+    fn open_on_remote(&mut self, _: &OpenOnRemote, _: &mut Window, cx: &mut Context<Self>) {
+        self.remote_link(true, cx);
+    }
+
+    fn copy_remote_link(&mut self, _: &CopyRemoteLink, _: &mut Window, cx: &mut Context<Self>) {
+        self.remote_link(false, cx);
+    }
+
+    /// The selected lines (or the cursor's) on the repository's website:
+    /// opens them in the browser (`open`), or copies the link.
+    fn remote_link(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else { return };
+        let (first, last) = match editor.selection() {
+            Some(selection) => (selection.start.line + 1, selection.end.line + 1),
+            None => (editor.cursor().line + 1, editor.cursor().line + 1),
+        };
+        // Lines changed since the last commit aren't on the website yet.
+        let changed = !self.line_changes.is_empty() || editor.buffer().is_modified();
+        let path = self.path.clone();
+        let work = cx.background_executor().spawn(async move {
+            let folder = path.parent().unwrap_or(&path);
+            let repo = nt_git::Repository::discover(folder)
+                .ok_or_else(|| anyhow::anyhow!("not in a git repository"))?;
+            let relative = path
+                .strip_prefix(repo.root())
+                .map_err(|_| anyhow::anyhow!("outside the repository"))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            repo.web_link(&relative, first, last)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |view, cx| {
+                let link = match result {
+                    Ok(link) => link,
+                    Err(error) => return view.set_message(format!("No web link: {error:#}"), cx),
+                };
+                let mut note = String::new();
+                if !link.pinned {
+                    note.push_str(" (not pushed: the link is to the branch)");
+                }
+                if changed {
+                    note.push_str(" (uncommitted changes: lines may differ)");
+                }
+                if open {
+                    open_in_browser(&link.url);
+                    view.set_message(format!("Opened {}{note}", link.url), cx);
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(link.url.clone()));
+                    view.set_message(format!("Copied {}{note}", link.url), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Copy: the selection (VS Code: the line, if nothing is selected).
@@ -1633,6 +1695,22 @@ impl EditorView {
     }
 }
 
+/// Opens `url` in the default browser.
+fn open_in_browser(url: &str) {
+    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    match std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        // Waited for on the side, so it doesn't linger as a zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(error) => log::warn!("could not open the browser: {error}"),
+    }
+}
+
 /// How often the file's git version is read again.
 const GIT_BASE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -1678,6 +1756,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::toggle_whitespace))
             .on_action(cx.listener(Self::toggle_line_numbers))
             .on_action(cx.listener(Self::copy_file_path))
+            .on_action(cx.listener(Self::open_on_remote))
+            .on_action(cx.listener(Self::copy_remote_link))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))

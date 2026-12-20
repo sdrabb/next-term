@@ -405,10 +405,16 @@ impl Picker {
         picker
     }
 
-    /// Search in every file of the project in `root`.
-    pub fn search(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    /// Search in every file of the project in `root`, starting with
+    /// `query` if given (the selected text) already searched.
+    pub fn search(root: PathBuf, query: Option<String>, cx: &mut Context<Self>) -> Self {
         let mut picker = Self::empty(PickerKind::Search, cx);
         picker.root = root;
+        if let Some(query) = query {
+            // Selected text is looked for as written (no regex).
+            picker.query = regex_escape_simple(&query);
+            picker.refresh(cx);
+        }
         picker
     }
 
@@ -825,5 +831,35 @@ fn home_relative(path: &std::path::Path, home: Option<&std::path::Path>) -> Stri
     match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(relative) => format!("~/{}", relative.display()),
         None => path.display().to_string(),
+    }
+}
+
+/// `text` with regular expression characters escaped, so the search finds
+/// it as written (the query is a regex).
+fn regex_escape_simple(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod selection_search_tests {
+    use super::*;
+
+    #[test]
+    fn selected_text_is_found_as_written() {
+        for text in ["a.b(c)", "x+y*[z]", "fn main() {", "#[derive", "a-b ~c &d"] {
+            let regex = build_query(&regex_escape_simple(text)).unwrap();
+            assert!(regex.is_match(&format!("before {text} after")), "{text}");
+            assert!(!regex.is_match("something else"), "{text}");
+        }
+        // "." is not "any char".
+        let regex = build_query(&regex_escape_simple("a.b")).unwrap();
+        assert!(!regex.is_match("axb"));
     }
 }

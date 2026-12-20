@@ -20,11 +20,12 @@
 use gpui::{Action, Keystroke};
 
 use crate::actions::{
-    BalanceSplits, ClosePane, CloseProjectFiles, CommandPalette, CopyFilePath, FindFile,
+    BalanceSplits, ClosePane, CloseProjectFiles, CommandPalette, CopyFilePath, CopyRemoteLink,
+    FindFile, OpenOnRemote,
     FindFolder, FocusDown, FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3,
     FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
-    ProjectTree, Quit, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
+    ProjectTree, Quit, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
     ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
@@ -158,6 +159,8 @@ pub const BINDINGS: &[Binding] = &[
     bind("ft", "file tree", || Box::new(ToggleFileTree)),
     bind("gd", "diff against HEAD", || Box::new(ToggleDiff)),
     bind("gl", "history (log, all branches)", || Box::new(ShowHistory)),
+    bind("go", "open the lines on the website", || Box::new(OpenOnRemote)),
+    bind("gy", "copy the lines' web link", || Box::new(CopyRemoteLink)),
     bind("gf", "history of this file", || Box::new(FileHistory)),
     bind("gs", "changes: review, stage, commit", || {
         Box::new(ShowChanges)
@@ -189,6 +192,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("tn", "line numbers", || Box::new(ToggleLineNumbers)),
     bind("tv", "VS Code / Vim keys", || Box::new(ToggleKeymap)),
     bind("ta", "analyze mode (grep the file)", || Box::new(ToggleAnalyze)),
+    bind("tt", "TODO: tasks and code TODOs", || Box::new(ShowTodo)),
     bind("ln", "next tab", || Box::new(NextTab)),
     bind("lp", "previous tab", || Box::new(PreviousTab)),
     bind("lc", "new tab", || Box::new(NewTab)),

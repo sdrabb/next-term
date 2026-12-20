@@ -25,6 +25,7 @@ pub mod diff;
 pub mod log;
 pub mod ops;
 pub mod status;
+pub mod web_link;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ pub use log::{
 };
 pub use ops::ResetMode;
 pub use status::{ChangeKind, FileEntry, Status};
+pub use web_link::WebLink;
 
 /// A git working tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -530,6 +532,27 @@ mod tests {
         let remote_log = git(remote.path(), &["log", "--format=%s", "-1"]);
         assert_eq!(String::from_utf8_lossy(&remote_log.stdout).trim(), "rewritten");
         assert!(!Repository::is_rejected_push("! [rejected] main -> main (stale info)"));
+    }
+
+    #[test]
+    fn web_links_pin_pushed_commits() {
+        let Some((folder, repo)) = repository("one\n") else { return };
+        let git = |args: &[&str]| {
+            Command::new("git").arg("-C").arg(folder.path()).args(args).output().unwrap()
+        };
+        assert!(repo.web_link("file.txt", 1, 1).is_err(), "no remote yet");
+        git(&["remote", "add", "origin", "git@github.com:me/proj.git"]);
+        // Not pushed: the branch's name, not pinned.
+        let branch = repo.branch();
+        let link = repo.web_link("file.txt", 1, 1).unwrap();
+        assert!(!link.pinned);
+        assert_eq!(link.url, format!("https://github.com/me/proj/blob/{branch}/file.txt#L1"));
+        // "Pushed" (a remote branch has the commit): the commit, pinned.
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let commit = repo.git(&["rev-parse", "HEAD"]).unwrap();
+        let link = repo.web_link("file.txt", 1, 1).unwrap();
+        assert!(link.pinned);
+        assert!(link.url.contains(commit.trim()), "{}", link.url);
     }
 
     /// Twenty numbered lines.

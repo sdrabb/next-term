@@ -154,6 +154,11 @@ pub struct ChangesView {
     diff_scroll: UniformListScrollHandle,
     /// The refresh in progress, if any.
     refresh_task: Option<Task<()>>,
+    /// Repositories to switch to (where you are, the project, other open
+    /// terminals and files, recent projects), and whether their menu is
+    /// open.
+    candidates: Vec<PathBuf>,
+    repo_menu: bool,
     /// A git command in progress, if any.
     git_task: Option<Task<()>>,
     _poll: Task<()>,
@@ -211,6 +216,8 @@ impl ChangesView {
             focus_handle: cx.focus_handle(),
             diff_scroll: UniformListScrollHandle::new(),
             refresh_task: None,
+            candidates: Vec::new(),
+            repo_menu: false,
             git_task: None,
             _poll: Self::poll(cx),
             _commit_box_subscription: subscription,
@@ -223,8 +230,22 @@ impl ChangesView {
             self.folder = folder.to_path_buf();
             self.selection = None;
             self.shown = None;
+            // Forget the other repository at once (its files must not show
+            // under this one's name), and drop a read of it still running:
+            // its result would otherwise land after this one is asked for.
+            self.repo = None;
+            self.status = Status::default();
+            self.ahead_behind = None;
+            self.branch.clear();
+            self.message = None;
+            self.refresh_task = None;
             self.refresh(cx);
         }
+    }
+
+    /// The repositories the header's menu offers to switch to.
+    pub fn set_candidates(&mut self, candidates: Vec<PathBuf>) {
+        self.candidates = candidates;
     }
 
     /// Shows or hides the view; showing it refreshes it.
@@ -260,8 +281,9 @@ impl ChangesView {
             return;
         }
         let folder = self.folder.clone();
+        let read_folder = folder.clone();
         let work = cx.background_executor().spawn(async move {
-            let repo = Repository::discover(&folder)?;
+            let repo = Repository::discover(&read_folder)?;
             let status = repo.status();
             let branch = repo.branch();
             let ahead_behind = repo.ahead_behind();
@@ -271,6 +293,11 @@ impl ChangesView {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.refresh_task = None;
+                if this.folder != folder {
+                    // Read for a folder shown before: read the new one.
+                    this.refresh(cx);
+                    return;
+                }
                 match result {
                     None => {
                         this.repo = None;
@@ -874,6 +901,12 @@ impl ChangesView {
                 .as_deref()
                 .unwrap_or(keystroke.key.as_str())
         };
+        // Escape closes the repository menu first.
+        if self.repo_menu && key == "escape" {
+            self.repo_menu = false;
+            cx.stop_propagation();
+            return cx.notify();
+        }
         // A question waits for an answer: y or Enter is yes, anything else no.
         if self.question.is_some() {
             self.answer(matches!(key, "y" | "enter"), cx);
@@ -887,6 +920,7 @@ impl ChangesView {
         match (self.focus, key) {
             // Anywhere in the lists and diff.
             (_, "r") | (_, "f5") => self.refresh(cx),
+            (_, "R") => self.repo_menu = !self.repo_menu,
             (_, "c") => window.focus(&self.commit_box.focus_handle(cx), cx),
             (_, "o") | (_, "e") => self.open_selected(cx),
             (_, "S") => self.all_files(true, cx),

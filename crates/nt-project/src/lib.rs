@@ -18,6 +18,7 @@ pub mod path_filter;
 pub mod git_status;
 pub mod root;
 pub mod search;
+pub mod todo;
 
 pub use file_tree::{Entry, EntryKind, FileTree};
 pub use files::list_files;

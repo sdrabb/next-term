@@ -46,6 +46,7 @@ mod appearance;
 mod changes;
 mod history;
 mod menus;
+mod todo;
 mod project;
 mod session;
 
@@ -78,6 +79,7 @@ use crate::actions::{
 };
 use crate::changes::ChangesView;
 use crate::history::HistoryView;
+use crate::todo_view::TodoView;
 use crate::chrome;
 use crate::context_menu::ContextMenu;
 use crate::editor_view::{EditorView, EditorViewEvent};
@@ -172,6 +174,9 @@ pub struct Workspace {
     system_monitor: Entity<SystemMonitor>,
     /// Files used, most recent first (for `SPC TAB`, the previous file).
     file_history: Vec<PathBuf>,
+    /// The file last shown selected in the file tree (it follows the
+    /// Code view's focused file, as VS Code's explorer does).
+    tree_synced: Option<PathBuf>,
     /// The most recent error to show, e.g. a terminal that failed to start.
     error: Option<String>,
     /// Keeps our subscription to the file tree's events alive.
@@ -215,6 +220,11 @@ pub struct Workspace {
     /// The History view (commits, like gitk), and whether it's shown.
     history: Entity<HistoryView>,
     showing_history: bool,
+    /// The TODO view (tasks of TODO.md and code TODOs), and whether it's
+    /// shown in place of the panes.
+    todo: Entity<TodoView>,
+    showing_todo: bool,
+    _todo_subscription: Subscription,
     _history_subscription: Subscription,
 }
 
@@ -237,6 +247,8 @@ impl Workspace {
         let history =
             cx.new(|cx| HistoryView::new(&project_root, FontSettings::from_config(config), cx));
         let history_subscription = cx.subscribe_in(&history, window, Self::on_history_event);
+        let todo = cx.new(|cx| TodoView::new(&nt_project::project_root_of(&project_root), cx));
+        let todo_subscription = cx.subscribe_in(&todo, window, Self::on_todo_event);
 
         // Sees every keystroke before key bindings do, for the leader.
         let this = cx.entity().downgrade();
@@ -260,6 +272,7 @@ impl Workspace {
             sidebar_width: SIDEBAR_WIDTH,
             system_monitor: cx.new(SystemMonitor::new),
             file_history: Vec::new(),
+            tree_synced: None,
             syntax: Arc::new(SyntaxSet::new()),
             picker: None,
             leader: None,
@@ -280,6 +293,9 @@ impl Workspace {
             _changes_subscription: changes_subscription,
             history,
             showing_history: false,
+            todo,
+            showing_todo: false,
+            _todo_subscription: todo_subscription,
             _history_subscription: history_subscription,
             keymap: Keymap::parse(&config.editor.keymap).unwrap_or(Keymap::VsCode),
             recent: nt_session::Recent::path()
@@ -438,6 +454,31 @@ impl Workspace {
     }
 
     /// If pane `id` is an editor, puts its file first in the history.
+    /// Selects the Code view's focused file in the file tree (expanding
+    /// its folders and scrolling to it), when it changed: opening a file,
+    /// switching tabs or panes, `SPC TAB`... The tree doesn't take the
+    /// focus. Files outside the tree's project (or ignored) are skipped.
+    fn sync_tree_with_file(&mut self, cx: &mut Context<Self>) {
+        if self.views.active_kind() != ViewKind::Code || self.in_full_view() {
+            return;
+        }
+        let path = self
+            .views
+            .tabs(ViewKind::Code)
+            .map(|tabs| tabs.active().focused())
+            .and_then(|id| self.editor(id))
+            .map(|view| view.read(cx).path().to_path_buf());
+        if path == self.tree_synced {
+            return;
+        }
+        self.tree_synced = path.clone();
+        if let Some(path) = path {
+            self.file_tree.update(cx, |tree, cx| {
+                tree.reveal(&path, cx);
+            });
+        }
+    }
+
     fn note_file_used(&mut self, id: PaneId, cx: &App) {
         let Some(PaneView::Editor(view)) = self.panes.get(&id).map(|pane| &pane.view) else {
             return;
@@ -652,6 +693,12 @@ impl Workspace {
 
     // ----- Focus and closing -----------------------------------------------------------
 
+    /// Whether a view filling the window is shown (Changes, History, TODO)
+    /// instead of the Terminals or Code view.
+    fn in_full_view(&self) -> bool {
+        self.showing_changes || self.showing_history || self.showing_todo
+    }
+
     /// Gives keyboard focus to the shown view's focused pane, and updates
     /// the window title to match it. If the view has no panes: in the Code
     /// view the file tree gets focus; the Terminals view shows a hint.
@@ -662,6 +709,10 @@ impl Workspace {
         }
         if self.showing_history {
             window.focus(&self.history.focus_handle(cx), cx);
+            return cx.notify();
+        }
+        if self.showing_todo {
+            window.focus(&self.todo.focus_handle(cx), cx);
             return cx.notify();
         }
         if let Some(id) = self.views.focused_pane() {
@@ -686,7 +737,7 @@ impl Workspace {
     /// so switching to it always lands somewhere you can type. Going from
     /// Terminals to Code opens the file tree where the terminal is.
     fn show_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.showing_changes || self.showing_history {
+        if self.in_full_view() {
             self.hide_changes(window, cx);
         }
         let previous = self.views.active_kind();
@@ -978,7 +1029,17 @@ impl Workspace {
     /// `SPC /`: search text in every project file.
     fn search_project(&mut self, _: &SearchProject, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.project_root.clone();
-        let picker = cx.new(|cx| Picker::search(root, cx));
+        // Text selected in the focused editor is what's looked for.
+        let selected = self
+            .views
+            .active_tabs()
+            .map(|tabs| tabs.active().focused())
+            .and_then(|id| self.panes.get(&id))
+            .and_then(|pane| match &pane.view {
+                PaneView::Editor(view) => view.read(cx).selected_search_text(),
+                PaneView::Terminal(_) => None,
+            });
+        let picker = cx.new(|cx| Picker::search(root, selected, cx));
         self.show_picker_entity(picker, window, cx);
     }
 
@@ -1164,7 +1225,7 @@ impl Workspace {
     /// Ctrl+Shift+Space: switches between the Terminals and Code views.
     fn switch_view(&mut self, _: &SwitchView, window: &mut Window, cx: &mut Context<Self>) {
         // From the Changes or History view: back to where you were.
-        if self.showing_changes || self.showing_history {
+        if self.in_full_view() {
             return self.hide_changes(window, cx);
         }
         self.show_view(self.views.active_kind().other(), window, cx);
@@ -1388,8 +1449,7 @@ impl Workspace {
 
         for kind in ViewKind::ALL {
             let is_shown = kind == self.views.active_kind()
-                && !self.showing_changes
-                && !self.showing_history;
+                && !self.in_full_view();
             bar = bar.child(
                 div()
                     .id(kind.label())
@@ -1454,10 +1514,41 @@ impl Workspace {
                     }
                 })),
         );
+        // The TODO view, with how many are overdue (in red).
+        let overdue = self.todo.read(cx).overdue_count();
+        bar = bar.child(
+            div()
+                .id("todo-view")
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_3()
+                .when(self.showing_todo, |pill| {
+                    pill.bg(chrome::view_active())
+                        .text_color(chrome::text_on_accent())
+                })
+                .child("TODO")
+                .when(overdue > 0, |pill| {
+                    pill.child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(crate::syntax_theme::removed())
+                            .text_color(chrome::text_on_accent())
+                            .child(format!("{overdue} overdue")),
+                    )
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.showing_todo {
+                        this.hide_changes(window, cx);
+                    } else {
+                        this.show_todo(window, cx);
+                    }
+                })),
+        );
 
         if self.views.active_kind() == ViewKind::Code
-            && !self.showing_changes
-            && !self.showing_history
+            && !self.in_full_view()
         {
             let tree_shown = self.file_tree_visible || self.views.active_tabs().is_none();
             bar = bar.child(render_divider(Axis::Horizontal)).child(
@@ -1578,6 +1669,8 @@ impl Workspace {
                             format!("F9 or q → {}", self.views.active_kind().label())
                         } else if self.showing_history {
                             format!("F10 or q → {}", self.views.active_kind().label())
+                        } else if self.showing_todo {
+                            format!("F12 or q → {}", self.views.active_kind().label())
                         } else {
                             format!(
                                 "Ctrl+Shift+Space → {}",
@@ -1886,10 +1979,24 @@ fn render_leader_hints(label: &str, sequence: &str) -> AnyElement {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_tree_with_file(cx);
         // Top to bottom: the view bar, then the shown view. The Code view
         // has the file tree on its left.
+        // In VS Code mode, while the Code view is shown, its shortcuts
+        // (Ctrl+P, Ctrl+Shift+P, ...) work wherever the focus is in it:
+        // with no file open, in the file tree, ... (see actions.rs).
+        let mut context = gpui::KeyContext::default();
+        context.add("Workspace");
+        if self.keymap == Keymap::VsCode {
+            context.add("vscode");
+        }
+        if self.views.active_kind() == ViewKind::Code
+            && !self.in_full_view()
+        {
+            context.add("code_view");
+        }
         let root = div()
-            .key_context("Workspace")
+            .key_context(context)
             .flex()
             .flex_col()
             .size_full()
@@ -1925,6 +2032,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_keymap))
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::toggle_history))
+            .on_action(cx.listener(Self::toggle_todo))
             .on_action(cx.listener(Self::file_history))
             .on_action(cx.listener(Self::reveal_in_tree_action))
             .on_action(cx.listener(Self::switch_project))
@@ -1965,6 +2073,10 @@ impl Render for Workspace {
         }
         if self.showing_history {
             body = body.child(div().size_full().child(self.history.clone()));
+            return self.render_overlays(root.relative().child(body), cx);
+        }
+        if self.showing_todo {
+            body = body.child(div().size_full().child(self.todo.clone()));
             return self.render_overlays(root.relative().child(body), cx);
         }
         let tabs = self.views.active_tabs();

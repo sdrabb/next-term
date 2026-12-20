@@ -124,6 +124,42 @@ the change, as in VS Code: what the lines were (red) and are now
 (opens Changes), ↑ / ↓ for the previous / next change, and × or Escape
 to close.
 
+**TODO view** (F12, Alt+4 / Cmd+4, `SPC t t`, or "TODO" in the bar; the
+bar shows how many are overdue, in red). Two tabs, Tab switches:
+
+- **Tasks**: the project's `TODO.md` (created on the first task; commit it
+  to share the list), by due date: Overdue, Today, This week, Later, No
+  date, Done. `a` adds a task: write `due:fri`, `due:tomorrow`,
+  `due:+3d`, `due:2w` or `due:2026-12-20` in it for a date, `#tags` for
+  tags. `x` (or Space, or a click on its box) marks it done (with the
+  date), `e` edits it, `d` deletes it (asks first), Enter opens
+  `TODO.md` at that line. It's plain Markdown, so editing it by hand
+  works too:
+
+  ```text
+  - [ ] flash the new image  due:2026-12-19  #yocto
+  - [x] answer the review    done:2026-12-16
+  ```
+
+- **In the code**: every `TODO`, `FIXME`, `HACK`, `XXX` and `BUG` comment,
+  with who wrote it and how long ago (git blame), oldest first; a date
+  in the comment (`TODO(2026-12-20): …` or `… due:fri`) makes it due like
+  a task. `m` shows only yours, Enter opens the line.
+
+In both, `/` filters, `h` hides done tasks, `r` re-reads, `q` or Escape
+leaves.
+
+**Open the lines on the website:** select some lines (or just put the
+cursor on one) and choose **Open on the website** in the right-click menu
+(`SPC g o`, or "open the lines on the website" in Ctrl+Shift+P): the
+browser shows them highlighted on GitHub, GitLab, Bitbucket, Azure DevOps
+or Gitea / Codeberg, from the `origin` remote (SSH aliases such as
+`github.com-work` included). **Copy web link to the lines** (`SPC g y`)
+copies the link instead, to send to someone. The link is to the commit
+you're on (a permalink) when it's pushed, else to the branch; the status
+line says so, and warns when the file has uncommitted changes (the
+website's lines may differ).
+
 **Search in the project** (`SPC /`, Ctrl+Shift+F) has **files to
 include** and **files to exclude** lines, as in VS Code: Tab moves
 between the query and them. Comma-separated: a name matches anywhere
@@ -212,7 +248,11 @@ Changes view; F9 or `q` goes back.
 
 - It shows the repository of where you are: from the Terminals view, the
   focused terminal's folder (after a `cd`); from the Code view, the
-  focused file's (or the file tree's project).
+  focused file's. If that isn't in a git repository (a terminal in your
+  home folder), it's the file tree's project. The header names the
+  repository (hover: its full path); click it, or press `R`, to switch to
+  another one you have open (other terminals' and files' repositories,
+  recent projects). History picks its repository the same way.
 - Left: the **Unstaged** files (including new ones) and the **Staged**
   ones. Right: the diff of the selected file. The header shows the branch
   and how many commits are to push (↑) and to pull (↓). Drag the edge
@@ -449,7 +489,10 @@ Terminator's defaults, on macOS and Linux alike.
 **File tree** (Ctrl+Shift+B, Cmd+B on macOS, Ctrl+B in VS Code mode, or the
 "Files" button at the top: show it, again: hide it):
 `j`/`k` or arrows move, `l`/`h` expand/collapse, Enter opens, Escape returns
-to the panes.
+to the panes. As in VS Code, the tree follows the file you're on: opening a
+file, switching tabs or panes selects it there, expanding its folders and
+scrolling to it (files outside the tree's project, or ignored, are left
+alone).
 
 **Editor** (opens when you pick a file in the tree). Two ways of editing,
 switched with `SPC t v`, a click on the mode at the bottom left, the
@@ -480,9 +523,14 @@ right-click menu, or `keymap = "vim"` in the settings:
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z (Ctrl+Y on Linux) |
 | Lines | Alt+↑/↓ move, Shift+Alt+↑/↓ copy, Ctrl+Shift+K delete, Ctrl+Enter new line below, Tab / Shift+Tab indent |
 | Comment | Ctrl+/ |
-| Find | Ctrl+F, then Enter; F3 / Shift+F3 next / previous (Cmd+G on macOS) |
+| Find | Ctrl+F, then Enter; F3 / Shift+F3 next / previous (Cmd+G on macOS). With text selected, Ctrl+F looks for it (Enter or F3: the next one) and Ctrl+Shift+F searches the project for it |
 | Go to line | Ctrl+G |
 | Files | Ctrl+P find file, Ctrl+Shift+F search the project, Ctrl+Shift+P all commands, Ctrl+B file tree, Ctrl+W close, Ctrl+S save |
+
+Ctrl+P, Ctrl+Shift+P, Ctrl+Shift+F, Ctrl+B, Ctrl+O and Ctrl+Shift+G work
+anywhere in the Code view in VS Code mode: also with no file open, in the
+file tree, or in a terminal opened there (as VS Code's terminal lets them
+through). The Terminals view's terminals keep them for the shell.
 
 The mouse works in both: click to place the cursor, drag to select (in
 Vim, that's Visual mode), double-click a word, triple-click a line,

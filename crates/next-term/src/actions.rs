@@ -17,6 +17,10 @@
 //!   shortcuts (Cmd on macOS, Ctrl on Linux). There, some window-wide keys
 //!   (Alt+arrows, Ctrl+Shift+arrows) are switched off with `NoAction`, so
 //!   the editor gets them as in VS Code (move lines, select by word).
+//! - `"Workspace && vscode && code_view"`: VS Code's window-level
+//!   shortcuts (Ctrl+P, Ctrl+Shift+P, Ctrl+Shift+F, Ctrl+B, Ctrl+O,
+//!   Ctrl+Shift+G) anywhere in the Code view in VS Code mode, even with no
+//!   file open or the file tree focused.
 //!
 //! The shortcuts follow Terminator's defaults on both macOS and Linux, so
 //! muscle memory carries over. Ctrl+Shift+<letter> combinations are safe
@@ -89,6 +93,7 @@ actions!(
         ShowChanges,  // the Changes view: review, stage, commit (F9, SPC g s)
         ShowHistory,  // the History view: commits, like gitk (F10, SPC g l)
         FileHistory,  // the History view of the focused file (SPC g f)
+        ShowTodo,     // the TODO view: tasks and code TODOs (F12, SPC t t)
         OpenMenu,     // the "Open" menu of the bar (Ctrl+Alt+O)
         OpenFile,     // open any file with the system's file chooser (SPC f o)
         OpenFolder,   // open any folder as the project (SPC p o)
@@ -119,6 +124,10 @@ actions!(
         ToggleWhitespace,
         ToggleLineNumbers,
         CopyFilePath,
+        // The selected lines on the repository's website (GitHub, GitLab,
+        // Azure DevOps...): open them in the browser, or copy the link.
+        OpenOnRemote,
+        CopyRemoteLink,
         // VS Code-style editing commands (also in the right-click menu).
         Cut,
         Undo,
@@ -210,6 +219,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-`", SwitchView, workspace),
         // The Changes view (git review, stage, commit), like git-cola.
         KeyBinding::new("f9", ShowChanges, workspace),
+        KeyBinding::new("f12", ShowTodo, workspace),
         KeyBinding::new("f10", ShowHistory, workspace),
         // Opening a file or a folder (the "Open" menu of the bar). Plain
         // Ctrl+O belongs to the shell, so the window-wide key adds Alt.
@@ -250,6 +260,7 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("alt-1", ShowTerminals, workspace),
             KeyBinding::new("alt-2", ShowCode, workspace),
             KeyBinding::new("alt-3", ShowChanges, workspace),
+            KeyBinding::new("alt-4", ShowTodo, workspace),
         ]);
     }
 
@@ -269,6 +280,7 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("cmd-1", ShowTerminals, workspace),
             KeyBinding::new("cmd-2", ShowCode, workspace),
             KeyBinding::new("cmd-3", ShowChanges, workspace),
+            KeyBinding::new("cmd-4", ShowTodo, workspace),
             KeyBinding::new("cmd-o", OpenMenu, workspace),
             KeyBinding::new("cmd-v", Paste, text_area),
             KeyBinding::new("cmd-c", Copy, text_area),
@@ -336,6 +348,18 @@ fn bind_vscode_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-up", NoAction {}, vscode),
         KeyBinding::new("ctrl-shift-down", NoAction {}, vscode),
     ];
+    // The window-level ones also work anywhere in the Code view, not only
+    // in an editor: with no file open, in the file tree, in a terminal
+    // there (as in VS Code, where the terminal lets them through).
+    let code_view = Some("Workspace && vscode && code_view");
+    bindings.extend([
+        KeyBinding::new(primary!("b"), ToggleFileTree, code_view),
+        KeyBinding::new(primary!("p"), FindFile, code_view),
+        KeyBinding::new(primary!("o"), OpenFile, code_view),
+        KeyBinding::new(primary!("shift-p"), CommandPalette, code_view),
+        KeyBinding::new(primary!("shift-f"), SearchProject, code_view),
+        KeyBinding::new(primary!("shift-g"), ShowChanges, code_view),
+    ]);
     if cfg!(target_os = "macos") {
         bindings.push(KeyBinding::new("cmd-g", FindNext, vscode));
         bindings.push(KeyBinding::new("cmd-shift-g", FindPrevious, vscode));

@@ -4,7 +4,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px,
+    uniform_list,
 };
 use nt_git::{ChangeKind, FileDiff, FileEntry, LineKind};
 
@@ -99,10 +100,23 @@ fn plural(count: usize, word: &str) -> String {
 impl ChangesView {
     /// The line at the top: branch, ahead / behind, remote buttons.
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let title = match &self.repo {
-            Some(_) => format!("Changes on {}", self.branch),
-            None => "Changes".to_string(),
+        // Which repository: its folder's name (click: switch), and branch.
+        let repo_name = |path: &std::path::Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
         };
+        let shown_folder = self.repo.as_ref().map(|repo| repo.root().to_path_buf());
+        let repo_label = match &shown_folder {
+            Some(root) => format!("{} ▾", repo_name(root)),
+            None if self.refresh_task.is_some() => "loading… ▾".to_string(),
+            None => format!("{} (no git) ▾", repo_name(&self.folder)),
+        };
+        let title = match &self.repo {
+            Some(_) if !self.branch.is_empty() => format!("on {}", self.branch),
+            _ => String::new(),
+        };
+        let menu = self.repo_menu.then(|| self.render_repo_menu(cx));
         // ↑ commits to push, ↓ commits to pull (as of the last fetch).
         let tracking = match self.ahead_behind {
             Some((ahead, behind)) => format!("↑{ahead} ↓{behind}"),
@@ -122,7 +136,30 @@ impl ChangesView {
             .px_2()
             .bg(chrome::bar_background())
             .text_color(chrome::bar_text())
+            .child(div().text_color(chrome::hint_text()).child("Changes"))
+            .child(
+                div()
+                    .id("changes-repo")
+                    .px_1()
+                    .rounded_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(chrome::divider()))
+                    .child(repo_label)
+                    .tooltip({
+                        let path = shown_folder.clone().unwrap_or_else(|| self.folder.clone());
+                        move |_, cx| {
+                            cx.new(|_| PathTip(path.display().to_string()))
+                                .into()
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.repo_menu = !this.repo_menu;
+                        cx.notify();
+                    })),
+            )
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .children(menu)
             .child(div().text_color(chrome::hint_text()).child(tracking))
             .child(div().flex_1())
             .child(div().text_color(chrome::hint_text()).child(
@@ -143,6 +180,81 @@ impl ChangesView {
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
             .into_any_element()
+    }
+
+    /// The menu of repositories to switch to, under the header's name.
+    fn render_repo_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.repo.as_ref().map(|repo| repo.root().to_path_buf());
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let mut list = div()
+            .id("changes-repo-menu")
+            .flex()
+            .flex_col()
+            .py_1()
+            .min_w(px(360.0))
+            .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
+            .border_1()
+            .border_color(chrome::divider())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.repo_menu = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .px_3()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(chrome::hint_text())
+                    .child("Show the changes of (R):"),
+            );
+        if self.candidates.is_empty() {
+            list = list.child(div().px_3().text_color(chrome::hint_text()).child("No other repositories open"));
+        }
+        for (index, path) in self.candidates.iter().enumerate() {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let shown_path = match &home {
+                Some(home) => match path.strip_prefix(home) {
+                    Ok(rest) => format!("~/{}", rest.display()),
+                    Err(_) => path.display().to_string(),
+                },
+                None => path.display().to_string(),
+            };
+            let is_current = current.as_ref() == Some(path);
+            let target = path.clone();
+            list = list.child(
+                div()
+                    .id(("changes-repo-item", index))
+                    .flex()
+                    .gap_3()
+                    .px_3()
+                    .py(px(2.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(chrome::divider()))
+                    .when(is_current, |item| item.text_color(chrome::accent()))
+                    .child(div().w(px(12.0)).child(if is_current { "●" } else { "" }))
+                    .child(div().font_weight(FontWeight::BOLD).child(name))
+                    .child(div().text_color(chrome::hint_text()).truncate().child(shown_path))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.repo_menu = false;
+                        this.set_folder(&target, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        deferred(
+            anchored()
+                .position(point(px(8.0), chrome::TITLE_BAR_HEIGHT * 2.0))
+                .snap_to_window_with_margin(px(8.0))
+                .child(list),
+        )
+        .with_priority(2)
+        .into_any_element()
     }
 
     /// The question waiting for a yes, with its buttons.
@@ -879,5 +991,23 @@ mod tests {
         assert_eq!(row_at(&diff, 6), None);
         assert_eq!(hunk_row(&diff, 1), Some(3));
         assert_eq!(hunk_row(&diff, 2), None);
+    }
+}
+
+/// The tooltip with the repository's full path.
+pub(super) struct PathTip(pub String);
+
+impl Render for PathTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
+            .border_1()
+            .border_color(chrome::divider())
+            .rounded_sm()
+            .text_xs()
+            .child(format!("{}  (click: show another repository)", self.0))
     }
 }

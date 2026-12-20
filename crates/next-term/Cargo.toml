@@ -24,3 +24,4 @@ gpui_platform.workspace = true
 log.workspace = true
 # CPU, memory and network figures for the bar's system monitor.
 sysinfo = "0.31"
+jiff = "0.2"

@@ -61,11 +61,11 @@ impl Workspace {
             self.changes
                 .update(cx, |changes, cx| changes.set_visible(false, cx));
         }
-        let folder = match &file {
-            Some(file) => file.parent().map(Into::into).unwrap_or_else(|| self.current_folder(cx)),
-            None => self.current_folder(cx),
+        self.leave_todo(cx);
+        let root = match file.as_ref().and_then(|file| file.parent()) {
+            Some(folder) => nt_project::project_root_of(folder),
+            None => self.working_repository(cx),
         };
-        let root = nt_project::project_root_of(&folder);
         self.showing_history = true;
         self.history
             .update(cx, |history, cx| history.show(&root, file.as_deref(), cx));
