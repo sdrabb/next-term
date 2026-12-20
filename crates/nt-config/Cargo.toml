@@ -1,0 +1,13 @@
+# Loads the user's settings file. No UI code here.
+[package]
+name = "nt-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+log.workspace = true
+serde.workspace = true
+toml.workspace = true

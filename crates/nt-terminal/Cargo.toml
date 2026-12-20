@@ -1,0 +1,13 @@
+# Runs a shell in a pseudo-terminal and keeps its screen state.
+# Deliberately UI-agnostic: no gpui dependency, so it can be tested alone.
+[package]
+name = "nt-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+log.workspace = true

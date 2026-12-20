@@ -1,0 +1,16 @@
+# The `next-term` application binary: window, views and input wiring.
+[package]
+name = "next-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nt-config.workspace = true
+nt-terminal.workspace = true
+anyhow.workspace = true
+env_logger.workspace = true
+futures.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+log.workspace = true

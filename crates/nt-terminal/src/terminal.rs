@@ -1,0 +1,468 @@
+//! A running terminal session.
+//!
+//! [`Terminal::spawn`] starts a program in a pseudo-terminal (PTY) and
+//! returns two things:
+//! - the [`Terminal`] handle, used to send input, resize, scroll and take
+//!   [`Snapshot`]s of the screen;
+//! - a [`TerminalEvents`] stream that tells the UI when something changed
+//!   (new output to draw, a new title, a bell, the program exiting).
+//!
+//! ## Threads
+//!
+//! Alacritty's event loop runs on its own background thread. It reads the
+//! program's output, parses escape sequences and updates the shared terminal
+//! state (`Term`, behind a lock). It then calls our [`EventProxy`], which
+//! answers questions the program asked (see below) and forwards everything
+//! else to the UI through an async channel. The UI never blocks on the PTY.
+//!
+//! ## Questions from the program
+//!
+//! Programs sometimes query the terminal, e.g. "what is your background
+//! colour?" or "what is your size in pixels?". The answers must be written
+//! back to the program's input. [`EventProxy`] does this directly on the
+//! background thread, so the UI doesn't have to be involved.
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Once, OnceLock};
+
+use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::Rgb as AlacrittyRgb;
+use anyhow::Context as _;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+
+use crate::colors::{Rgb, Theme};
+use crate::input::KeyModes;
+use crate::snapshot::Snapshot;
+
+/// Something that happened in a terminal that the UI may want to react to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalEvent {
+    /// The screen changed; draw it again.
+    Redraw,
+    /// The program set the window title (`None` = reset to the default).
+    TitleChanged(Option<String>),
+    /// The program rang the bell (byte 7). AI agent CLIs often do this
+    /// when they are waiting for input.
+    Bell,
+    /// The program asked to copy this text to the clipboard (OSC 52).
+    CopyToClipboard(String),
+    /// The program exited.
+    Exited,
+}
+
+/// Stream of [`TerminalEvent`]s for one terminal. Await it from the UI.
+pub type TerminalEvents = UnboundedReceiver<TerminalEvent>;
+
+/// Size of a terminal, in character cells and in pixels per cell.
+///
+/// The pixel sizes are only used to answer programs that ask for them
+/// (some image-capable tools do); the grid itself is measured in cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSize {
+    pub columns: u16,
+    pub rows: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
+impl Default for TerminalSize {
+    /// The classic 80×24 terminal.
+    fn default() -> Self {
+        Self {
+            columns: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        }
+    }
+}
+
+impl TerminalSize {
+    /// Alacritty's PTY-level description of the same size.
+    fn to_window_size(self) -> WindowSize {
+        WindowSize {
+            num_cols: self.columns,
+            num_lines: self.rows,
+            cell_width: self.cell_width,
+            cell_height: self.cell_height,
+        }
+    }
+}
+
+/// Lets Alacritty's `Term` read our size type directly.
+impl Dimensions for TerminalSize {
+    fn total_lines(&self) -> usize {
+        self.rows as usize
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows as usize
+    }
+
+    fn columns(&self) -> usize {
+        self.columns as usize
+    }
+}
+
+/// How to start a terminal session.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalOptions {
+    /// Program to run; `None` runs the user's login shell (`$SHELL`).
+    pub program: Option<String>,
+    /// Arguments for `program`.
+    pub args: Vec<String>,
+    /// Directory to start in; `None` uses the current directory.
+    pub working_directory: Option<PathBuf>,
+    /// Lines of scrollback history to keep.
+    pub scrollback_lines: usize,
+    /// Initial size. The UI resizes the terminal once it knows how much
+    /// space the pane has.
+    pub size: TerminalSize,
+    /// Colours to draw with.
+    pub theme: Theme,
+}
+
+/// A running terminal session. Dropping it stops the background thread
+/// (the PTY is then closed, which ends the program).
+pub struct Terminal {
+    /// The terminal state, shared with the background I/O thread.
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    /// Channel to the background thread: input bytes, resizes, shutdown.
+    pty: EventLoopSender,
+    /// Current size, shared with [`EventProxy`] to answer size queries.
+    size: Arc<Mutex<TerminalSize>>,
+    /// Colours used to resolve the screen into a [`Snapshot`].
+    theme: Theme,
+}
+
+impl Terminal {
+    /// Starts `options.program` (or the user's shell) in a new PTY.
+    pub fn spawn(options: TerminalOptions) -> anyhow::Result<(Self, TerminalEvents)> {
+        set_up_environment_once();
+
+        let (event_tx, event_rx) = unbounded();
+        let size = Arc::new(Mutex::new(options.size));
+
+        // The proxy needs the PTY channel to answer the program's queries,
+        // but that channel only exists once the event loop is created, and
+        // the event loop needs the proxy. `OnceLock` breaks the cycle: we
+        // create it empty and fill it in a few lines below.
+        let pty_slot = Arc::new(OnceLock::new());
+        let proxy = EventProxy {
+            events: event_tx,
+            pty: pty_slot.clone(),
+            size: size.clone(),
+            theme: options.theme.clone(),
+        };
+
+        let term_config = TermConfig {
+            scrolling_history: options.scrollback_lines,
+            ..TermConfig::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            term_config,
+            &options.size,
+            proxy.clone(),
+        )));
+
+        let pty_options = tty::Options {
+            shell: options
+                .program
+                .map(|program| tty::Shell::new(program, options.args)),
+            working_directory: options.working_directory,
+            ..tty::Options::default()
+        };
+        // The last argument is a window id, which Alacritty only uses to set
+        // the WINDOWID environment variable for X11 programs. We have none.
+        let pty = tty::new(&pty_options, options.size.to_window_size(), 0)
+            .context("starting the shell in a pseudo-terminal")?;
+
+        let event_loop = EventLoop::new(term.clone(), proxy, pty, false, false)
+            .context("creating the terminal I/O loop")?;
+        let pty_sender = event_loop.channel();
+        let _ = pty_slot.set(pty_sender.clone());
+        // Runs until the program exits or we send `Msg::Shutdown`.
+        event_loop.spawn();
+
+        let terminal = Self {
+            term,
+            pty: pty_sender,
+            size,
+            theme: options.theme,
+        };
+        Ok((terminal, event_rx))
+    }
+
+    /// Sends bytes to the program, as if typed. Also jumps back to the
+    /// bottom of the history, like every terminal does when you type.
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+        self.send(Msg::Input(bytes.into()));
+    }
+
+    /// Pastes text. If the program asked for "bracketed paste" (most shells
+    /// and editors do), the text is wrapped in markers so the program knows
+    /// it was pasted and doesn't, say, run each pasted line as a command.
+    pub fn paste(&self, text: &str) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if bracketed {
+            // Strip any end marker inside the text so it can't escape early.
+            let clean = text.replace("\x1b[201~", "");
+            self.write(format!("\x1b[200~{clean}\x1b[201~").into_bytes());
+        } else {
+            // Without bracketed paste, terminals send newlines as Enter (\r).
+            self.write(text.replace("\r\n", "\r").replace('\n', "\r").into_bytes());
+        }
+    }
+
+    /// Changes the terminal size. Does nothing if the size is unchanged, so
+    /// it's cheap to call on every frame. Returns true if the size changed.
+    pub fn resize(&self, new_size: TerminalSize) -> bool {
+        // A terminal needs at least one cell to be meaningful.
+        let new_size = TerminalSize {
+            columns: new_size.columns.max(1),
+            rows: new_size.rows.max(1),
+            ..new_size
+        };
+        {
+            let mut size = self.size.lock().unwrap();
+            if *size == new_size {
+                return false;
+            }
+            *size = new_size;
+        }
+        self.term.lock().resize(new_size);
+        // Tells the program its new size (it receives SIGWINCH).
+        self.send(Msg::Resize(new_size.to_window_size()));
+        true
+    }
+
+    /// The current size.
+    pub fn size(&self) -> TerminalSize {
+        *self.size.lock().unwrap()
+    }
+
+    /// Scrolls the view through the history: positive `lines` scrolls up
+    /// (towards older output), negative scrolls down.
+    pub fn scroll(&self, lines: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
+    /// True when the program is using the "alternate screen" (full-screen
+    /// programs such as vim, less or htop). The UI uses this to send mouse
+    /// wheel events as arrow keys instead of scrolling the history.
+    pub fn is_alternate_screen(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Settings that affect how keys are encoded for this program.
+    /// `alt_is_meta` comes from user settings, the rest from the program.
+    pub fn key_modes(&self, alt_is_meta: bool) -> KeyModes {
+        KeyModes {
+            app_cursor: self.term.lock().mode().contains(TermMode::APP_CURSOR),
+            alt_is_meta,
+        }
+    }
+
+    /// Copies the visible screen, for drawing. See [`Snapshot`].
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot::capture(&self.term.lock(), &self.theme)
+    }
+
+    /// Sends a message to the background thread. Failing means the thread
+    /// has already stopped (the program exited), so there's nothing to do.
+    fn send(&self, message: Msg) {
+        if let Err(error) = self.pty.send(message) {
+            log::debug!("terminal already closed: {error:?}");
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.send(Msg::Shutdown);
+    }
+}
+
+/// Receives events from Alacritty's background thread.
+///
+/// It answers the program's queries on the spot and forwards everything the
+/// UI cares about as [`TerminalEvent`]s.
+#[derive(Clone)]
+struct EventProxy {
+    /// Where UI events go.
+    events: UnboundedSender<TerminalEvent>,
+    /// Channel for writing answers back to the program; filled in right
+    /// after the event loop is created (see [`Terminal::spawn`]).
+    pty: Arc<OnceLock<EventLoopSender>>,
+    /// Current terminal size, to answer size queries.
+    size: Arc<Mutex<TerminalSize>>,
+    /// Theme, to answer colour queries.
+    theme: Theme,
+}
+
+impl EventProxy {
+    /// Writes an answer back to the program's input.
+    fn reply(&self, text: String) {
+        if let Some(pty) = self.pty.get() {
+            let _ = pty.send(Msg::Input(Cow::Owned(text.into_bytes())));
+        }
+    }
+
+    /// Forwards an event to the UI. Fails only if the UI dropped the
+    /// receiver, in which case nobody is listening and that's fine.
+    fn forward(&self, event: TerminalEvent) {
+        let _ = self.events.unbounded_send(event);
+    }
+
+    /// The theme colour for a palette index, for answering colour queries
+    /// (indices 0–255 plus the special foreground/background/cursor ones).
+    fn color_for_query(&self, index: usize) -> Rgb {
+        use alacritty_terminal::term::color::Colors;
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+
+        // We don't take the terminal lock here: this runs while Alacritty
+        // already holds it. Answering with theme colours is good enough.
+        let no_overrides = Colors::default();
+        let color = match index {
+            0..=255 => Color::Indexed(index as u8),
+            i if i == NamedColor::Foreground as usize => Color::Named(NamedColor::Foreground),
+            i if i == NamedColor::Background as usize => Color::Named(NamedColor::Background),
+            _ => Color::Named(NamedColor::Cursor),
+        };
+        self.theme.resolve(color, &no_overrides)
+    }
+}
+
+impl EventListener for EventProxy {
+    fn send_event(&self, event: AlacrittyEvent) {
+        match event {
+            // New output was parsed: the UI should redraw.
+            AlacrittyEvent::Wakeup => self.forward(TerminalEvent::Redraw),
+
+            AlacrittyEvent::Title(title) => self.forward(TerminalEvent::TitleChanged(Some(title))),
+            AlacrittyEvent::ResetTitle => self.forward(TerminalEvent::TitleChanged(None)),
+            AlacrittyEvent::Bell => self.forward(TerminalEvent::Bell),
+            AlacrittyEvent::ClipboardStore(_, text) => {
+                self.forward(TerminalEvent::CopyToClipboard(text))
+            }
+            AlacrittyEvent::Exit | AlacrittyEvent::ChildExit(_) => {
+                self.forward(TerminalEvent::Exited)
+            }
+
+            // The terminal itself must send bytes to the program, e.g. the
+            // answer to "where is the cursor?" (DSR).
+            AlacrittyEvent::PtyWrite(text) => self.reply(text),
+
+            // "What colour is palette entry N?" (OSC 4/10/11/12).
+            AlacrittyEvent::ColorRequest(index, format) => {
+                let rgb = self.color_for_query(index);
+                self.reply(format(AlacrittyRgb {
+                    r: rgb.r,
+                    g: rgb.g,
+                    b: rgb.b,
+                }));
+            }
+
+            // "How big are you in pixels?" (CSI 14 t).
+            AlacrittyEvent::TextAreaSizeRequest(format) => {
+                let size = *self.size.lock().unwrap();
+                self.reply(format(size.to_window_size()));
+            }
+
+            // Reading the clipboard from a program (OSC 52 query) would let
+            // any program silently read what the user copied: not allowed.
+            AlacrittyEvent::ClipboardLoad(..) => {}
+
+            // Cursor blinking and mouse cursor shape aren't handled yet.
+            AlacrittyEvent::CursorBlinkingChange | AlacrittyEvent::MouseCursorDirty => {}
+        }
+    }
+}
+
+/// Sets environment variables that programs inside the terminal rely on
+/// (`TERM`, `COLORTERM`), once per process.
+fn set_up_environment_once() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(tty::setup_env);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Starts `/bin/sh -c <script>` in a terminal of the given size.
+    fn spawn_script(script: &str) -> (Terminal, TerminalEvents) {
+        Terminal::spawn(TerminalOptions {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), script.into()],
+            scrollback_lines: 100,
+            size: TerminalSize {
+                columns: 40,
+                rows: 5,
+                ..TerminalSize::default()
+            },
+            ..TerminalOptions::default()
+        })
+        .expect("spawn terminal")
+    }
+
+    /// All rows of the screen, each without trailing spaces.
+    fn screen_rows(terminal: &Terminal) -> Vec<String> {
+        let snapshot = terminal.snapshot();
+        (0..snapshot.rows)
+            .map(|row| {
+                let text: String = snapshot.row(row).iter().map(|cell| cell.ch).collect();
+                text.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// Waits up to two seconds for `condition` to become true.
+    fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn program_output_appears_on_screen() {
+        let (terminal, _events) = spawn_script("printf hello; sleep 1");
+        assert!(wait_until(|| screen_rows(&terminal)[0] == "hello"));
+    }
+
+    #[test]
+    fn typed_input_reaches_the_program() {
+        // `read` waits for a line, then we print it back.
+        let (terminal, _events) = spawn_script("read line; printf \"got:$line\"; sleep 1");
+        terminal.write(b"abc\r".as_slice());
+        // The terminal echoes "abc" on the first row; our reply follows it.
+        assert!(wait_until(|| screen_rows(&terminal)
+            .iter()
+            .any(|row| row == "got:abc")));
+    }
+
+    #[test]
+    fn resize_changes_the_grid() {
+        let (terminal, _events) = spawn_script("sleep 1");
+        terminal.resize(TerminalSize {
+            columns: 20,
+            rows: 3,
+            ..TerminalSize::default()
+        });
+        let snapshot = terminal.snapshot();
+        assert_eq!((snapshot.columns, snapshot.rows), (20, 3));
+    }
+}
