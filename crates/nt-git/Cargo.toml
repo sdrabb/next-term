@@ -1,0 +1,15 @@
+# Git operations for the Changes view: status, diffs split into hunks,
+# staging / unstaging files and hunks, committing. Drives the `git`
+# command line (like git-cola), so the user's git settings, hooks and
+# commit signing all apply. No UI code.
+[package]
+name = "nt-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

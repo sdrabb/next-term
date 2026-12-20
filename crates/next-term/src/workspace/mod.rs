@@ -38,10 +38,12 @@
 //! - [`session`]: saving the layout on the way out and restoring it at
 //!   startup, agents included;
 //! - [`menus`]: the right-click menus of terminals and editors;
+//! - [`changes`]: showing the Changes view (review, stage, commit);
 //! - [`project`]: the project commands (`SPC p`);
 //! - [`appearance`]: switching colour themes.
 
 mod appearance;
+mod changes;
 mod menus;
 mod project;
 mod session;
@@ -72,6 +74,7 @@ use crate::actions::{
     SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen,
     ToggleKeymap, ToggleMaximize,
 };
+use crate::changes::ChangesView;
 use crate::chrome;
 use crate::context_menu::ContextMenu;
 use crate::editor_view::{EditorView, EditorViewEvent};
@@ -184,6 +187,11 @@ pub struct Workspace {
     _autosave: Option<Task<()>>,
     /// Saves the session when the app quits.
     _quit_hook: Option<Subscription>,
+    /// The Changes view (git review / stage / commit), and whether it's
+    /// shown instead of the Terminals / Code view.
+    changes: Entity<ChangesView>,
+    showing_changes: bool,
+    _changes_subscription: Subscription,
 }
 
 impl Workspace {
@@ -198,6 +206,10 @@ impl Workspace {
     ) -> Self {
         let file_tree = cx.new(|cx| FileTreeView::new(&project_root, cx));
         let file_tree_subscription = cx.subscribe_in(&file_tree, window, Self::on_file_tree_event);
+        let changes = cx.new(|cx| {
+            ChangesView::new(&project_root, FontSettings::from_config(config), window, cx)
+        });
+        let changes_subscription = cx.subscribe_in(&changes, window, Self::on_changes_event);
 
         // Sees every keystroke before key bindings do, for the leader.
         let this = cx.entity().downgrade();
@@ -233,6 +245,9 @@ impl Workspace {
             last_saved_session: None,
             _autosave: None,
             _quit_hook: None,
+            changes,
+            showing_changes: false,
+            _changes_subscription: changes_subscription,
             keymap: Keymap::parse(&config.editor.keymap).unwrap_or_default(),
             recent: nt_session::Recent::path()
                 .map(|path| nt_session::Recent::load(&path))
@@ -513,6 +528,10 @@ impl Workspace {
     /// the window title to match it. If the view has no panes: in the Code
     /// view the file tree gets focus; the Terminals view shows a hint.
     fn focus_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_changes {
+            window.focus(&self.changes.focus_handle(cx), cx);
+            return cx.notify();
+        }
         let pane = self.views.focused_pane().and_then(|id| self.panes.get(&id));
         match pane {
             Some(pane) => {
@@ -532,6 +551,9 @@ impl Workspace {
     /// so switching to it always lands somewhere you can type. Going from
     /// Terminals to Code opens the file tree where the terminal is.
     fn show_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_changes {
+            self.hide_changes(window, cx);
+        }
         let previous = self.views.active_kind();
         self.views.show(kind);
         if kind == ViewKind::Terminals
@@ -634,10 +656,11 @@ impl Workspace {
         let Some(sequence) = &mut self.leader else {
             // Not in a sequence: Space where it's free, or the second
             // leader key anywhere, starts one (not over a popup picker).
-            let space_is_free = event
-                .context_stack
-                .iter()
-                .any(|context| context.contains("vim_normal") || context.contains("FileTree"));
+            let space_is_free = event.context_stack.iter().any(|context| {
+                context.contains("vim_normal")
+                    || context.contains("FileTree")
+                    || context.contains("ChangesList")
+            });
             let space_starts = plain && keystroke.key == "space" && space_is_free;
             if self.picker.is_none() && (space_starts || second_leader.is_some()) {
                 self.leader = Some(String::new());
@@ -967,6 +990,10 @@ impl Workspace {
 
     /// F8: switches between the Terminals and Code views.
     fn switch_view(&mut self, _: &SwitchView, window: &mut Window, cx: &mut Context<Self>) {
+        // From the Changes view: back to where you were.
+        if self.showing_changes {
+            return self.hide_changes(window, cx);
+        }
         self.show_view(self.views.active_kind().other(), window, cx);
     }
 
@@ -1167,7 +1194,7 @@ impl Workspace {
             .text_xs();
 
         for kind in ViewKind::ALL {
-            let is_shown = kind == self.views.active_kind();
+            let is_shown = kind == self.views.active_kind() && !self.showing_changes;
             bar = bar.child(
                 div()
                     .id(kind.label())
@@ -1185,8 +1212,34 @@ impl Workspace {
                     })),
             );
         }
+        // The Changes view (git), with how many files changed.
+        let change_count = self.file_tree.read(cx).change_count();
+        bar = bar.child(
+            div()
+                .id("changes-view")
+                .flex()
+                .items_center()
+                .px_3()
+                .when(self.showing_changes, |pill| {
+                    pill.bg(chrome::view_active())
+                        .text_color(chrome::text_on_accent())
+                })
+                .child(if change_count > 0 {
+                    format!("Changes · {change_count}")
+                } else {
+                    "Changes".to_string()
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.showing_changes {
+                        this.hide_changes(window, cx);
+                    } else {
+                        this.show_changes(window, cx);
+                    }
+                })),
+        );
+
         // In the Code view: a button showing / hiding the file tree.
-        if self.views.active_kind() == ViewKind::Code {
+        if self.views.active_kind() == ViewKind::Code && !self.showing_changes {
             let tree_shown = self.file_tree_visible || self.views.active_tabs().is_none();
             bar = bar.child(render_divider(Axis::Horizontal)).child(
                 div()
@@ -1241,10 +1294,14 @@ impl Workspace {
                     .items_center()
                     .px_3()
                     .text_color(chrome::hint_text())
-                    .child(format!(
-                        "Ctrl+Shift+Space or F8 → {}",
-                        self.views.active_kind().other().label()
-                    )),
+                    .child(if self.showing_changes {
+                        format!("F9 or q → back to {}", self.views.active_kind().label())
+                    } else {
+                        format!(
+                            "Ctrl+Shift+Space or F8 → {} · F9 → Changes",
+                            self.views.active_kind().other().label()
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1443,6 +1500,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_theme))
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::toggle_keymap))
+            .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::reveal_in_tree_action))
             .on_action(cx.listener(Self::switch_project))
             .on_action(cx.listener(Self::find_folder))
@@ -1470,6 +1528,11 @@ impl Render for Workspace {
             .child(self.render_view_bar(cx));
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();
+        if self.showing_changes {
+            // The Changes view replaces the panes and the tree.
+            body = body.child(div().size_full().child(self.changes.clone()));
+            return self.render_overlays(root.relative().child(body), cx);
+        }
         let tabs = self.views.active_tabs();
         let show_tree = self.views.active_kind() == ViewKind::Code
             && (self.file_tree_visible || tabs.is_none());
@@ -1510,8 +1573,15 @@ impl Render for Workspace {
             None => self.render_empty_view(),
         };
         main = main.child(div().flex_1().min_h_0().child(content));
-        let mut root = root.relative().child(body.child(main));
+        let root = root.relative().child(body.child(main));
+        self.render_overlays(root, cx)
+    }
+}
 
+impl Workspace {
+    /// Adds what's drawn over the views: the which-key hints at the bottom,
+    /// the context menu, the picker on top.
+    fn render_overlays(&self, mut root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         // Overlays: the which-key hints at the bottom, the picker on top.
         if let Some(sequence) = &self.leader {
             root = root.child(render_leader_hints(&self.leader_label, sequence));

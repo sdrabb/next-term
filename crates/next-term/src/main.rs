@@ -27,6 +27,7 @@
 //! - [`theme`]: the active theme as terminal colours.
 
 mod actions;
+mod changes;
 mod chrome;
 mod context_menu;
 mod editor_line;
@@ -39,6 +40,7 @@ mod picker;
 mod syntax_theme;
 mod terminal_paint;
 mod terminal_view;
+mod text_area;
 mod theme;
 mod workspace;
 

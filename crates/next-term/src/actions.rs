@@ -84,6 +84,7 @@ actions!(
         FocusPane9,
         ToggleKeymap, // Vim <-> VS Code editing (SPC t v)
         RevealInTree, // show the focused file in the file tree
+        ShowChanges,  // the Changes view: review, stage, commit (F9, SPC g s)
     ]
 );
 
@@ -149,6 +150,7 @@ pub fn register(cx: &mut App) {
     let terminal = Some("Terminal");
     let file_tree = Some("FileTree");
     let editor = Some("Editor");
+    let text_area = Some("TextArea");
 
     cx.bind_keys([
         // Quit and full screen.
@@ -199,6 +201,12 @@ pub fn register(cx: &mut App) {
         // has a space bar, and terminals have no use for this combination.
         KeyBinding::new("ctrl-shift-space", SwitchView, workspace),
         KeyBinding::new("ctrl-`", SwitchView, workspace),
+        // The Changes view (git review, stage, commit), like git-cola.
+        KeyBinding::new("f9", ShowChanges, workspace),
+        // The commit message box: the clipboard.
+        KeyBinding::new("ctrl-shift-v", Paste, text_area),
+        KeyBinding::new("ctrl-v", Paste, text_area),
+        KeyBinding::new("ctrl-shift-c", Copy, text_area),
         // File tree navigation (Vim keys and arrows).
         KeyBinding::new("j", SelectNext, file_tree),
         KeyBinding::new("down", SelectNext, file_tree),
@@ -234,6 +242,9 @@ pub fn register(cx: &mut App) {
             // Straight to a view.
             KeyBinding::new("cmd-1", ShowTerminals, workspace),
             KeyBinding::new("cmd-2", ShowCode, workspace),
+            KeyBinding::new("cmd-3", ShowChanges, workspace),
+            KeyBinding::new("cmd-v", Paste, text_area),
+            KeyBinding::new("cmd-c", Copy, text_area),
             // VS Code's finder and project search.
             KeyBinding::new("cmd-p", FindFile, workspace),
             KeyBinding::new("cmd-shift-f", SearchProject, workspace),
@@ -284,6 +295,8 @@ fn bind_vscode_keys(cx: &mut App) {
         KeyBinding::new(primary!("shift-p"), CommandPalette, vscode),
         KeyBinding::new(primary!("shift-f"), SearchProject, vscode),
         KeyBinding::new(primary!("w"), ClosePane, vscode),
+        // VS Code's Source Control view.
+        KeyBinding::new(primary!("shift-g"), ShowChanges, vscode),
         // These keys are the editor's in VS Code (move or copy lines,
         // select by word): switch off the window's pane focus / resize.
         KeyBinding::new("alt-up", NoAction {}, vscode),

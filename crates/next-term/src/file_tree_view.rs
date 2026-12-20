@@ -164,6 +164,11 @@ impl FileTreeView {
         Some((color, status.letter()))
     }
 
+    /// How many files changed, as of the last `git status`.
+    pub fn change_count(&self) -> usize {
+        self.git.as_ref().map_or(0, GitStatus::changed_count)
+    }
+
     /// The project folder shown, if it could be read.
     pub fn root(&self) -> Option<&Path> {
         self.tree.as_ref().map(|tree| tree.root())

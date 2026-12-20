@@ -25,8 +25,8 @@ use crate::actions::{
     FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
     NewTab, NextTab, NextTheme, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
     ProjectTree, Quit, RecentFiles, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
-    SplitHorizontally, SplitVertically, SwitchBuffer, SwitchProject, SwitchView, ToggleDiff,
-    ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
+    ShowChanges, SplitHorizontally, SplitVertically, SwitchBuffer, SwitchProject, SwitchView,
+    ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A key that starts a leader sequence besides Space, from the
@@ -154,6 +154,9 @@ pub const BINDINGS: &[Binding] = &[
     bind("fy", "copy file path", || Box::new(CopyFilePath)),
     bind("ft", "file tree", || Box::new(ToggleFileTree)),
     bind("gd", "diff against HEAD", || Box::new(ToggleDiff)),
+    bind("gs", "changes: review, stage, commit", || {
+        Box::new(ShowChanges)
+    }),
     bind("pf", "find file in project", || Box::new(FindFile)),
     bind("p/", "search in project", || Box::new(SearchProject)),
     bind("pp", "switch project", || Box::new(SwitchProject)),

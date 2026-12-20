@@ -12,6 +12,29 @@ See [docs/DESIGN.md](docs/DESIGN.md) for goals, architecture and milestones.
 - **Editing** (most of M3): file tree sidebar and a Vim-style editor with
   syntax highlighting (including Yocto/BitBake) and git diff markers.
 
+## Install a release
+
+Download the archive for your system from the
+[releases page](https://github.com/sdrabb/next-term/releases), unpack it,
+and run `next-term` from a terminal, with a project folder:
+
+```sh
+tar -xzf next-term-v0.1.0-linux-x86_64.tar.gz
+./next-term-v0.1.0-linux-x86_64/next-term ~/my/project
+```
+
+- **Linux** (Ubuntu 22.04 or newer, x86_64): it draws with Vulkan, so a
+  Vulkan driver is needed, plus the X11 keyboard library:
+  `sudo apt install mesa-vulkan-drivers libxkbcommon-x11-0` (NVIDIA's
+  own driver brings its own Vulkan support). Wayland and X11 both work.
+- **macOS** (`macos-arm64` for Apple Silicon, `macos-x86_64` for Intel):
+  the binary isn't signed, so the first time macOS refuses to open it.
+  Allow it with `xattr -d com.apple.quarantine ./next-term`, or in System
+  Settings › Privacy & Security.
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`)
+when a version tag such as `v0.1.0` is pushed.
+
 ## Build and run
 
 Requires Rust (stable, via [rustup](https://rustup.rs)). On macOS, Xcode
@@ -46,6 +69,30 @@ the bar ("Code · name").
 Right-click a terminal for a menu: copy/paste, split, new tab, maximise,
 close, broadcast, clear scrollback, reset, zoom, open its folder in Code,
 and themes.
+
+## Changes view (git, like git-cola)
+
+**F9** (Cmd+3 on macOS, `SPC g s`, Ctrl/Cmd+Shift+G in VS Code mode, or
+"Changes" in the bar, which also shows how many files changed) opens the
+Changes view; F9 or `q` goes back.
+
+- Left: the **Unstaged** files (including new ones) and the **Staged**
+  ones. Right: the diff of the selected file, hunk by hunk.
+- `j` / `k` (or arrows) select a file; `s` or Enter stages it (in the
+  staged list: unstages it); double-click does the same. `S` stages
+  everything, `U` unstages everything; or the buttons in the list headers.
+- Tab (or `l`) moves into the diff: `j` / `k` pick a hunk, `s` or Enter
+  stages it (unstages it, in a staged file's diff). Each hunk also has a
+  Stage / Unstage button. Tab, `h` or Escape go back to the lists.
+- `c` (or a click) goes to the commit message; Ctrl+Enter (Cmd+Enter)
+  commits. `a` or the Amend box amends the last commit (its message is
+  loaded to edit). The Commit button shows how many files are staged.
+- `o` opens the file in the editor, `r` or F5 refreshes (it also
+  refreshes on its own every few seconds).
+
+Git runs as the `git` command, so your settings, hooks and commit signing
+apply. Not there yet: staging single lines, discarding changes, push /
+pull, branches, stash and history (planned next).
 
 ## Sessions
 
