@@ -7,18 +7,27 @@ See [docs/DESIGN.md](docs/DESIGN.md) for goals, architecture and milestones.
 
 ## Status
 
-- **M0:** window running your shell.
-- **M1:** Terminator-style splits, tabs, broadcast, selection and copy.
-- **Editing** (most of M3): file tree sidebar and a Vim-style editor with
-  syntax highlighting (including Yocto/BitBake, device trees and logs) and git
-  diff markers.
+Early but used every day (0.8). What works today:
+
+- **Terminals:** Terminator-style splits, tabs, broadcast input, named
+  terminals, selection and copy, scrollbars, log colours; AI agent sessions
+  (Claude, pi, Copilot CLI, ...) that resume where you left them.
+- **Code:** file tree, tabs, and an editor with Vim or VS Code-style
+  editing, tree-sitter highlighting (including Yocto/BitBake, device trees
+  and big log files), git change marks, project search and a file finder.
+- **Git:** a Changes view like git-cola (stage single lines, commit,
+  fetch/pull/push) and a History view like gitk.
+- **More:** Analyze mode to grep a file, a TODO list, Zim notes, a system
+  and network monitor, Spacemacs-style leader keys, over 50 themes.
+
+Linux (X11 and Wayland) and macOS. Bugs and missing pieces: please open an
+issue.
 
 ## Install a release
 
 Ready-made builds are on the
 [releases page](https://github.com/sdrabb/next-term/releases): one archive
-per system. While the repository is private you need to be signed in to
-GitHub to download them (in the browser, or with the `gh` command).
+per system.
 
 ### Linux (Ubuntu 22.04 or newer, x86_64)
 
@@ -899,3 +908,10 @@ keymap = "vscode"         # or "vim"
 | `crates/nt-config` | Loads settings |
 | `crates/nt-theme` | Colour themes; no UI code |
 | `crates/nt-session` | Saving/restoring the window layout; no UI code |
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option. The vendored
+tree-sitter-bitbake grammar keeps its own license
+(`crates/nt-syntax/vendor/tree-sitter-bitbake/LICENSE`).
