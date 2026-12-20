@@ -975,7 +975,7 @@ impl Workspace {
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.picker.take().is_some() {
             self.end_theme_preview(cx);
-        } else if let Some((_, _, pane, _)) = self.context_menu.take() {
+        } else if let Some(pane) = self.take_menu() {
             if let Some(pane) = pane {
                 self.on_pane_clicked(pane, cx);
             }
@@ -2133,6 +2133,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_other_tabs))
             .on_action(cx.listener(Self::close_tabs_to_the_right))
             .on_action(cx.listener(Self::close_all_tabs))
+            .on_action(cx.listener(Self::copy_tab_file_name))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::focus_left))

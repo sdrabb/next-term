@@ -272,8 +272,8 @@ total and Top / Bot / All / a percentage, as in Vim.
 
 **Working with files:** right-click a file, a folder or empty space in
 the tree for New file / New folder, Rename, Duplicate, Cut / Copy /
-Paste, Delete (to the trash, after asking), Copy path / relative path,
-Open terminal here, and Show in file manager. With the tree focused, the
+Paste, Delete (to the trash, after asking), Copy file name / path /
+relative path, Open terminal here, and Show in file manager. With the tree focused, the
 same have keys (as in nvim-tree): `a` new file (`src/new/mod.rs` makes the
 folders too; end with `/` for a folder), `A` new folder, `r` or F2
 rename, `D` duplicate, `y` copy, `x` cut, `p` paste, `d` or Delete
@@ -699,13 +699,21 @@ other folder as the project.
 Ctrl+Alt+Shift+C the path from the project folder (as VS Code), in the
 editor (the open file) and in the file tree (the selected file; there
 also `c` / `C`). Also `SPC f y` / `SPC f Y`, the editor's right-click
-menu and the command palette.
+menu and the command palette. For just the file's name, right-click it in
+the file tree, or its tab, and choose **Copy file name**.
 
 **Middle click** (Linux) pastes the text you selected last with the
 mouse, in next-term or any other program, without Ctrl+C: in a terminal,
 in the editor (where you click), in the commit message and in the finder.
 Selecting in a terminal, the editor or History also makes the text ready
 to middle-click into other programs.
+
+**Editing a search or a name:** while typing one (the editor's `/` and Ctrl+F, `:`
+commands, Analyze mode's filter, the finder and project search, the
+History view's search, filter and new branch / tag names, the file
+tree's new / rename box), ← → Home End move the cursor, Ctrl+← → (or
+Alt) by word; Backspace / Delete remove a character, with Ctrl a
+word; Ctrl+U clears what's before the cursor.
 
 **Pasting into a search:** Ctrl+V (or Ctrl+Shift+V) pastes the
 clipboard's first line into whatever search or name you're typing: the

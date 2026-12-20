@@ -6,7 +6,7 @@
 //! then the action is dispatched, exactly as if the shortcut was pressed.
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, Pixels, Point, Styled as _, Window, anchored,
     div, point, px,
 };
@@ -15,7 +15,7 @@ use nt_workspace::{PaneId, ViewKind};
 
 use super::{PaneView, Workspace};
 use crate::actions::{
-    FileHistory, ShowInvestments, ToggleInvestmentsTab, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs,
+    FileHistory, ShowInvestments, ToggleInvestmentsTab, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, CopyTabFileName,
     BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink,
     Cut, OpenOnRemote,
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
@@ -187,38 +187,60 @@ impl Workspace {
             entries.push(MenuEntry::item("Close to the right", "SPC l r", CloseTabsToTheRight));
         }
         entries.push(MenuEntry::item("Close all", "SPC l a", CloseAllTabs));
-        self.tab_menu_target = Some(index);
+        if self.tab_file_name(index, cx).is_some() {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item("Copy file name", "", CopyTabFileName));
+        }
         self.show_menu(None, entries, position, window, cx);
+        self.tab_menu_target = Some(index);
     }
 
-    /// The tab the Close… commands act on: the right-clicked one, else the
-    /// shown one.
-    fn closing_target(&mut self) -> Option<(usize, usize)> {
+    /// The name of the file tab `index` shows, if it shows one.
+    fn tab_file_name(&self, index: usize, cx: &App) -> Option<String> {
+        let id = self.views.active_tabs()?.iter().nth(index)?.focused();
+        match &self.panes.get(&id)?.view {
+            PaneView::Editor(view) => Some(view.read(cx).path().file_name()?.to_string_lossy().into_owned()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn copy_tab_file_name(&mut self, _: &CopyTabFileName, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((index, _)) = self.menu_target()
+            && let Some(name) = self.tab_file_name(index, cx)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+            self.show_toast(crate::toast::Toast::done(format!("Copied {name}")), cx);
+        }
+    }
+
+    /// The tab the Close… and Copy file name commands act on: the
+    /// right-clicked one, else the shown one.
+    fn menu_target(&mut self) -> Option<(usize, usize)> {
         let tabs = self.views.active_tabs()?;
         let index = self.tab_menu_target.take().unwrap_or_else(|| tabs.active_index());
         (index < tabs.len()).then_some((index, tabs.len()))
     }
 
     pub(super) fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((index, _)) = self.closing_target() {
+        if let Some((index, _)) = self.menu_target() {
             self.close_tab(index, window, cx);
         }
     }
 
     pub(super) fn close_other_tabs(&mut self, _: &CloseOtherTabs, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((index, count)) = self.closing_target() {
+        if let Some((index, count)) = self.menu_target() {
             self.close_tabs((0..count).filter(|&other| other != index).collect(), window, cx);
         }
     }
 
     pub(super) fn close_tabs_to_the_right(&mut self, _: &CloseTabsToTheRight, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((index, count)) = self.closing_target() {
+        if let Some((index, count)) = self.menu_target() {
             self.close_tabs((index + 1..count).collect(), window, cx);
         }
     }
 
     pub(super) fn close_all_tabs(&mut self, _: &CloseAllTabs, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, count)) = self.closing_target() {
+        if let Some((_, count)) = self.menu_target() {
             self.close_tabs((0..count).collect(), window, cx);
         }
     }
@@ -296,7 +318,12 @@ impl Workspace {
     ) {
         let menu = cx.new(|cx| ContextMenu::new(entries, cx));
         let subscription = cx.subscribe_in(&menu, window, move |this, _, event, window, cx| {
-            this.context_menu = None;
+            // A chosen command still needs the tab that was right-clicked.
+            let tab = this.tab_menu_target;
+            this.take_menu();
+            if matches!(event, ContextMenuEvent::Chosen(_)) {
+                this.tab_menu_target = tab;
+            }
             // Back to the pane first, so the action reaches it (and the
             // workspace above it), as if its shortcut had been pressed.
             if let Some(pane) = pane {
@@ -309,8 +336,17 @@ impl Workspace {
             cx.notify();
         });
         window.focus(&menu.focus_handle(cx), cx);
+        self.tab_menu_target = None;
         self.context_menu = Some((menu, position, pane, subscription));
         cx.notify();
+    }
+
+    /// Closes the open menu, if any, forgetting the tab it was for (so a
+    /// later `SPC l x` acts on the shown one). Returns the menu's pane.
+    pub(super) fn take_menu(&mut self) -> Option<Option<PaneId>> {
+        let (_, _, pane, _) = self.context_menu.take()?;
+        self.tab_menu_target = None;
+        Some(pane)
     }
 
     /// The open menu over a transparent backdrop that closes it when
@@ -323,7 +359,7 @@ impl Workspace {
     ) -> AnyElement {
         // Any click outside the menu closes it and returns to the pane.
         let close = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            if let Some((_, _, Some(pane), _)) = this.context_menu.take() {
+            if let Some(Some(pane)) = this.take_menu() {
                 this.on_pane_clicked(pane, cx);
             }
             this.focus_active_pane(window, cx);

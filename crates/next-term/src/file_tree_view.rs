@@ -38,6 +38,7 @@ use gpui::{
 };
 use nt_project::{EntryKind, FileStatus, FileTree, GitStatus};
 
+use crate::line_input::LineKey;
 use crate::actions::{Activate, Collapse, Dismiss, Expand, SelectNext, SelectPrevious};
 use crate::chrome;
 use crate::file_colors;
@@ -364,6 +365,21 @@ impl FileTreeView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        // A name being typed, before the shortcuts: Ctrl+← → and the like
+        // edit it.
+        if self.menu.is_none()
+            && self.confirm_delete.is_none()
+            && let Some(prompt) = &mut self.prompt
+        {
+            match prompt.text.key(keystroke) {
+                LineKey::Cancel => self.prompt = None,
+                LineKey::Submit => self.submit_prompt(cx),
+                LineKey::Changed => {}
+                LineKey::Ignored => return,
+            }
+            cx.stop_propagation();
+            return cx.notify();
+        }
         if modifiers.control || modifiers.platform || modifiers.alt {
             return;
         }
@@ -384,22 +400,6 @@ impl FileTreeView {
             }
         } else if self.confirm_delete.is_some() {
             self.answer_delete(matches!(key, "y" | "enter"), cx);
-        } else if let Some(prompt) = &mut self.prompt {
-            match key {
-                "escape" => self.prompt = None,
-                "enter" => self.submit_prompt(cx),
-                "backspace" => {
-                    prompt.text.pop();
-                }
-                "space" => prompt.text.push(' '),
-                _ => {
-                    if let Some(text) = &keystroke.key_char
-                        && !text.chars().any(char::is_control)
-                    {
-                        prompt.text.push_str(text);
-                    }
-                }
-            }
         } else if key == "tab" {
             self.show_changes(!self.changes_mode, cx);
         } else if key == "=" && self.changes_mode {
@@ -435,7 +435,7 @@ impl FileTreeView {
                 .map(|(text, _)| format!("\n{text}"))
                 .unwrap_or_default();
             return Some(line(
-                format!("{}: {}▏  (Enter / Esc){error}", prompt.label, prompt.text),
+                format!("{}: {}  (Enter / Esc){error}", prompt.label, prompt.text.text_with_bar()),
                 chrome::view_active(),
             ));
         }
@@ -619,7 +619,7 @@ impl Render for FileTreeView {
                 if let Some(prompt) = &mut this.prompt
                     && let Some(line) = crate::line_input::clipboard_line(cx)
                 {
-                    prompt.text.push_str(&line);
+                    prompt.text.insert(&line);
                     cx.notify();
                 }
             }))

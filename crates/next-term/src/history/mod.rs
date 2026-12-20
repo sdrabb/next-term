@@ -50,6 +50,7 @@ use gpui::{
 use nt_git::{Commit, CommitDetails, GraphRow, LineKind, LogFilter, LogOptions, Repository};
 
 use crate::font::{CellMetrics, FontSettings};
+use crate::line_input::{LineInput, LineKey};
 use menu::{Menu, Prompt, Question};
 use text::{TextPosition, TextRow};
 
@@ -87,7 +88,7 @@ enum SearchKind {
 /// The search being typed or in use.
 struct Search {
     kind: SearchKind,
-    text: String,
+    text: LineInput,
     /// Still typing it.
     typing: bool,
     /// For a pickaxe search: the commits found (once git answered).
@@ -125,7 +126,7 @@ pub struct HistoryView {
     filter: LogFilter,
     filter_text: String,
     /// The filter line while it's being edited.
-    filter_input: Option<String>,
+    filter_input: Option<LineInput>,
     /// How many commits to read.
     limit: usize,
     commits: Vec<Commit>,
@@ -545,11 +546,11 @@ impl HistoryView {
     fn paste_action(&mut self, _: &crate::actions::Paste, _: &mut Window, cx: &mut Context<Self>) {
         let Some(line) = crate::line_input::clipboard_line(cx) else { return };
         if let Some(prompt) = &mut self.prompt {
-            prompt.text.push_str(&line);
+            prompt.text.insert(&line);
         } else if let Some(input) = &mut self.filter_input {
-            input.push_str(&line);
+            input.insert(&line);
         } else if let Some(search) = self.search.as_mut().filter(|search| search.typing) {
-            search.text.push_str(&line);
+            search.text.insert(&line);
         } else {
             return;
         }
@@ -601,7 +602,7 @@ impl HistoryView {
             }
             Err(error) => {
                 self.message = Some((format!("Filter: {error}"), true));
-                self.filter_input = Some(text.to_string());
+                self.filter_input = Some(LineInput::new(text));
             }
         }
         cx.notify();
@@ -642,7 +643,7 @@ impl HistoryView {
     fn start_search(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
         self.search = Some(Search {
             kind,
-            text: String::new(),
+            text: LineInput::default(),
             typing: true,
             found: None,
         });
@@ -655,11 +656,11 @@ impl HistoryView {
         let (Some(search), Some(commit)) = (&self.search, self.commits.get(row)) else {
             return false;
         };
-        if search.text.is_empty() {
+        if search.text.text().is_empty() {
             return false;
         }
         match search.kind {
-            SearchKind::Text => commit_matches(commit, &search.text),
+            SearchKind::Text => commit_matches(commit, search.text.text()),
             SearchKind::Pickaxe => search
                 .found
                 .as_ref()
@@ -699,14 +700,14 @@ impl HistoryView {
     fn finish_search(&mut self, cx: &mut Context<Self>) {
         let Some(search) = &mut self.search else { return };
         search.typing = false;
-        if search.text.is_empty() {
+        if search.text.text().is_empty() {
             self.search = None;
             return cx.notify();
         }
         match search.kind {
             SearchKind::Text => self.next_match(true, cx),
             SearchKind::Pickaxe => {
-                let (Some(repo), text) = (self.repo.clone(), search.text.clone()) else {
+                let (Some(repo), text) = (self.repo.clone(), search.text.text().to_string()) else {
                     return;
                 };
                 let options = self.options();
@@ -741,9 +742,48 @@ impl HistoryView {
 
     // ----- Keys ---------------------------------------------------------------------
 
+    /// A key while a name, the filter line or a search is being typed.
+    /// Returns whether it was for them.
+    fn type_line(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        if let Some(prompt) = &mut self.prompt {
+            match prompt.text.key(keystroke) {
+                LineKey::Cancel => self.prompt = None,
+                LineKey::Submit => self.submit_prompt(cx),
+                LineKey::Changed => {}
+                LineKey::Ignored => return false,
+            }
+        } else if let Some(input) = &mut self.filter_input {
+            match input.key(keystroke) {
+                LineKey::Cancel => self.filter_input = None,
+                LineKey::Submit => {
+                    let text = input.text().to_string();
+                    self.apply_filter(&text, cx);
+                }
+                LineKey::Changed => {}
+                LineKey::Ignored => return false,
+            }
+        } else if let Some(search) = self.search.as_mut().filter(|search| search.typing) {
+            match search.text.key(keystroke) {
+                LineKey::Cancel => self.search = None,
+                LineKey::Submit => self.finish_search(cx),
+                LineKey::Changed => {}
+                LineKey::Ignored => return false,
+            }
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        // Before the shortcuts: Ctrl+← → and the like edit the line.
+        let asking = self.menu.is_some() || self.question.is_some();
+        if !asking && self.type_line(keystroke, cx) {
+            return cx.stop_propagation();
+        }
         if modifiers.control || modifiers.platform || modifiers.alt {
             return; // Shortcuts are for the app.
         }
@@ -753,7 +793,7 @@ impl HistoryView {
             keystroke.key_char.as_deref().unwrap_or(keystroke.key.as_str())
         };
 
-        // The menu, a question, a name: they take every key.
+        // The menu, a question: they take every key.
         if self.menu.is_some() {
             match key {
                 "j" | "down" => self.move_in_menu(true),
@@ -771,72 +811,6 @@ impl HistoryView {
             self.answer(matches!(key, "y" | "enter"), cx);
             return cx.stop_propagation();
         }
-        if let Some(prompt) = &mut self.prompt {
-            match key {
-                "escape" => self.prompt = None,
-                "enter" => self.submit_prompt(cx),
-                "backspace" => {
-                    prompt.text.pop();
-                }
-                _ => {
-                    if let Some(text) = &keystroke.key_char
-                        && !text.chars().any(char::is_control)
-                    {
-                        prompt.text.push_str(text);
-                    }
-                }
-            }
-            cx.stop_propagation();
-            return cx.notify();
-        }
-
-        // Editing the filter line.
-        if let Some(input) = &mut self.filter_input {
-            match key {
-                "escape" => self.filter_input = None,
-                "enter" => {
-                    let text = input.clone();
-                    self.apply_filter(&text, cx);
-                }
-                "backspace" => {
-                    input.pop();
-                }
-                "space" => input.push(' '),
-                _ => {
-                    if let Some(text) = &keystroke.key_char
-                        && !text.chars().any(char::is_control)
-                    {
-                        input.push_str(text);
-                    }
-                }
-            }
-            cx.stop_propagation();
-            return cx.notify();
-        }
-
-        // Typing a search.
-        if let Some(search) = &mut self.search
-            && search.typing
-        {
-            match key {
-                "escape" => self.search = None,
-                "enter" => self.finish_search(cx),
-                "backspace" => {
-                    search.text.pop();
-                }
-                "space" => search.text.push(' '),
-                _ => {
-                    if let Some(text) = &keystroke.key_char
-                        && !text.chars().any(char::is_control)
-                    {
-                        search.text.push_str(text);
-                    }
-                }
-            }
-            cx.stop_propagation();
-            return cx.notify();
-        }
-
         let rows = self.page_rows(window);
         match (self.focus, key) {
             // Anywhere.
@@ -851,7 +825,7 @@ impl HistoryView {
             (_, "escape") if self.selection.is_some_and(|(a, h)| a != h) => self.selection = None,
             (_, "o") => self.open_file(cx),
             (_, "f") => {
-                self.filter_input = Some(self.filter_text.clone());
+                self.filter_input = Some(LineInput::new(self.filter_text.clone()));
                 self.search = None;
             }
             (_, "F") if self.filter.is_active() => self.clear_filter(cx),

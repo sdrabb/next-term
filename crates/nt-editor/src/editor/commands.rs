@@ -6,6 +6,7 @@
 //! selection or Vim Visual mode), or else the cursor's line.
 
 use super::{CommandKind, Editor, Keymap, Mode};
+use crate::line_edit::LineEdit;
 use crate::motion::Position;
 
 impl Editor {
@@ -371,7 +372,7 @@ impl Editor {
         if self.keymap == Keymap::Vim {
             self.mode = Mode::Normal;
         }
-        self.command_line = selected.unwrap_or_default();
+        self.command_line = LineEdit::new(selected.unwrap_or_default());
         self.mode = Mode::CommandLine(CommandKind::Search);
     }
 
@@ -393,7 +394,7 @@ impl Editor {
     /// Ctrl+G: starts typing a line number on the status line.
     pub fn start_go_to_line(&mut self) {
         self.reset_pending();
-        self.command_line.clear();
+        self.command_line = LineEdit::default();
         self.mode = Mode::CommandLine(CommandKind::Command);
     }
 
@@ -679,7 +680,7 @@ mod tests {
         }
         assert_eq!(e.selected_search_text().as_deref(), Some("value"));
         e.start_find();
-        assert_eq!(e.command_line().map(|(_, text)| text.to_string()).as_deref(), Some("value"));
+        assert_eq!(e.command_line().map(|(_, line)| line.text()), Some("value"));
         // Enter goes to the next one (on the second line).
         e.handle_key(crate::KeyPress::plain(crate::Key::Enter));
         assert_eq!(e.cursor().line, 1);
@@ -696,6 +697,33 @@ mod tests {
         assert_eq!(e.selected_search_text(), None);
         e.handle_key(crate::KeyPress::plain(crate::Key::Char('V')));
         assert_eq!(e.selected_search_text(), None);
+    }
+
+    #[test]
+    fn the_cursor_moves_in_the_text_to_find() {
+        for keymap in [Keymap::VsCode, Keymap::Vim] {
+            let mut e = editor("one two\nthe two", keymap);
+            let press = |e: &mut Editor, key| e.handle_key(crate::KeyPress::plain(key));
+            let typed = |e: &Editor| e.command_line().map(|(_, line)| line.text().to_string());
+            e.start_find();
+            for ch in "he to".chars() {
+                press(&mut e, crate::Key::Char(ch));
+            }
+            press(&mut e, crate::Key::Left);
+            press(&mut e, crate::Key::Char('w'));
+            press(&mut e, crate::Key::Home);
+            press(&mut e, crate::Key::Backspace);
+            press(&mut e, crate::Key::Char('t'));
+            assert_eq!(typed(&e).as_deref(), Some("the two"));
+            // By word, and pasting at the cursor.
+            e.handle_key(crate::KeyPress::ctrl(crate::Key::Right));
+            e.paste_text("m");
+            assert_eq!(typed(&e).as_deref(), Some("them two"));
+            press(&mut e, crate::Key::Backspace);
+            assert_eq!(e.cursor(), Position::new(0, 0), "the file's cursor stays");
+            press(&mut e, crate::Key::Enter);
+            assert_eq!(e.cursor().line, 1);
+        }
     }
 
     #[test]

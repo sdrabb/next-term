@@ -32,7 +32,7 @@ pub struct Segment {
     pub range: Range<usize>,
     /// Syntax colour, if highlighted.
     pub kind: Option<HighlightKind>,
-    /// Inside the Visual-mode selection.
+    /// Inside the Visual-mode selection (but not under the block cursor).
     pub selected: bool,
     /// Under the block cursor (drawn in a contrasting colour).
     pub under_cursor: bool,
@@ -102,10 +102,13 @@ pub fn layout_line(
             .get(span_index)
             .filter(|span| span.range.start <= byte)
             .map(|span| span.kind);
-        let is_selected = selected
-            .as_ref()
-            .is_some_and(|range| range.contains(&char_index));
         let under_cursor = cursor == Some(char_index);
+        // The cursor wins: the selection's background would hide the block
+        // and leave its letter dark on dark.
+        let is_selected = !under_cursor
+            && selected
+                .as_ref()
+                .is_some_and(|range| range.contains(&char_index));
 
         // A tab becomes spaces up to the next tab stop.
         let start = text.len();
@@ -199,6 +202,17 @@ mod tests {
                 ("x", None, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn the_block_cursor_shows_over_the_selection() {
+        let line = layout_line("word", &[], Some(0..4), Some(3), false);
+        let looks: Vec<_> = line
+            .segments
+            .iter()
+            .map(|s| (s.range.clone(), s.selected, s.under_cursor))
+            .collect();
+        assert_eq!(looks, vec![(0..3, true, false), (3..4, false, true)]);
     }
 
     #[test]

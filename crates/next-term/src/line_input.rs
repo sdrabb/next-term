@@ -9,6 +9,7 @@
 //! calls [`LineInput::paste`] / [`LineInput::copy`] from its handlers.
 
 use gpui::{App, ClipboardItem, IntoElement, Keystroke, ParentElement as _, Rgba, Styled as _, div, px};
+use nt_editor::LineEdit;
 
 use crate::chrome;
 
@@ -26,68 +27,21 @@ pub enum LineKey {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LineInput {
-    text: String,
-    /// As a char index.
-    cursor: usize,
-}
+pub struct LineInput(LineEdit);
 
 impl LineInput {
     /// With `text`, the cursor at its end.
     pub fn new(text: impl Into<String>) -> Self {
-        let text = text.into();
-        let cursor = text.chars().count();
-        Self { text, cursor }
+        Self(LineEdit::new(text))
     }
 
     pub fn text(&self) -> &str {
-        &self.text
+        self.0.text()
     }
 
-    fn len(&self) -> usize {
-        self.text.chars().count()
-    }
-
-    fn byte_at(&self, index: usize) -> usize {
-        self.text.char_indices().nth(index).map_or(self.text.len(), |(byte, _)| byte)
-    }
-
-    fn insert(&mut self, text: &str) {
-        let byte = self.byte_at(self.cursor);
-        self.text.insert_str(byte, text);
-        self.cursor += text.chars().count();
-    }
-
-    fn remove(&mut self, start: usize, end: usize) {
-        let (from, to) = (self.byte_at(start), self.byte_at(end));
-        self.text.replace_range(from..to, "");
-        self.cursor = start;
-    }
-
-    /// Where the word before the cursor starts.
-    fn word_start(&self) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut index = self.cursor;
-        while index > 0 && chars[index - 1].is_whitespace() {
-            index -= 1;
-        }
-        while index > 0 && !chars[index - 1].is_whitespace() {
-            index -= 1;
-        }
-        index
-    }
-
-    /// Where the word after the cursor ends.
-    fn word_end(&self) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut index = self.cursor;
-        while index < chars.len() && chars[index].is_whitespace() {
-            index += 1;
-        }
-        while index < chars.len() && !chars[index].is_whitespace() {
-            index += 1;
-        }
-        index
+    /// Types `text` (one line) at the cursor.
+    pub fn insert(&mut self, text: &str) {
+        self.0.insert(text);
     }
 
     /// Handles a key press.
@@ -95,37 +49,30 @@ impl LineInput {
         let modifiers = keystroke.modifiers;
         // Ctrl on Linux, Alt (Option) on macOS: by word.
         let by_word = modifiers.control || modifiers.alt;
-        let (cursor, length) = (self.cursor, self.len());
+        let line = &mut self.0;
         match keystroke.key.as_str() {
             "enter" => return LineKey::Submit,
             "escape" => return LineKey::Cancel,
-            "backspace" if by_word => self.remove(self.word_start(), cursor),
-            "backspace" if modifiers.platform => self.remove(0, cursor),
-            "backspace" if cursor > 0 => self.remove(cursor - 1, cursor),
-            "delete" if by_word => {
-                let end = self.word_end();
-                self.remove(cursor, end);
-            }
-            "delete" if cursor < length => self.remove(cursor, cursor + 1),
-            "left" if by_word => self.cursor = self.word_start(),
-            "right" if by_word => self.cursor = self.word_end(),
-            "left" if modifiers.platform => self.cursor = 0,
-            "right" if modifiers.platform => self.cursor = length,
-            "left" => self.cursor = cursor.saturating_sub(1),
-            "right" => self.cursor = (cursor + 1).min(length),
-            "home" => self.cursor = 0,
-            "end" => self.cursor = length,
+            "backspace" if modifiers.platform => line.delete_to_start(),
+            "backspace" => line.backspace(by_word),
+            "delete" => line.delete(by_word),
+            "left" if modifiers.platform => line.move_to_start(),
+            "right" if modifiers.platform => line.move_to_end(),
+            "left" => line.move_left(by_word),
+            "right" => line.move_right(by_word),
+            "home" => line.move_to_start(),
+            "end" => line.move_to_end(),
             // Readline's: Ctrl+A / Ctrl+E start / end, Ctrl+U clears
             // before the cursor, Ctrl+W deletes a word.
-            "a" if modifiers.control => self.cursor = 0,
-            "e" if modifiers.control => self.cursor = length,
-            "u" if modifiers.control => self.remove(0, cursor),
-            "w" if modifiers.control => self.remove(self.word_start(), cursor),
-            "backspace" | "delete" | "up" | "down" | "tab" => {}
+            "a" if modifiers.control => line.move_to_start(),
+            "e" if modifiers.control => line.move_to_end(),
+            "u" if modifiers.control => line.delete_to_start(),
+            "w" if modifiers.control => line.backspace(true),
+            "up" | "down" | "tab" => {}
             _ if modifiers.control || modifiers.platform => return LineKey::Ignored,
             _ => match keystroke.key_char.as_deref() {
-                Some(typed) if !typed.chars().any(char::is_control) => self.insert(typed),
-                _ if keystroke.key == "space" => self.insert(" "),
+                Some(typed) if !typed.chars().any(char::is_control) => line.insert(typed),
+                _ if keystroke.key == "space" => line.insert(" "),
                 _ => return LineKey::Ignored,
             },
         }
@@ -142,22 +89,35 @@ impl LineInput {
 
     /// Copies the whole text.
     pub fn copy(&self, cx: &mut App) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
+        cx.write_to_clipboard(ClipboardItem::new_string(self.text().to_string()));
+    }
+
+    /// The text with a cursor bar character in it, for where a long line
+    /// must wrap (the narrow file tree).
+    pub fn text_with_bar(&self) -> String {
+        let (before, after) = self.0.split();
+        format!("{before}▏{after}")
     }
 
     /// The text with a cursor bar, in `color`.
-    pub fn render(&self, color: Rgba) -> impl IntoElement {
-        let split = self.byte_at(self.cursor);
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .whitespace_nowrap()
-            .text_color(color)
-            .child(self.text[..split].to_string())
-            .child(div().w(px(2.0)).h(px(15.0)).bg(chrome::accent()))
-            .child(self.text[split..].to_string())
+    pub fn render(&self, color: Rgba) -> impl IntoElement + use<> {
+        render_line(&self.0, color)
     }
+}
+
+/// `line` with a cursor bar, in `color`.
+pub fn render_line(line: &LineEdit, color: Rgba) -> impl IntoElement + use<> {
+    let (before, after) = line.split();
+    div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .whitespace_nowrap()
+        .text_color(color)
+        .child(before.to_string())
+        .child(div().w(px(2.0)).h(px(15.0)).bg(chrome::accent()))
+        .child(after.to_string())
 }
 
 /// The key context of a view with an input: `typing` (plus "TextArea",
@@ -231,5 +191,6 @@ mod tests {
         assert_eq!(input.text(), "perchè");
         press(&mut input, "left x");
         assert_eq!(input.text(), "perchxè");
+        assert_eq!(input.text_with_bar(), "perchx▏è");
     }
 }

@@ -19,6 +19,7 @@ use nt_project::EntryKind;
 use nt_project::file_ops::{self, Deleted};
 
 use super::{FileTreeEvent, FileTreeView};
+use crate::line_input::LineInput;
 
 /// A file command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub(super) enum TreeOp {
     Cut(PathBuf),
     /// Paste the copied or cut file into this folder.
     Paste(PathBuf),
+    CopyName(PathBuf),
     CopyPath(PathBuf),
     CopyRelativePath(PathBuf),
     OpenTerminal(PathBuf),
@@ -67,7 +69,7 @@ pub(super) enum NameFor {
 /// A name being typed.
 pub(super) struct NamePrompt {
     pub label: String,
-    pub text: String,
+    pub text: LineInput,
     pub purpose: NameFor,
 }
 
@@ -128,6 +130,8 @@ impl FileTreeView {
             items.push(item("Rename…", "r", TreeOp::Rename(path.to_path_buf())));
         }
         items.push(separator());
+        let name_label = if path.is_dir() { "Copy folder name" } else { "Copy file name" };
+        items.push(item(name_label, "", TreeOp::CopyName(path.to_path_buf())));
         items.push(item("Copy path", "c", TreeOp::CopyPath(path.to_path_buf())));
         items.push(item("Copy relative path", "C", TreeOp::CopyRelativePath(path.to_path_buf())));
         items.push(separator());
@@ -225,14 +229,14 @@ impl FileTreeView {
             TreeOp::NewFile(folder) => {
                 self.prompt = Some(NamePrompt {
                     label: format!("New file in {}/", relative(&folder)).replace("//", "/"),
-                    text: String::new(),
+                    text: LineInput::default(),
                     purpose: NameFor::NewFile(folder),
                 });
             }
             TreeOp::NewFolder(folder) => {
                 self.prompt = Some(NamePrompt {
                     label: format!("New folder in {}/", relative(&folder)).replace("//", "/"),
-                    text: String::new(),
+                    text: LineInput::default(),
                     purpose: NameFor::NewFolder(folder),
                 });
             }
@@ -240,7 +244,7 @@ impl FileTreeView {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.prompt = Some(NamePrompt {
                     label: format!("Rename {name} to"),
-                    text: name,
+                    text: LineInput::new(name),
                     purpose: NameFor::Rename(path),
                 });
             }
@@ -278,6 +282,11 @@ impl FileTreeView {
                     Err(error) => self.fail(error, cx),
                 }
             }
+            TreeOp::CopyName(path) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                self.say(format!("Copied {name}"), false, cx);
+            }
             TreeOp::CopyPath(path) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
                 self.say(format!("Copied {}", path.display()), false, cx);
@@ -306,9 +315,9 @@ impl FileTreeView {
         let root = self.tree.as_ref().map(|tree| tree.root().to_path_buf()).unwrap_or_default();
         let relative = |path: &Path| path.strip_prefix(&root).unwrap_or(path).display().to_string();
         let result = match &prompt.purpose {
-            NameFor::NewFile(folder) => file_ops::create(folder, &prompt.text),
-            NameFor::NewFolder(folder) => file_ops::create_folder(folder, &prompt.text),
-            NameFor::Rename(path) => file_ops::rename(path, &prompt.text),
+            NameFor::NewFile(folder) => file_ops::create(folder, prompt.text.text()),
+            NameFor::NewFolder(folder) => file_ops::create_folder(folder, prompt.text.text()),
+            NameFor::Rename(path) => file_ops::rename(path, prompt.text.text()),
         };
         match result {
             Ok(path) => {

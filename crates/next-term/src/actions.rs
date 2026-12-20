@@ -62,6 +62,7 @@ actions!(
         CloseOtherTabs,
         CloseTabsToTheRight,
         CloseAllTabs,
+        CopyTabFileName, // the tab's file name (its right-click menu)
         PreviousTab,
         FocusLeft,
         FocusRight,

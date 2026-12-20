@@ -129,7 +129,8 @@ impl HistoryView {
             div()
                 .flex()
                 .gap_2()
-                .child(div().text_color(chrome::view_active()).child(format!("Filter: {input}▏")))
+                .child(div().flex_shrink_0().text_color(chrome::view_active()).child("Filter:"))
+                .child(input.render(chrome::view_active()))
                 .child(div().text_color(chrome::hint_text()).truncate().child(
                     "author:  message words  pr  pr:123  since:2w  until:  changes:  path:  merges:no · Enter / Esc",
                 ))
@@ -145,10 +146,8 @@ impl HistoryView {
             div()
                 .flex()
                 .gap_2()
-                .child(div().text_color(chrome::view_active()).child(format!(
-                    "{}: {}▏",
-                    prompt.label, prompt.text
-                )))
+                .child(div().flex_shrink_0().text_color(chrome::view_active()).child(format!("{}:", prompt.label)))
+                .child(prompt.text.render(chrome::view_active()))
                 .child(div().text_color(chrome::hint_text()).child("Enter: create · Esc: cancel"))
                 .into_any_element()
         } else if let Some(search) = &self.search {
@@ -156,7 +155,6 @@ impl HistoryView {
                 SearchKind::Text => "Find",
                 SearchKind::Pickaxe => "Commits changing",
             };
-            let cursor = if search.typing { "▏" } else { "" };
             let hint = if search.typing {
                 "Enter: find · Esc: cancel"
             } else {
@@ -165,10 +163,12 @@ impl HistoryView {
             div()
                 .flex()
                 .gap_2()
-                .child(div().text_color(chrome::view_active()).child(format!(
-                    "{label}: {}{cursor}",
-                    search.text
-                )))
+                .child(div().flex_shrink_0().text_color(chrome::view_active()).child(format!("{label}:")))
+                .child(if search.typing {
+                    search.text.render(chrome::view_active()).into_any_element()
+                } else {
+                    div().text_color(chrome::view_active()).child(search.text.text().to_string()).into_any_element()
+                })
                 .child(div().text_color(chrome::hint_text()).child(hint))
                 .into_any_element()
         } else if let Some((text, is_error)) = &self.message {
@@ -227,7 +227,7 @@ impl HistoryView {
                     if this.filter.is_active() {
                         this.clear_filter(cx);
                     } else {
-                        this.filter_input = Some(String::new());
+                        this.filter_input = Some(crate::line_input::LineInput::default());
                         cx.notify();
                     }
                 })),

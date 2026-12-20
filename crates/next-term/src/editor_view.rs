@@ -45,6 +45,7 @@ use nt_editor::{
 };
 use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 
+use crate::line_input::{LineInput, LineKey, render_line};
 use crate::actions::{
     Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink, Cut, OpenOnRemote, ToggleAnalyze, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
     Save, SelectAll, SelectLine, ToggleComment, ToggleDiff, ToggleKeymap, ToggleLineNumbers,
@@ -81,7 +82,7 @@ struct AnalyzeView {
     /// The highlighted row.
     selected: usize,
     /// The grep being typed, if one is.
-    input: Option<String>,
+    input: Option<LineInput>,
     /// While typing: the rows the typed grep keeps, updated as it's typed
     /// (shown instead of the last stage), and the text they're for.
     preview: Option<(String, Vec<Row>)>,
@@ -585,7 +586,7 @@ impl EditorView {
         }
 
         if self.analyze.is_some() {
-            self.analyze_key(press, window, cx);
+            self.analyze_key(press, keystroke, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -1005,7 +1006,7 @@ impl EditorView {
     fn paste_string(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(input) = self.analyze.as_mut().and_then(|analyze| analyze.input.as_mut()) {
             if let Some(line) = crate::line_input::one_line(text) {
-                input.push_str(&line);
+                input.insert(&line);
                 cx.notify();
             }
             return;
@@ -1111,7 +1112,7 @@ impl EditorView {
     }
 
     /// A key in Analyze mode.
-    fn analyze_key(&mut self, press: KeyPress, window: &mut Window, cx: &mut Context<Self>) {
+    fn analyze_key(&mut self, press: KeyPress, keystroke: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let row_height = f32::from(self.font.row_height());
         let page = ((f32::from(window.viewport_size().height) / row_height) as usize)
             .saturating_sub(3)
@@ -1120,19 +1121,14 @@ impl EditorView {
 
         // Typing a grep: the rows follow what's typed.
         if let Some(input) = &mut analyze.input {
-            let before = input.clone();
-            match press.key {
-                Key::Char('u') if press.ctrl => input.clear(),
-                Key::Char(c) if !press.ctrl => input.push(c),
-                Key::Backspace => {
-                    input.pop();
-                }
-                Key::Escape => {
+            let before = input.text().to_string();
+            match input.key(keystroke) {
+                LineKey::Cancel => {
                     analyze.input = None;
                     analyze.end_preview();
                 }
-                Key::Enter => {
-                    let filter = input.trim().to_string();
+                LineKey::Submit => {
+                    let filter = input.text().trim().to_string();
                     analyze.input = None;
                     let ready = analyze.preview_task.is_none() && analyze.preview_error.is_none();
                     match analyze.preview.take() {
@@ -1157,13 +1153,13 @@ impl EditorView {
                         }
                     }
                 }
-                _ => {}
+                LineKey::Changed | LineKey::Ignored => {}
             }
             let changed = self
                 .analyze
                 .as_ref()
                 .and_then(|analyze| analyze.input.as_ref())
-                .is_some_and(|input| *input != before);
+                .is_some_and(|input| input.text() != before);
             if changed {
                 self.update_preview(cx);
             }
@@ -1202,7 +1198,7 @@ impl EditorView {
             }
             // Type a grep.
             (Key::Char('/' | '|' | 'i' | 'a'), false) => {
-                analyze.input = Some(String::new());
+                analyze.input = Some(LineInput::default());
                 analyze.anchor_line = analyze.selected_line();
                 analyze.error = None;
             }
@@ -1237,7 +1233,7 @@ impl EditorView {
     /// typing doesn't start a grep per key), and shows its result.
     fn update_preview(&mut self, cx: &mut Context<Self>) {
         let Some(analyze) = &mut self.analyze else { return };
-        let Some(typed) = analyze.input.as_ref().map(|input| input.trim().to_string()) else {
+        let Some(typed) = analyze.input.as_ref().map(|input| input.text().trim().to_string()) else {
             return;
         };
         if typed.is_empty() {
@@ -1263,7 +1259,7 @@ impl EditorView {
                 let still_typed = analyze
                     .input
                     .as_ref()
-                    .is_some_and(|input| input.trim() == typed);
+                    .is_some_and(|input| input.text().trim() == typed);
                 if !still_typed {
                     return;
                 }
@@ -1671,18 +1667,19 @@ impl EditorView {
         );
 
         // Middle: command line, leader hints, a message, or nothing.
-        let middle = if let Some((prompt, text)) = editor.command_line() {
-            match (self.keymap, prompt) {
-                (Keymap::VsCode, '/') => format!("Find: {text}▏  (Enter: next match, Esc: cancel)"),
-                (Keymap::VsCode, _) => format!("Go to line: {text}▏"),
-                _ => format!("{prompt}{text}"),
-            }
+        let middle = if let Some((prompt, line)) = editor.command_line() {
+            let (label, hint) = match (self.keymap, prompt) {
+                (Keymap::VsCode, '/') => ("Find: ".to_string(), "(Enter: next match, Esc: cancel)"),
+                (Keymap::VsCode, _) => ("Go to line: ".to_string(), ""),
+                _ => (prompt.to_string(), ""),
+            };
+            typed_line(label, render_line(line, chrome::bar_text()), hint.to_string())
         } else if self.diff_view.is_some() {
-            "Diff against HEAD (Esc or q to close)".to_string()
+            "Diff against HEAD (Esc or q to close)".into_any_element()
         } else if let Some(message) = self.transient_message.as_deref().or(editor.message()) {
-            message.to_string()
+            message.to_string().into_any_element()
         } else {
-            String::new()
+            gpui::Empty.into_any_element()
         };
         bar = bar.child(div().flex_1().truncate().child(middle));
 
@@ -1792,23 +1789,25 @@ impl EditorView {
             } else {
                 format!("{} | ", analyze.pipeline())
             };
-            match &analyze.preview_error {
-                Some(error) => format!("{before}grep {input}▏   ({error})"),
-                None => format!("{before}grep {input}▏   (Enter: keep, Esc: cancel)"),
-            }
+            let hint = match &analyze.preview_error {
+                Some(error) => format!("({error})"),
+                None => "(Enter: keep, Esc: cancel)".to_string(),
+            };
+            typed_line(format!("{before}grep "), input.render(chrome::bar_text()), hint)
         } else if analyze.task.is_some() {
-            format!("Running grep… {}", analyze.pipeline())
+            format!("Running grep… {}", analyze.pipeline()).into_any_element()
         } else if let Some(error) = &analyze.error {
-            format!("grep: {error}")
+            format!("grep: {error}").into_any_element()
         } else if let Some(message) = &self.transient_message {
-            message.clone()
+            message.clone().into_any_element()
         } else if analyze.filters.is_empty() {
-            "/ grep (e.g. -i error, -v debug, -C 2 panic) · Enter open line · Esc back".into()
+            "/ grep (e.g. -i error, -v debug, -C 2 panic) · Enter open line · Esc back".into_any_element()
         } else {
             format!(
                 "{}   (/ grep more, Backspace undo, c clear, Enter open line)",
                 analyze.pipeline()
             )
+            .into_any_element()
         };
         let middle_color = if analyze.error.is_some() && analyze.input.is_none() {
             chrome::error_text()
@@ -1829,6 +1828,19 @@ impl EditorView {
         )
         .child(div().px_2().child(position))
     }
+}
+
+/// A line being typed in the status line: what it's for, the text with its
+/// cursor, and a hint.
+fn typed_line(label: String, input: impl IntoElement, hint: String) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .child(div().flex_shrink_0().whitespace_nowrap().child(label))
+        .child(input)
+        .child(div().pl_3().child(hint))
+        .into_any_element()
 }
 
 /// Opens `url` in the default browser.

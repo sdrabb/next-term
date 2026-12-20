@@ -17,7 +17,7 @@
 //! responsive on large projects; results of outdated queries are dropped.
 //!
 //! Keys: type to filter, Up/Down or Ctrl+N/Ctrl+P (also Ctrl+J/Ctrl+K) to
-//! move, Enter to open, Escape to close, Ctrl+U to clear the query.
+//! move, Enter to open, Escape to close; the query is a [`LineInput`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +33,7 @@ use gpui::{
 use nt_project::{PathFilter, build_query, fuzzy_filter, list_files, search_project};
 
 use crate::chrome;
+use crate::line_input::{LineInput, LineKey};
 use crate::syntax_theme;
 
 /// Most files the finder lists (protects against enormous trees).
@@ -165,12 +166,12 @@ static LAST_PATH_FILTER: std::sync::Mutex<(String, String)> =
 /// The picker popup.
 pub struct Picker {
     kind: PickerKind,
-    query: String,
+    query: LineInput,
     /// For Search: "files to include" / "files to exclude" (comma-separated
     /// globs, see `nt_project::path_filter`), which one typing goes to, and
     /// a mistake in them.
-    include: String,
-    exclude: String,
+    include: LineInput,
+    exclude: LineInput,
     field: Field,
     filter_error: Option<String>,
     /// For fuzzy kinds: everything that can be listed.
@@ -214,9 +215,9 @@ impl Picker {
     fn empty(kind: PickerKind, cx: &mut Context<Self>) -> Self {
         Self {
             kind,
-            query: String::new(),
-            include: LAST_PATH_FILTER.lock().map(|last| last.0.clone()).unwrap_or_default(),
-            exclude: LAST_PATH_FILTER.lock().map(|last| last.1.clone()).unwrap_or_default(),
+            query: LineInput::default(),
+            include: LineInput::new(LAST_PATH_FILTER.lock().map(|last| last.0.clone()).unwrap_or_default()),
+            exclude: LineInput::new(LAST_PATH_FILTER.lock().map(|last| last.1.clone()).unwrap_or_default()),
             field: Field::Query,
             filter_error: None,
             candidates: Arc::new(Vec::new()),
@@ -439,7 +440,7 @@ impl Picker {
         picker.root = root;
         if let Some(query) = query {
             // Selected text is looked for as written (no regex).
-            picker.query = regex_escape_simple(&query);
+            picker.query = LineInput::new(regex_escape_simple(&query));
             picker.refresh(cx);
         }
         picker
@@ -455,7 +456,7 @@ impl Picker {
         self.cancel_search.store(true, Ordering::Relaxed);
         self.cancel_search = Arc::new(AtomicBool::new(false));
 
-        let query = self.query.clone();
+        let query = self.query.text().to_string();
         let kind = self.kind;
         let work = match kind {
             PickerKind::Lines => {
@@ -494,9 +495,9 @@ impl Picker {
                 let root = self.root.clone();
                 let cancel = self.cancel_search.clone();
                 if let Ok(mut last) = LAST_PATH_FILTER.lock() {
-                    *last = (self.include.clone(), self.exclude.clone());
+                    *last = (self.include.text().to_string(), self.exclude.text().to_string());
                 }
-                let filter = match PathFilter::new(&self.include, &self.exclude) {
+                let filter = match PathFilter::new(self.include.text(), self.exclude.text()) {
                     Ok(filter) => {
                         self.filter_error = None;
                         filter
@@ -578,10 +579,10 @@ impl Picker {
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
-        if modifiers.platform {
+        let key = keystroke.key.as_str();
+        if modifiers.platform && !matches!(key, "left" | "right" | "backspace") {
             return; // App shortcuts (Cmd+...) keep working.
         }
-        let key = keystroke.key.as_str();
         // Search: Tab / Shift+Tab move between the query and the
         // include / exclude boxes.
         if self.kind == PickerKind::Search && key == "tab" {
@@ -600,29 +601,23 @@ impl Picker {
             (_, "up") | (true, "p") | (true, "k") => self.move_selection(-1, cx),
             (_, "pagedown") => self.move_selection(VISIBLE_ROWS as isize, cx),
             (_, "pageup") => self.move_selection(-(VISIBLE_ROWS as isize), cx),
-            (true, "u") => {
-                self.typed().clear();
-                self.refresh(cx);
-            }
-            (_, "backspace") => {
-                if self.typed().pop().is_some() {
+            _ => {
+                let before = self.typed().text().to_string();
+                if self.typed().key(keystroke) == LineKey::Ignored {
+                    return;
+                }
+                // Only moving the cursor keeps the results as they are.
+                if self.typed().text() != before {
                     self.refresh(cx);
                 }
+                cx.notify();
             }
-            (false, _) => {
-                let Some(text) = keystroke.key_char.as_deref() else {
-                    return;
-                };
-                self.typed().push_str(text);
-                self.refresh(cx);
-            }
-            _ => return,
         }
         cx.stop_propagation();
     }
 
     /// The text typing goes to.
-    fn typed(&mut self) -> &mut String {
+    fn typed(&mut self) -> &mut LineInput {
         match self.field {
             Field::Query => &mut self.query,
             Field::Include => &mut self.include,
@@ -632,7 +627,7 @@ impl Picker {
 
     /// The include / exclude lines under a project search's query.
     fn render_path_filters(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let line = |field: Field, label: &'static str, text: &str, placeholder: &'static str| {
+        let line = |field: Field, label: &'static str, input: &LineInput, placeholder: &'static str| {
             let active = self.field == field;
             div()
                 .id(label)
@@ -650,11 +645,8 @@ impl Picker {
                         .text_color(if active { chrome::accent() } else { chrome::hint_text() })
                         .child(label),
                 )
-                .child(div().text_color(syntax_theme::text()).child(text.to_string()))
-                .when(active, |line| {
-                    line.child(div().w(px(2.0)).h(px(14.0)).bg(syntax_theme::cursor()))
-                })
-                .when(text.is_empty() && !active, |line| {
+                .child(render_input(input, active))
+                .when(input.text().is_empty() && !active, |line| {
                     line.child(div().text_color(chrome::hint_text()).child(placeholder))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -742,7 +734,7 @@ impl Render for Picker {
         } else {
             self.rows.len().to_string()
         };
-        let hint = match (self.kind.is_fuzzy(), self.query.is_empty()) {
+        let hint = match (self.kind.is_fuzzy(), self.query.text().is_empty()) {
             (false, true) => "type to search (regex; lowercase ignores case)",
             _ => "",
         };
@@ -759,7 +751,7 @@ impl Render for Picker {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(|this, _: &crate::actions::Paste, _, cx| {
                 if let Some(line) = crate::line_input::clipboard_line(cx) {
-                    this.typed().push_str(&line);
+                    this.typed().insert(&line);
                     this.refresh(cx);
                 }
             }))
@@ -768,7 +760,7 @@ impl Render for Picker {
                 gpui::MouseButton::Middle,
                 cx.listener(|this, _, _, cx| {
                     if let Some(line) = crate::primary::get(cx).and_then(|text| crate::line_input::one_line(&text)) {
-                        this.typed().push_str(&line);
+                        this.typed().insert(&line);
                         this.refresh(cx);
                     }
                     cx.stop_propagation();
@@ -796,7 +788,7 @@ impl Render for Picker {
                     .child(div().flex_1().child(self.kind.title()))
                     .child(status),
             )
-            // The query, with a cursor bar after it.
+            // The query, with its cursor.
             .child(
                 div()
                     .flex()
@@ -807,10 +799,7 @@ impl Render for Picker {
                     .border_color(chrome::divider())
                     .text_color(syntax_theme::text())
                     .child(div().text_color(chrome::accent()).child("› "))
-                    .child(self.query.clone())
-                    .when(self.field == Field::Query, |line| {
-                        line.child(div().w(px(2.0)).h(px(16.0)).bg(syntax_theme::cursor()))
-                    })
+                    .child(render_input(&self.query, self.field == Field::Query))
                     .child(div().pl_3().text_color(chrome::hint_text()).child(hint)),
             )
             .when(self.kind == PickerKind::Search, |picker| {
@@ -825,6 +814,16 @@ impl Render for Picker {
                 .track_scroll(&self.scroll)
                 .h(px(ROW_HEIGHT * VISIBLE_ROWS as f32)),
             )
+    }
+}
+
+/// What's typed in one of the popup's lines, with the cursor if typing goes
+/// there.
+fn render_input(input: &LineInput, active: bool) -> AnyElement {
+    if active {
+        input.render(syntax_theme::text()).into_any_element()
+    } else {
+        div().text_color(syntax_theme::text()).child(input.text().to_string()).into_any_element()
     }
 }
 

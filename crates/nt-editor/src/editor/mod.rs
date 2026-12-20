@@ -35,6 +35,7 @@
 use ropey::Rope;
 
 use crate::buffer::Buffer;
+use crate::line_edit::LineEdit;
 use crate::motion::{self, Position};
 
 mod commands;
@@ -253,7 +254,7 @@ pub struct Editor {
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
     /// Text typed after `:` or `/`.
-    command_line: String,
+    command_line: LineEdit,
     /// The last search, for `n` and `N`.
     last_search: Option<String>,
     /// A message for the status line (errors, "written", ...).
@@ -289,7 +290,7 @@ impl Editor {
             register: Register::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            command_line: String::new(),
+            command_line: LineEdit::default(),
             last_search: None,
             message: None,
             viewport_lines: 30,
@@ -323,7 +324,7 @@ impl Editor {
     }
 
     /// The command line being typed, with its prompt (`:` or `/`).
-    pub fn command_line(&self) -> Option<(char, &str)> {
+    pub fn command_line(&self) -> Option<(char, &LineEdit)> {
         match self.mode {
             Mode::CommandLine(CommandKind::Command) => Some((':', &self.command_line)),
             Mode::CommandLine(CommandKind::Search) => Some(('/', &self.command_line)),
@@ -406,7 +407,7 @@ impl Editor {
         }
         if let Mode::CommandLine(_) = self.mode {
             self.command_line
-                .push_str(text.lines().next().unwrap_or_default());
+                .insert(text.lines().next().unwrap_or_default());
             return;
         }
         if self.keymap == Keymap::VsCode {
@@ -946,7 +947,7 @@ impl Editor {
 
     fn enter_command_line(&mut self, kind: CommandKind) {
         self.reset_pending();
-        self.command_line.clear();
+        self.command_line = LineEdit::default();
         self.mode = Mode::CommandLine(kind);
     }
 
@@ -1075,11 +1076,12 @@ impl Editor {
     // ----- Command line ---------------------------------------------------------
 
     fn command_line_key(&mut self, kind: CommandKind, press: KeyPress) -> bool {
+        let by_word = press.ctrl || press.alt;
         match press.key {
             Key::Escape => self.mode = self.base_mode(),
             Key::Enter => {
                 self.mode = self.base_mode();
-                let input = std::mem::take(&mut self.command_line);
+                let input = std::mem::take(&mut self.command_line).text().to_string();
                 match kind {
                     CommandKind::Command => self.run_command(input.trim()),
                     // VS Code's find selects the match.
@@ -1093,11 +1095,19 @@ impl Editor {
                 }
             }
             Key::Backspace => {
-                if self.command_line.pop().is_none() {
+                if self.command_line.text().is_empty() {
                     self.mode = self.base_mode();
                 }
+                self.command_line.backspace(by_word);
             }
-            Key::Char(ch) if !press.ctrl => self.command_line.push(ch),
+            Key::Delete => self.command_line.delete(by_word),
+            Key::Left => self.command_line.move_left(by_word),
+            Key::Right => self.command_line.move_right(by_word),
+            Key::Home => self.command_line.move_to_start(),
+            Key::End => self.command_line.move_to_end(),
+            Key::Char('u') if press.ctrl => self.command_line.delete_to_start(),
+            Key::Char('w') if press.ctrl => self.command_line.backspace(true),
+            Key::Char(ch) if !press.ctrl => self.command_line.insert(ch.encode_utf8(&mut [0; 4])),
             _ => {}
         }
         true

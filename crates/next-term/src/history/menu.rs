@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use gpui::{ClipboardItem, Context, Pixels, Point};
 use nt_git::{Commit, CommitFile, RefKind, Repository, ResetMode};
 
+use crate::line_input::LineInput;
 use super::{HistoryEvent, HistoryView};
 
 /// What a menu entry does.
@@ -81,7 +82,7 @@ pub(super) struct Question {
 /// A name being typed for a new branch or tag.
 pub(super) struct Prompt {
     pub label: &'static str,
-    pub text: String,
+    pub text: LineInput,
     pub op: Op,
 }
 
@@ -309,11 +310,11 @@ impl HistoryView {
             }
             Op::NewBranch { switch, .. } => {
                 let label = if *switch { "New branch (checked out)" } else { "New branch" };
-                self.prompt = Some(Prompt { label, text: String::new(), op });
+                self.prompt = Some(Prompt { label, text: LineInput::default(), op });
                 return;
             }
             Op::NewTag(_) => {
-                self.prompt = Some(Prompt { label: "New tag", text: String::new(), op });
+                self.prompt = Some(Prompt { label: "New tag", text: LineInput::default(), op });
                 return;
             }
             // Checking out is easy to undo, and git refuses if it would
@@ -350,7 +351,7 @@ impl HistoryView {
     /// Enter on the name prompt: runs its command with the name.
     pub(super) fn submit_prompt(&mut self, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
-        let name = prompt.text.trim().to_string();
+        let name = prompt.text.text().trim().to_string();
         let op = match prompt.op {
             Op::NewBranch { commit, switch } => GitWithName::Branch { commit, switch, name },
             Op::NewTag(commit) => GitWithName::Tag { commit, name },
