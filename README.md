@@ -204,6 +204,7 @@ Built in: Catppuccin Mocha (default) and Latte (light), Dracula, Gruvbox
 Dark, Nord, One Dark, Solarized Dark and Light, Spacemacs Dark, Tokyo Night,
 Zenburn, Spacegray, Base16 Eighties (with Solarized Light and Spacemacs
 Dark, the themes of [makohoek's Spacemacs setup](https://github.com/makohoek/dotfiles/tree/master/spacemacs)),
+Modus Vivendi from [modus-themes](https://github.com/protesilaos/modus-themes),
 and all 40 [ef-themes](https://github.com/protesilaos/ef-themes) by
 Protesilaos Stavrou (ef-duo-dark, ef-duo-light, ef-dream, ef-winter,
 ef-summer, ef-elea-dark, ef-maris-light, colour-blind-safe
