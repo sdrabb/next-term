@@ -21,6 +21,8 @@
 //!   remove some text (`git log -S`); `y` copies the commit id; `o` opens
 //!   the file; `r` refreshes; `q` or Escape leaves.
 //! - With a file set (`SPC g f` in an editor) only its history is shown.
+//! - `f` filters the commits by author, message, date, changed text, ...
+//!   (see `filter.rs`); the graph is a plain list while filtering.
 //! - The details and diff are text that can be selected with the mouse and
 //!   copied (Ctrl+Shift+C, Ctrl+C, `y`); see `text.rs`.
 //! - Right-click a commit for git commands (check out, branch, tag,
@@ -30,6 +32,7 @@
 //!
 //! Git runs on background threads, so the view never waits for it.
 
+mod filter;
 mod menu;
 mod render;
 mod text;
@@ -44,7 +47,7 @@ use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Pixels,
     Point, ScrollStrategy, Task, UniformListScrollHandle, Window, point, px,
 };
-use nt_git::{Commit, CommitDetails, GraphRow, LineKind, LogOptions, Repository};
+use nt_git::{Commit, CommitDetails, GraphRow, LineKind, LogFilter, LogOptions, Repository};
 
 use crate::font::{CellMetrics, FontSettings};
 use menu::{Menu, Prompt, Question};
@@ -118,6 +121,11 @@ pub struct HistoryView {
     all: bool,
     /// Only the history of this path (relative to the repository).
     path: Option<String>,
+    /// Which commits to show, and the filter line as typed (`f`).
+    filter: LogFilter,
+    filter_text: String,
+    /// The filter line while it's being edited.
+    filter_input: Option<String>,
     /// How many commits to read.
     limit: usize,
     commits: Vec<Commit>,
@@ -181,6 +189,9 @@ impl HistoryView {
             repo: None,
             all: true,
             path: None,
+            filter: LogFilter::default(),
+            filter_text: String::new(),
+            filter_input: None,
             limit: PAGE,
             commits: Vec::new(),
             graph: Vec::new(),
@@ -250,6 +261,7 @@ impl HistoryView {
             all: self.all,
             path: self.path.clone(),
             limit: self.limit,
+            filter: self.filter.clone(),
         }
     }
 
@@ -284,7 +296,16 @@ impl HistoryView {
                         this.details = None;
                         let selected_id = this.selected_commit().map(|commit| commit.id.clone());
                         this.repo = Some(repo);
-                        this.graph = nt_git::graph(&commits);
+                        // Filtered commits skip their parents: the graph's
+                        // lines would lead nowhere, so it's a plain list.
+                        this.graph = if this.filter.is_active() {
+                            commits
+                                .iter()
+                                .map(|_| GraphRow { column: 0, lines: Vec::new(), width: 1 })
+                                .collect()
+                        } else {
+                            nt_git::graph(&commits)
+                        };
                         this.commits = commits;
                         this.selected = selected_id
                             .and_then(|id| this.commits.iter().position(|c| c.id == id))
@@ -541,6 +562,34 @@ impl HistoryView {
         self.reload(cx);
     }
 
+    /// Applies filter line `text` (empty: no filter). A mistake in it is
+    /// shown, and the line stays open to fix it.
+    fn apply_filter(&mut self, text: &str, cx: &mut Context<Self>) {
+        match filter::parse(text) {
+            Ok(parsed) => {
+                self.filter = parsed.filter;
+                if parsed.path.is_some() {
+                    self.path = parsed.path;
+                }
+                self.filter_text = text.trim().to_string();
+                self.filter_input = None;
+                self.limit = PAGE;
+                self.message = None;
+                self.reload(cx);
+            }
+            Err(error) => {
+                self.message = Some((format!("Filter: {error}"), true));
+                self.filter_input = Some(text.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Removes the filter.
+    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        self.apply_filter("", cx);
+    }
+
     fn copy_id(&mut self, cx: &mut Context<Self>) {
         if let Some(commit) = self.selected_commit() {
             let id = commit.id.clone();
@@ -719,6 +768,30 @@ impl HistoryView {
             return cx.notify();
         }
 
+        // Editing the filter line.
+        if let Some(input) = &mut self.filter_input {
+            match key {
+                "escape" => self.filter_input = None,
+                "enter" => {
+                    let text = input.clone();
+                    self.apply_filter(&text, cx);
+                }
+                "backspace" => {
+                    input.pop();
+                }
+                "space" => input.push(' '),
+                _ => {
+                    if let Some(text) = &keystroke.key_char
+                        && !text.chars().any(char::is_control)
+                    {
+                        input.push_str(text);
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return cx.notify();
+        }
+
         // Typing a search.
         if let Some(search) = &mut self.search
             && search.typing
@@ -755,6 +828,11 @@ impl HistoryView {
             (_, "y") => self.copy_id(cx),
             (_, "escape") if self.selection.is_some_and(|(a, h)| a != h) => self.selection = None,
             (_, "o") => self.open_file(cx),
+            (_, "f") => {
+                self.filter_input = Some(self.filter_text.clone());
+                self.search = None;
+            }
+            (_, "F") if self.filter.is_active() => self.clear_filter(cx),
             (_, "F") if self.path.is_some() => self.clear_path(cx),
             (_, "q") => cx.emit(HistoryEvent::Close),
             (_, "escape") if self.search.is_some() => self.search = None,

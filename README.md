@@ -248,6 +248,16 @@ Changes view does); F10, `q` or Escape go back.
   "containing"). `n` / `N` go to the next / previous match.
 - `y` copies the commit id; `o` (or a double-click on a file) opens the
   file in the editor; `r` refreshes.
+- **Filter (`f`):** type what to keep, like `author:alberto since:2w
+  fix crash`. Plain words (or `message:` / `m:`) are looked for in the
+  message, all of them, in any case; `author:` / `a:` and `committer:` /
+  `c:` match a name or email; `since:` / `until:` take `3h`, `2d`, `2w`,
+  `6mo`, `1y` or any date git reads (`2026-01-31`, `yesterday`);
+  `changes:` / `s:` keeps commits adding or removing that text; `path:`
+  limits to a file or folder; `merges:no` / `merges:only`. Quotes keep
+  spaces (`a:"Ann Lee"`). The header shows the filter; click it or press
+  `F` to remove it. Right-click a commit → "Only commits by …". While
+  filtering, commits are listed without the graph.
 - **Select and copy:** drag over the details, message or diff to select
   text (double-click: a word, triple-click: a line, Shift+click extends);
   Ctrl+Shift+C, Ctrl+C or `y` copies it (with nothing selected: the

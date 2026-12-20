@@ -67,6 +67,70 @@ pub struct LogOptions {
     pub path: Option<String>,
     /// At most this many commits (0: no limit).
     pub limit: usize,
+    /// Which commits to keep (by author, message, date, ...).
+    pub filter: LogFilter,
+}
+
+/// Keeps only some commits, with git's own `log` options. Text fields are
+/// regular expressions, matched ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogFilter {
+    /// `--author`: the author's name or email.
+    pub author: Option<String>,
+    /// `--committer`.
+    pub committer: Option<String>,
+    /// `--grep`, each: words in the message (all must match).
+    pub message: Vec<String>,
+    /// `--since` / `--until`: dates as git reads them ("2 weeks ago",
+    /// "2026-01-31", "yesterday").
+    pub since: Option<String>,
+    pub until: Option<String>,
+    /// `-S`: commits adding or removing this text.
+    pub changes: Option<String>,
+    /// `Some(false)`: no merges (`--no-merges`); `Some(true)`: only merges.
+    pub merges: Option<bool>,
+}
+
+impl LogFilter {
+    /// Whether it keeps only some commits.
+    pub fn is_active(&self) -> bool {
+        *self != LogFilter::default()
+    }
+
+    /// The `git log` arguments.
+    fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(author) = &self.author {
+            args.push(format!("--author={author}"));
+        }
+        if let Some(committer) = &self.committer {
+            args.push(format!("--committer={committer}"));
+        }
+        for words in &self.message {
+            args.push(format!("--grep={words}"));
+        }
+        if self.message.len() > 1 {
+            args.push("--all-match".into());
+        }
+        if self.author.is_some() || self.committer.is_some() || !self.message.is_empty() {
+            args.push("--regexp-ignore-case".into());
+        }
+        if let Some(since) = &self.since {
+            args.push(format!("--since={since}"));
+        }
+        if let Some(until) = &self.until {
+            args.push(format!("--until={until}"));
+        }
+        if let Some(text) = &self.changes {
+            args.push(format!("-S{text}"));
+        }
+        match self.merges {
+            Some(false) => args.push("--no-merges".into()),
+            Some(true) => args.push("--merges".into()),
+            None => {}
+        }
+        args
+    }
 }
 
 /// A file a commit changed.
@@ -107,6 +171,8 @@ impl Repository {
         if options.limit > 0 {
             args.push(&limit);
         }
+        let filter_args = options.filter.args();
+        args.extend(filter_args.iter().map(String::as_str));
         if options.all {
             args.push("--all");
         } else {
@@ -529,5 +595,25 @@ mod tests {
 
         let found = repo.log_pickaxe(&LogOptions { all: true, ..LogOptions::default() }, "two").unwrap();
         assert_eq!(found.len(), 1);
+
+        // Filters: by message, author, changed text, dates.
+        let only = |filter: LogFilter| {
+            repo.log(&LogOptions { all: true, filter, ..LogOptions::default() })
+                .unwrap()
+                .into_iter()
+                .map(|commit| commit.id)
+                .collect::<Vec<_>>()
+        };
+        let by_message = only(LogFilter { message: vec!["SIDE".into()], ..LogFilter::default() });
+        assert_eq!(by_message.len(), 1, "case-insensitive message match");
+        assert_eq!(only(LogFilter { author: Some("t".into()), ..LogFilter::default() }).len(), 3);
+        assert!(only(LogFilter { author: Some("nobody".into()), ..LogFilter::default() }).is_empty());
+        assert_eq!(only(LogFilter { changes: Some("more".into()), ..LogFilter::default() }).len(), 1);
+        assert!(only(LogFilter { until: Some("2000-01-01".into()), ..LogFilter::default() }).is_empty());
+        assert_eq!(
+            only(LogFilter { message: vec!["on".into(), "main".into()], ..LogFilter::default() }).len(),
+            1,
+            "all words must match"
+        );
     }
 }

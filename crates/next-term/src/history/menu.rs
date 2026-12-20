@@ -23,6 +23,8 @@ pub(super) enum Op {
     OpenFile(PathBuf),
     /// Show only this path's history (relative to the repository).
     FileHistory(String),
+    /// Set the filter line to this.
+    Filter(String),
     Checkout(String),
     /// Ask for a name, then create a branch at the commit (and check it
     /// out if `switch`).
@@ -89,6 +91,11 @@ pub(super) fn commit_menu(commit: &Commit, branch: &str) -> Vec<MenuItem> {
         MenuItem::new("Copy commit id", Op::Copy(id.clone(), "commit id")),
         MenuItem::new("Copy short id", Op::Copy(short.clone(), "short id")),
         MenuItem::new("Copy message", Op::Copy(commit.subject.clone(), "message")),
+        MenuItem::separator(),
+        MenuItem::new(
+            format!("Only commits by {}", commit.author),
+            Op::Filter(format!("author:\"{}\"", regex_escape(&commit.author))),
+        ),
         MenuItem::separator(),
     ];
 
@@ -277,6 +284,10 @@ impl HistoryView {
                 cx.emit(HistoryEvent::OpenFile(path.clone()));
                 return;
             }
+            Op::Filter(text) => {
+                self.apply_filter(text, cx);
+                return;
+            }
             Op::FileHistory(path) => {
                 self.path = Some(path.clone());
                 self.limit = super::PAGE;
@@ -395,6 +406,19 @@ enum GitWithName {
     Tag { commit: String, name: String },
 }
 
+/// `text` with regular expression characters escaped (names are matched
+/// as regular expressions by `git log --author`).
+fn regex_escape(text: &str) -> String {
+    let mut escaped = String::new();
+    for c in text.chars() {
+        if ".*+?()[]{}|^$\\".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 /// A branch name as is, a commit id shortened.
 fn short_ref(target: &str) -> String {
     let is_id = target.len() == 40 && target.chars().all(|c| c.is_ascii_hexdigit());
@@ -429,6 +453,8 @@ mod tests {
         assert!(labels.contains(&"Delete branch feature"));
         assert!(labels.contains(&"Delete tag v1"));
         assert!(items.iter().any(|item| item.op == Some(Op::Checkout("feature".into()))));
+        assert!(labels.contains(&"Only commits by A"));
+        assert_eq!(regex_escape("J. Doe (x)"), r"J\. Doe \(x\)");
         assert_eq!(short_ref(&"c".repeat(40)), "cccccccc");
         assert_eq!(short_ref("origin/main"), "origin/main");
     }

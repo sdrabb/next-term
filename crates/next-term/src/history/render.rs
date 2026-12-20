@@ -125,7 +125,16 @@ impl HistoryView {
             .and_then(|repo| repo.root().file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let middle: AnyElement = if let Some(question) = &self.question {
+        let middle: AnyElement = if let Some(input) = &self.filter_input {
+            div()
+                .flex()
+                .gap_2()
+                .child(div().text_color(chrome::view_active()).child(format!("Filter: {input}▏")))
+                .child(div().text_color(chrome::hint_text()).truncate().child(
+                    "author:  message words  since:2w  until:  changes:  path:  merges:no · Enter / Esc",
+                ))
+                .into_any_element()
+        } else if let Some(question) = &self.question {
             div()
                 .flex()
                 .gap_2()
@@ -176,7 +185,7 @@ impl HistoryView {
             div()
                 .truncate()
                 .text_color(chrome::hint_text())
-                .child("right-click: git · a all branches · / find · S commits changing text · Tab files/diff · y copy · q leave")
+                .child("right-click: git · f filter · a all branches · / find · Tab files/diff · y copy · q leave")
                 .into_any_element()
         };
 
@@ -204,6 +213,24 @@ impl HistoryView {
                     b.bg(chrome::accent()).text_color(chrome::text_on_accent())
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
+            )
+            .child(
+                button("history-filter", if self.filter.is_active() {
+                    format!("filter: {}  ×", self.filter_text)
+                } else {
+                    "Filter…".to_string()
+                })
+                .when(self.filter.is_active(), |b| {
+                    b.bg(chrome::accent()).text_color(chrome::text_on_accent())
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.filter.is_active() {
+                        this.clear_filter(cx);
+                    } else {
+                        this.filter_input = Some(String::new());
+                        cx.notify();
+                    }
+                })),
             )
             .when_some(self.path.clone(), |header, path| {
                 header.child(

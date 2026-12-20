@@ -34,7 +34,7 @@ use anyhow::{Context as _, bail};
 
 pub use diff::{DiffLine, FileDiff, Hunk, LineKind};
 pub use log::{
-    Commit, CommitDetails, CommitFile, GraphLine, GraphRow, LogOptions, RefKind, RefLabel, graph,
+    Commit, CommitDetails, CommitFile, GraphLine, GraphRow, LogFilter, LogOptions, RefKind, RefLabel, graph,
 };
 pub use ops::ResetMode;
 pub use status::{ChangeKind, FileEntry, Status};
