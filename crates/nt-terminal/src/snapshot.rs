@@ -31,6 +31,10 @@ pub struct Snapshot {
     pub background: Rgb,
     /// The colour to draw the cursor in.
     pub cursor_color: Rgb,
+    /// Lines of history above the screen (none on the alternate screen).
+    pub history: usize,
+    /// How many lines up into the history the view is scrolled.
+    pub scrolled_up: usize,
     /// True when the user has scrolled up into the history.
     pub is_scrolled_back: bool,
 }
@@ -158,8 +162,22 @@ impl Snapshot {
             cursor,
             background: default_bg,
             cursor_color: theme.cursor,
+            history: grid.history_size(),
+            scrolled_up: display_offset.max(0) as usize,
             is_scrolled_back: display_offset > 0,
         }
+    }
+
+    /// How many columns the visible rows use, up to the last cell that
+    /// shows something (a character or a background).
+    pub fn used_columns(&self) -> usize {
+        let used = |row: usize| {
+            self.row(row)
+                .iter()
+                .rposition(|cell| cell.ch != ' ' || cell.bg != self.background)
+                .map_or(0, |last| last + 1)
+        };
+        (0..self.rows).map(used).max().unwrap_or(0)
     }
 
     /// The cells of one row, left to right.

@@ -40,6 +40,7 @@ mod history;
 mod leader;
 mod netroute;
 mod picker;
+mod primary;
 mod route_view;
 mod scrollbar;
 mod syntax_theme;

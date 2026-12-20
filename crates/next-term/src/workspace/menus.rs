@@ -19,7 +19,7 @@ use crate::actions::{
     BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink,
     Cut, OpenOnRemote,
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
-    OpenFile, OpenFolder, OpenMenu, Paste, RecentFiles, RecentFilesEverywhere, Redo, ResetFontSize, ResetTerminal,
+    OpenFile, OpenFolder, OpenMenu, Paste, RecentFiles, RecentFilesEverywhere, Redo, ResetFontSize, ResetTerminal, ToggleLongLines,
     RevealInTree, SelectAll, SelectTheme, ShowInCode, SplitHorizontally, SplitVertically,
     SwitchProject, ToggleAnalyze, ToggleComment, ToggleDiff, ToggleKeymap, ToggleMaximize, Undo,
 };
@@ -37,7 +37,8 @@ fn primary() -> &'static str {
 
 impl Workspace {
     /// The entries of a terminal's menu.
-    fn terminal_menu_entries(&self) -> Vec<MenuEntry> {
+    /// `long_lines`: whether it keeps long lines whole.
+    fn terminal_menu_entries(&self, long_lines: bool) -> Vec<MenuEntry> {
         let zoomed = self
             .views
             .active_tabs()
@@ -66,6 +67,11 @@ impl Workspace {
             MenuEntry::item("Close", "Ctrl+Shift+W", ClosePane),
             MenuEntry::Separator,
             broadcast,
+            MenuEntry::item(
+                if long_lines { "Wrap long lines" } else { "Don't wrap long lines" },
+                "",
+                ToggleLongLines,
+            ),
             MenuEntry::item("Clear scrollback", "", ClearScrollback),
             MenuEntry::item("Reset terminal", "", ResetTerminal),
             MenuEntry::Separator,
@@ -131,7 +137,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.terminal_menu_entries();
+        let long_lines = match self.panes.get(&pane).map(|pane| &pane.view) {
+            Some(super::PaneView::Terminal(view)) => view.read(cx).keeps_long_lines(),
+            _ => false,
+        };
+        let entries = self.terminal_menu_entries(long_lines);
         self.show_menu(Some(pane), entries, position, window, cx);
     }
 

@@ -1,6 +1,8 @@
 //! Scrollbars. [`scrollbar`]: a vertical one for a `uniform_list`, laid
 //! over its right edge. [`horizontal_scrollbar`]: one along the bottom for
 //! content scrolled sideways by the view itself ([`HScroll`]).
+//! [`line_scrollbar`]: a vertical one for a terminal's history, which
+//! scrolls by whole lines.
 //!
 //! The vertical one:
 //! the thumb shows which part of the content is on screen and can be
@@ -187,6 +189,105 @@ pub fn scrollbar(
     )
 }
 
+/// A [`line_scrollbar`]'s state between frames.
+#[derive(Clone, Default)]
+pub struct LineBar(Rc<LineBarState>);
+
+#[derive(Default)]
+struct LineBarState {
+    /// The track's top in the window, and its height.
+    top: Cell<f32>,
+    height: Cell<f32>,
+    /// Where the mouse grabbed the thumb (pixels below its top).
+    grab: Cell<f32>,
+}
+
+impl LineBar {
+    /// Where the content (and the track beside it) is, when painting it.
+    pub fn set_track(&self, top: Pixels, height: Pixels) {
+        self.0.top.set(f32::from(top));
+        self.0.height.set(f32::from(height));
+    }
+}
+
+/// How many lines are above the view when the thumb's top is at `top`.
+fn lines_above(top: f32, track: f32, thumb_height: f32, hidden: usize) -> usize {
+    let room = (track - thumb_height).max(1.0);
+    ((top / room).clamp(0.0, 1.0) * hidden as f32).round() as usize
+}
+
+/// The bar for `visible` lines on screen, `hidden` more that don't fit and
+/// `above` of those before the first visible one; `None` if all fit.
+/// `scroll_to` gets the new number of lines above. Put it in a
+/// `relative()` parent; `bottom` leaves room for a horizontal bar.
+pub fn line_scrollbar(
+    id: &'static str,
+    bar: &LineBar,
+    visible: usize,
+    hidden: usize,
+    above: usize,
+    bottom: Pixels,
+    scroll_to: impl Fn(usize) + 'static,
+) -> Option<AnyElement> {
+    let track = bar.0.height.get();
+    if hidden == 0 || visible == 0 || track <= 0.0 {
+        return None;
+    }
+    let line = track / visible as f32;
+    let (thumb_height, thumb_top) = thumb(track, hidden as f32 * line, above as f32 * line);
+    let key = Rc::as_ptr(&bar.0) as usize;
+    let scroll_to = Rc::new(scroll_to);
+
+    let on_start = bar.clone();
+    let thumb_element = div()
+        .id("line-scrollbar-thumb")
+        .absolute()
+        .left(px(2.0))
+        .right(px(2.0))
+        .top(px(thumb_top))
+        .h(px(thumb_height))
+        .rounded_sm()
+        .bg(thumb_color(false))
+        .hover(|style| style.bg(thumb_color(true)))
+        .on_drag(ThumbDrag(key), move |_, offset, _, cx| {
+            on_start.0.grab.set(f32::from(offset.y));
+            cx.stop_propagation();
+            cx.new(|_| gpui::Empty)
+        });
+
+    let (on_click, scroll_on_click) = (bar.clone(), scroll_to.clone());
+    let on_move = bar.clone();
+    Some(
+        div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom(bottom)
+            .w(px(WIDTH))
+            .bg(track_color())
+            // A click on the track jumps there, centring the thumb.
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                cx.stop_propagation();
+                let y = f32::from(event.position.y) - on_click.0.top.get();
+                if y < thumb_top || y > thumb_top + thumb_height {
+                    scroll_on_click(lines_above(y - thumb_height / 2.0, track, thumb_height, hidden));
+                    window.refresh();
+                }
+            })
+            .on_drag_move(move |event: &gpui::DragMoveEvent<ThumbDrag>, window, cx| {
+                if event.drag(cx).0 != key {
+                    return; // Another bar.
+                }
+                let top = f32::from(event.event.position.y) - on_move.0.top.get() - on_move.0.grab.get();
+                scroll_to(lines_above(top, track, thumb_height, hidden));
+                window.refresh();
+            })
+            .child(thumb_element)
+            .into_any_element(),
+    )
+}
+
 /// Height of the horizontal track.
 pub const HEIGHT: f32 = 12.0;
 
@@ -344,6 +445,17 @@ mod tests {
         assert_eq!(thumb(500.0, 4500.0, 4500.0), (50.0, 450.0));
         // Huge content: never thinner than MIN_THUMB.
         assert_eq!(thumb(500.0, 1e7, 0.0).0, MIN_THUMB);
+    }
+
+    #[test]
+    fn dragging_a_line_bar() {
+        // 100 px of track, a 20 px thumb, 400 lines that don't fit.
+        assert_eq!(lines_above(0.0, 100.0, 20.0, 400), 0);
+        assert_eq!(lines_above(40.0, 100.0, 20.0, 400), 200);
+        // At the end, and dragged past either end.
+        assert_eq!(lines_above(80.0, 100.0, 20.0, 400), 400);
+        assert_eq!(lines_above(500.0, 100.0, 20.0, 400), 400);
+        assert_eq!(lines_above(-30.0, 100.0, 20.0, 400), 0);
     }
 
     #[test]

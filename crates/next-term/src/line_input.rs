@@ -165,7 +165,11 @@ impl LineInput {
 /// The clipboard's text as one line, for a search or name box: its first
 /// non-empty line, tabs as spaces, other control characters dropped.
 pub fn clipboard_line(cx: &gpui::App) -> Option<String> {
-    let text = cx.read_from_clipboard()?.text()?;
+    one_line(&cx.read_from_clipboard()?.text()?)
+}
+
+/// `text` as one line, the same way.
+pub fn one_line(text: &str) -> Option<String> {
     let line = text.lines().find(|line| !line.trim().is_empty())?;
     let line: String = line.replace('\t', " ").chars().filter(|ch| !ch.is_control()).collect();
     (!line.is_empty()).then_some(line)

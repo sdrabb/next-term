@@ -38,6 +38,16 @@ actions!(app, [Quit, ToggleFullScreen]);
 #[action(namespace = workspace, no_json)]
 pub struct UseInternetRoute(pub Option<String>);
 
+/// Turn the network card `device` on or off. `sure`: without asking, even
+/// if the internet goes through it. Only run from the route menu.
+#[derive(Debug, Clone, PartialEq, gpui::Action)]
+#[action(namespace = workspace, no_json)]
+pub struct TurnNetworkCard {
+    pub device: String,
+    pub on: bool,
+    pub sure: bool,
+}
+
 // Layout commands, handled by the workspace.
 actions!(
     workspace,
@@ -173,6 +183,7 @@ actions!(
         ResetFontSize,
         ClearScrollback,
         ResetTerminal,
+        ToggleLongLines,
     ]
 );
 

@@ -295,8 +295,18 @@ view (the focused pane of the shown tab). The project's name is shown in
 the bar ("Code · name").
 
 Right-click a terminal for a menu: copy/paste, split, new tab, maximise,
-close, broadcast, clear scrollback, reset, zoom, open its folder in Code,
-and themes.
+close, broadcast, wrap or scroll long lines, clear scrollback, reset,
+zoom, open its folder in Code, and themes.
+
+**Scrollbars in a terminal:** the one at the right shows where you are in
+the history; drag it, or click the track to jump. Long lines normally wrap
+to the pane's width. "Don't wrap long lines" in the right-click menu (or
+`SPC t l`, or the command palette) keeps them whole in that terminal, up to
+300 columns, and you scroll sideways with the bar at the bottom, Shift +
+the mouse wheel or a touchpad. Programs then believe the terminal is 300
+columns wide, so tables and progress bars get wide too; full-screen ones
+(vim, less, htop) still get the visible width. The history takes more
+memory meanwhile.
 
 ## Analyze mode (grep a file)
 
@@ -343,6 +353,14 @@ decide again. It applies to the whole computer, not only next-term, and
 connections that are open (SSH, downloads) may drop. Only the live
 priorities (route metrics) change, not the saved network profiles:
 reconnecting a network or rebooting undoes it.
+
+**Network cards off and on:** in the system monitor's details, each card
+has a switch, and those turned off stay listed so you can turn them on
+again. The internet route menu has the same ("Turn off Wi-Fi · Home").
+A card stays off until you turn it on, and next-term asks first if the
+internet goes through it. It's disconnected, not powered down. Cards
+without a cable, and interfaces NetworkManager doesn't manage (Docker's,
+loopback), have no switch.
 
 ## Changes view (git, like git-cola)
 
@@ -682,6 +700,12 @@ Ctrl+Alt+Shift+C the path from the project folder (as VS Code), in the
 editor (the open file) and in the file tree (the selected file; there
 also `c` / `C`). Also `SPC f y` / `SPC f Y`, the editor's right-click
 menu and the command palette.
+
+**Middle click** (Linux) pastes the text you selected last with the
+mouse, in next-term or any other program, without Ctrl+C: in a terminal,
+in the editor (where you click), in the commit message and in the finder.
+Selecting in a terminal, the editor or History also makes the text ready
+to middle-click into other programs.
 
 **Pasting into a search:** Ctrl+V (or Ctrl+Shift+V) pastes the
 clipboard's first line into whatever search or name you're typing: the

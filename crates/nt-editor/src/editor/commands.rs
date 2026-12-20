@@ -30,6 +30,21 @@ impl Editor {
         }
     }
 
+    /// The selected text, changing nothing (unlike [`Self::copy_selection`],
+    /// which in Vim mode leaves Visual mode and fills the register).
+    pub fn selected_text(&self) -> Option<String> {
+        if self.keymap == Keymap::VsCode {
+            return self.selection_range().map(|range| self.buffer.slice(range.start, range.end));
+        }
+        let selection = self.selection()?;
+        let (start, end) = if selection.linewise {
+            (self.buffer.line_start(selection.start.line), self.buffer.line_start(selection.end.line + 1))
+        } else {
+            (selection.start.to_index(&self.buffer), selection.end.to_index(&self.buffer) + 1)
+        };
+        Some(self.buffer.slice(start, end)).filter(|text| !text.is_empty())
+    }
+
     /// Cut: like [`Self::copy_selection`], then deletes what was copied.
     pub fn cut_selection(&mut self) -> Option<String> {
         match self.keymap {
@@ -486,6 +501,29 @@ impl Editor {
         self.desired_column = self.cursor.column;
     }
 
+    /// A middle click at `position`: pastes `text` right there (not after
+    /// the cursor, nor over the selection, as [`Self::paste_text`] does).
+    pub fn paste_at(&mut self, position: Position, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.mouse_down(position, 1, false);
+        if self.keymap == Keymap::VsCode {
+            return self.paste_text(text);
+        }
+        if self.mode != Mode::Insert {
+            self.checkpoint();
+        }
+        let index = position.to_index(&self.buffer);
+        self.buffer.insert(index, text);
+        // After the text while inserting, else on its last char.
+        let end = index + text.chars().count();
+        let cursor = if self.mode == Mode::Insert { end } else { end - 1 };
+        self.cursor = Position::from_index(cursor, &self.buffer);
+        self.clamp_cursor();
+        self.desired_column = self.cursor.column;
+    }
+
     /// The mouse moved to `position` with the button held: extends the
     /// selection (Vim: in Visual mode).
     pub fn mouse_drag(&mut self, position: Position) {
@@ -566,6 +604,27 @@ mod tests {
         let mut e = editor("a\nnew", Keymap::Vim);
         e.restore_lines(1, 1, &[]);
         assert_eq!(e.buffer().to_text(), "a");
+    }
+
+    #[test]
+    fn middle_click_pastes_where_clicked() {
+        for keymap in [Keymap::Vim, Keymap::VsCode] {
+            let mut editor = editor("one two\nthree\n", keymap);
+            assert_eq!(editor.selected_text(), None);
+            // Double click on "two": selected, and reading it changes nothing.
+            editor.mouse_down(Position::new(0, 5), 2, false);
+            assert_eq!(editor.selected_text().as_deref(), Some("two"), "{keymap:?}");
+            assert_eq!(editor.selected_text().as_deref(), Some("two"), "{keymap:?}");
+            // The selection isn't replaced; the end of a line works too.
+            editor.paste_at(Position::new(1, 5), "two");
+            assert_eq!(editor.buffer().to_text(), "one two\nthreetwo\n", "{keymap:?}");
+            assert_eq!(editor.selected_text(), None);
+            editor.paste_at(Position::new(0, 0), "a\nb ");
+            assert_eq!(editor.buffer().to_text(), "a\nb one two\nthreetwo\n", "{keymap:?}");
+            // Triple click: the whole line.
+            editor.mouse_down(Position::new(2, 1), 3, false);
+            assert_eq!(editor.selected_text().as_deref(), Some("threetwo\n"), "{keymap:?}");
+        }
     }
 
     fn editor(text: &str, keymap: Keymap) -> Editor {

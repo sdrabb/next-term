@@ -761,6 +761,35 @@ impl EditorView {
         cx.notify();
     }
 
+    /// The left button was released: a middle click pastes what's selected.
+    fn on_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.dragging) {
+            crate::primary::set(self.editor.as_ref().and_then(Editor::selected_text), cx);
+        }
+    }
+
+    /// Middle click: pastes the text selected last (in any program) where
+    /// clicked; into the search or command, while one is typed.
+    fn on_middle_mouse_down(&mut self, line: Option<usize>, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        window.focus(&self.focus_handle, cx);
+        cx.emit(EditorViewEvent::Focused);
+        // The diff only shows the text.
+        if self.diff_view.is_some() {
+            return;
+        }
+        let Some(text) = crate::primary::get(cx) else { return };
+        let typing = self.editor.as_ref().is_some_and(|editor| editor.command_line().is_some());
+        let position = line.filter(|_| !typing).and_then(|line| self.position_at(line, event.position.x, window));
+        match (position, &mut self.editor) {
+            (Some(position), Some(editor)) => {
+                editor.paste_at(position, &text);
+                self.after_edit(cx);
+            }
+            _ => self.paste_string(&text, cx),
+        }
+    }
+
     /// The mouse moved over text line `line`: while dragging, select to it.
     fn drag_over_line(
         &mut self,
@@ -967,20 +996,24 @@ impl EditorView {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste_string(&text, cx);
+        }
+    }
+
+    /// Pastes at the cursor, or into what's being typed.
+    fn paste_string(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(input) = self.analyze.as_mut().and_then(|analyze| analyze.input.as_mut()) {
-            if let Some(line) = crate::line_input::clipboard_line(cx) {
+            if let Some(line) = crate::line_input::one_line(text) {
                 input.push_str(&line);
                 cx.notify();
             }
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
         if self.analyze.is_none()
             && let Some(editor) = &mut self.editor
         {
-            editor.paste_text(&text);
+            editor.paste_text(text);
             self.after_edit(cx);
         }
     }
@@ -1500,6 +1533,12 @@ impl EditorView {
                             this.press_line(line, event, window, cx);
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.on_middle_mouse_down(Some(line), event, window, cx);
+                        }),
+                    )
                     .on_mouse_move(
                         cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
                             this.drag_over_line(line, event, window, cx);
@@ -1831,7 +1870,15 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, _, _, cx| this.on_mouse_up(cx)),
+            )
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_mouse_up(cx)))
+            // Beside the text lines (those take their own middle clicks).
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.on_middle_mouse_down(None, event, window, cx);
+                }),
             )
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_diff))

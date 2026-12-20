@@ -27,7 +27,7 @@ use crate::actions::{
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
     ProjectTree, Quit, ShowInvestments, ChooseInternetRoute, ShowChangedFiles, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, ToggleInvestmentsTab, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
-    ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
+    ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A key that starts a leader sequence besides Space, from the
@@ -191,11 +191,12 @@ pub const BINDINGS: &[Binding] = &[
     bind("ss", "search in this file", || Box::new(SearchBuffer)),
     bind("sp", "search in project", || Box::new(SearchProject)),
     bind("tw", "whitespace marks", || Box::new(ToggleWhitespace)),
+    bind("tl", "terminal: wrap / scroll long lines", || Box::new(ToggleLongLines)),
     bind("tn", "line numbers", || Box::new(ToggleLineNumbers)),
     bind("tv", "VS Code / Vim keys", || Box::new(ToggleKeymap)),
     bind("ta", "analyze mode (grep the file)", || Box::new(ToggleAnalyze)),
     bind("tt", "TODO: tasks and code TODOs", || Box::new(ShowTodo)),
-    bind("tr", "internet route (Wi-Fi, Ethernet, ...)", || Box::new(ChooseInternetRoute)),
+    bind("tr", "internet route, network cards on / off", || Box::new(ChooseInternetRoute)),
     bind("ti", "investments", || Box::new(ShowInvestments)),
     bind("tI", "investments tab on / off", || Box::new(ToggleInvestmentsTab)),
     bind("ln", "next tab", || Box::new(NextTab)),

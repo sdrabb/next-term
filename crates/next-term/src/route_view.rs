@@ -1,6 +1,7 @@
 //! The bar's internet route, next to the system monitor: the network in
 //! use (yellow when it has no internet). A click asks the workspace for
-//! the menu to pick another one. The work is in `netroute.rs`, always on a
+//! the menu to pick another one, or to turn a network card off or on. The
+//! work is in `netroute.rs`, always on a
 //! background thread; this is its own view, as the system monitor is, so
 //! refreshing it doesn't redraw the panes.
 
@@ -11,15 +12,29 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 
-use crate::netroute::{Internet, Routes};
+use crate::actions::TurnNetworkCard;
+use crate::netroute::{self, Internet, Routes};
 use crate::toast::Toast;
 use crate::{chrome, syntax_theme};
 
 const INTERVAL: Duration = Duration::from_secs(5);
 
+/// What to change.
+#[derive(Debug, Clone)]
+pub enum Change {
+    /// Use the network on this device for the internet.
+    Use(String),
+    /// Let the system decide which network.
+    Automatic,
+    /// Turn this card (its device, its name for people) off or on.
+    Card { device: String, label: String, on: bool },
+}
+
 pub enum RouteEvent {
     /// Show the menu of networks here.
     OpenMenu(Point<Pixels>),
+    /// Turn a network card off or on (a switch in the system panel).
+    TurnCard(TurnNetworkCard),
     Notify(Toast),
 }
 
@@ -28,6 +43,8 @@ pub struct RouteView {
     routes: Option<Routes>,
     /// A switch under way.
     switching: Option<Task<()>>,
+    /// The card being turned off or on.
+    turning: Option<String>,
     _poll: Task<()>,
 }
 
@@ -44,7 +61,7 @@ impl RouteView {
                 cx.background_executor().timer(INTERVAL).await;
             }
         });
-        Self { routes: None, switching: None, _poll: poll }
+        Self { routes: None, switching: None, turning: None, _poll: poll }
     }
 
     fn apply(&mut self, routes: Option<Routes>, cx: &mut Context<Self>) {
@@ -58,32 +75,53 @@ impl RouteView {
         self.routes.as_ref()
     }
 
-    /// Uses the network on `device`, or (`None`) lets the system decide;
-    /// says how it went.
-    pub fn switch(&mut self, device: Option<String>, cx: &mut Context<Self>) {
+    /// Whether a change is under way: another has to wait.
+    pub fn is_switching(&self) -> bool {
+        self.switching.is_some()
+    }
+
+    /// The device of the card being turned off or on.
+    pub fn turning(&self) -> Option<&str> {
+        self.turning.as_deref()
+    }
+
+    /// Makes `change` in the background, and says how it went.
+    pub fn change(&mut self, change: Change, cx: &mut Context<Self>) {
         if self.switching.is_some() {
             return;
         }
+        self.turning = match &change {
+            Change::Card { device, .. } => Some(device.clone()),
+            _ => None,
+        };
         let work = cx.background_executor().spawn(async move {
             // The networks now, not those of when the menu was opened.
-            let result = match Routes::read() {
-                Some(routes) => match &device {
-                    Some(device) => routes.choose(device),
-                    None => routes.automatic(),
-                },
-                None => Err(anyhow::anyhow!("NetworkManager isn't available")),
+            let result = match (Routes::read(), &change) {
+                (None, _) => Err(anyhow::anyhow!("NetworkManager isn't available")),
+                (Some(routes), Change::Use(device)) => routes.choose(device),
+                (Some(routes), Change::Automatic) => routes.automatic(),
+                (Some(_), Change::Card { device, on: true, .. }) => netroute::turn_on(device),
+                (Some(_), Change::Card { device, on: false, .. }) => netroute::turn_off(device),
             };
-            (result, device, Routes::read())
+            (result, change, Routes::read())
         });
         self.switching = Some(cx.spawn(async move |this, cx| {
-            let (result, device, routes) = work.await;
+            let (result, change, routes) = work.await;
             let _ = this.update(cx, |view, cx| {
                 view.switching = None;
+                view.turning = None;
                 view.apply(routes, cx);
-                let toast = match result {
-                    Ok(()) if device.is_some() => Toast::done(format!("Internet through {}", view.label())),
-                    Ok(()) => Toast::done(format!("Internet route: automatic ({})", view.label())),
-                    Err(error) => Toast::failed(format!("Internet route: {error:#}")),
+                let now = view.label();
+                let toast = match (result, change) {
+                    (Ok(()), Change::Use(_)) => Toast::done(format!("Internet through {now}")),
+                    (Ok(()), Change::Automatic) => Toast::done(format!("Internet route: automatic ({now})")),
+                    (Ok(()), Change::Card { label, on, .. }) => {
+                        Toast::done(format!("Turned {} {label} (internet: {now})", if on { "on" } else { "off" }))
+                    }
+                    (Err(error), Change::Card { label, on, .. }) => {
+                        Toast::failed(format!("Couldn't turn {} {label}: {error:#}", if on { "on" } else { "off" }))
+                    }
+                    (Err(error), _) => Toast::failed(format!("Internet route: {error:#}")),
                 };
                 cx.emit(RouteEvent::Notify(toast));
                 cx.notify();

@@ -8,7 +8,7 @@
 //! - **Input:** key presses are translated into a framework-neutral
 //!   [`KeyInput`] and encoded into bytes for the program.
 //! - **Mouse:** click and drag selects text (double click: words, triple
-//!   click: lines); the wheel scrolls the history.
+//!   click: lines); the wheel and the scrollbar scroll the history.
 //! - **Size:** while painting we know how many pixels the pane has, so we
 //!   work out how many rows and columns fit and resize the terminal.
 //!
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext as _, ClipboardItem, ContentMask, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
     Styled as _, Task, Window, canvas, div, point, px,
@@ -37,15 +37,20 @@ use nt_terminal::{
 
 use crate::actions::{
     ClearScrollback, Copy, DecreaseFontSize, IncreaseFontSize, Paste, ResetFontSize, ResetTerminal,
-    ScrollPageDown, ScrollPageUp,
+    ScrollPageDown, ScrollPageUp, ToggleLongLines,
 };
 use crate::font::{CellMetrics, FontSettings};
+use crate::scrollbar::{self, HScroll, LineBar};
 use crate::terminal_paint;
 
 /// Smallest font size the zoom shortcuts go down to.
 const MIN_FONT_SIZE: f32 = 6.0;
 /// Largest font size the zoom shortcuts go up to.
 const MAX_FONT_SIZE: f32 = 72.0;
+
+/// Columns of a terminal that doesn't wrap long lines. Every line of the
+/// history takes memory for all of them (24 bytes each), so not "endless".
+const LONG_LINE_COLUMNS: u16 = 300;
 
 /// Events a terminal pane reports to whoever owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +99,17 @@ pub struct TerminalView {
     /// Trackpads scroll by fractions of a line; we keep the remainder so
     /// slow scrolling still moves eventually.
     pending_scroll_lines: f32,
+    /// The history's scrollbar.
+    line_bar: LineBar,
+    /// Long lines aren't wrapped: the terminal is [`LONG_LINE_COLUMNS`]
+    /// wide, and scrolls sideways.
+    long_lines: bool,
+    hscroll: HScroll,
+    /// Width of the visible part, as of the last frame.
+    area_width: Rc<Cell<f32>>,
+    /// Keep the cursor in view sideways: from a key press until the user
+    /// scrolls away, which shows as the offset not being the one set here.
+    follow_cursor: Option<f32>,
     /// The task forwarding terminal events to this view. Dropping the view
     /// drops the task, which stops it.
     _event_task: Task<()>,
@@ -154,6 +170,11 @@ impl TerminalView {
             selecting: false,
             grid_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
             pending_scroll_lines: 0.0,
+            line_bar: LineBar::default(),
+            long_lines: false,
+            hscroll: HScroll::default(),
+            area_width: Rc::new(Cell::new(0.0)),
+            follow_cursor: None,
             _event_task: Self::forward_events(events, cx),
         }))
     }
@@ -267,6 +288,7 @@ impl TerminalView {
             return;
         };
 
+        self.follow_cursor = Some(self.hscroll.offset());
         // Typing replaces the selection highlight, as in other terminals.
         self.terminal.clear_selection();
         if self.broadcasting {
@@ -288,9 +310,14 @@ impl TerminalView {
 
     /// Pastes the clipboard's text into the terminal.
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste_typed(text, cx);
+        }
+    }
+
+    /// Pastes as if typed here: into every terminal when broadcasting.
+    fn paste_typed(&mut self, text: String, cx: &mut Context<Self>) {
+        self.follow_cursor = Some(self.hscroll.offset());
         if self.broadcasting {
             cx.emit(TerminalViewEvent::BroadcastPaste(text.clone()));
         }
@@ -314,6 +341,17 @@ impl TerminalView {
 
     fn reset_terminal(&mut self, _: &ResetTerminal, _: &mut Window, cx: &mut Context<Self>) {
         self.terminal.reset();
+        cx.notify();
+    }
+
+    /// Whether long lines are kept whole instead of wrapped.
+    pub fn keeps_long_lines(&self) -> bool {
+        self.long_lines
+    }
+
+    fn toggle_long_lines(&mut self, _: &ToggleLongLines, _: &mut Window, cx: &mut Context<Self>) {
+        self.long_lines = !self.long_lines;
+        self.follow_cursor = Some(self.hscroll.offset());
         cx.notify();
     }
 
@@ -364,6 +402,16 @@ impl TerminalView {
     /// there we send arrow keys instead, which is what users expect.
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let metrics = CellMetrics::measure(&self.font, window);
+        // Sideways (Shift + wheel, or a touchpad): only does something
+        // when long lines aren't wrapped.
+        let delta_x = f32::from(event.delta.pixel_delta(metrics.height).x);
+        if delta_x != 0.0 {
+            let before = self.hscroll.offset();
+            self.hscroll.scroll_by(-delta_x);
+            if self.hscroll.offset() != before {
+                cx.notify();
+            }
+        }
         let delta_y = event.delta.pixel_delta(metrics.height).y;
         self.pending_scroll_lines += f32::from(delta_y) / f32::from(metrics.height);
 
@@ -423,9 +471,22 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Mouse button released: the selection is complete.
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.selecting = false;
+    /// Mouse button released (here or outside the pane): the selection is
+    /// complete, and a middle click pastes it.
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.selecting) {
+            crate::primary::set(self.terminal.selection_text(), cx);
+        }
+    }
+
+    /// Middle click: focus this pane and paste the text selected last.
+    fn on_middle_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        cx.emit(TerminalViewEvent::Focused);
+        if let Some(text) = crate::primary::get(cx) {
+            self.paste_typed(text, cx);
+        }
+        cx.stop_propagation();
     }
 
     /// The cell under a point in window coordinates.
@@ -449,6 +510,50 @@ impl Render for TerminalView {
         let is_focused = self.focus_handle.is_focused(window);
         let background = terminal_paint::to_hsla(snapshot.background);
 
+        // Full-screen programs (vim, less) lay themselves out for the width
+        // they're told: they always get the visible one.
+        let long_lines = self.long_lines && !self.terminal.is_alternate_screen();
+        let bottom = px(if long_lines { scrollbar::HEIGHT } else { 0.0 });
+        if long_lines {
+            let width = f32::from(CellMetrics::measure(&self.font, window).width);
+            let viewport = self.area_width.get();
+            let offset = self.hscroll.offset();
+            // As wide as the longest line on screen, but never so little
+            // that new output would move the view.
+            let content = (snapshot.used_columns() as f32 * width).max(snapshot.cursor.map_or(0.0, |cursor| (cursor.column + 1) as f32 * width));
+            let content = if offset > 0.0 { content.max(offset + viewport) } else { content };
+            self.hscroll.set_sizes(viewport, content);
+            if self.follow_cursor.is_some_and(|set| (set - offset).abs() > 0.5) {
+                self.follow_cursor = None;
+            }
+            if self.follow_cursor.is_some() {
+                if let Some(cursor) = snapshot.cursor {
+                    self.hscroll.reveal(cursor.column as f32 * width, width, width * 4.0);
+                }
+                self.follow_cursor = Some(self.hscroll.offset());
+            }
+        } else {
+            self.hscroll.set_sizes(0.0, 0.0);
+            self.follow_cursor = self.follow_cursor.map(|_| 0.0);
+        }
+        let shift = px(self.hscroll.offset());
+        let area_width = self.area_width.clone();
+        let line_bar = self.line_bar.clone();
+
+        let history = snapshot.history;
+        let scrolled = self.terminal.clone();
+        let vertical_bar = scrollbar::line_scrollbar(
+            "terminal-scrollbar",
+            &self.line_bar,
+            snapshot.rows,
+            history,
+            history.saturating_sub(snapshot.scrolled_up),
+            bottom,
+            move |above| scrolled.scroll_to(history.saturating_sub(above)),
+        );
+        let horizontal_bar =
+            scrollbar::horizontal_scrollbar("terminal-hscrollbar", &self.hscroll, px(0.0), px(scrollbar::WIDTH));
+
         // Values moved into the paint closures below.
         let terminal = self.terminal.clone();
         let font = self.font.clone();
@@ -457,6 +562,7 @@ impl Render for TerminalView {
         div()
             .key_context("Terminal")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .bg(background)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -469,18 +575,29 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::reset_font_size))
             .on_action(cx.listener(Self::clear_scrollback))
             .on_action(cx.listener(Self::reset_terminal))
+            .on_action(cx.listener(Self::toggle_long_lines))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
             .child(
                 canvas(
                     // Layout is done: we now know the pane's size in pixels.
                     // Resize the terminal to fit before painting.
                     move |bounds, window, _cx| {
                         let metrics = CellMetrics::measure(&font, window);
-                        let size = metrics.grid_size(bounds.size);
+                        let mut size = metrics.grid_size(bounds.size);
+                        if long_lines {
+                            size.columns = size.columns.max(LONG_LINE_COLUMNS);
+                        }
+                        line_bar.set_track(bounds.origin.y, bounds.size.height);
+                        // The sideways scroll is worked out before this.
+                        if area_width.replace(f32::from(bounds.size.width)) != f32::from(bounds.size.width) {
+                            window.refresh();
+                        }
                         if terminal.resize(size) {
                             // The snapshot we're about to paint has the old
                             // size; ask for another frame with the new one.
@@ -491,19 +608,22 @@ impl Render for TerminalView {
                     // Draw the screen, remembering where we drew it for
                     // mouse handling.
                     move |bounds, (font, metrics), window, cx| {
-                        grid_origin.set(bounds.origin);
-                        terminal_paint::paint(
-                            &snapshot,
-                            bounds.origin,
-                            &font,
-                            metrics,
-                            is_focused,
-                            window,
-                            cx,
-                        );
+                        let origin = point(bounds.origin.x - shift, bounds.origin.y);
+                        grid_origin.set(origin);
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            terminal_paint::paint(&snapshot, origin, &font, metrics, is_focused, window, cx);
+                        });
                     },
                 )
-                .size_full(),
+                // The bars' room is always kept, so that one showing up
+                // neither covers text nor resizes the running program.
+                .absolute()
+                .top_0()
+                .left_0()
+                .right(px(scrollbar::WIDTH))
+                .bottom(bottom),
             )
+            .children(vertical_bar)
+            .children(horizontal_bar)
     }
 }

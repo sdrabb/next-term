@@ -1,6 +1,7 @@
 //! The system monitor at the right of the bar: a one-line summary (CPU,
 //! memory, network traffic, the main interface's address), always shown;
-//! a click opens a panel with the details and the network's setup.
+//! a click opens a panel with the details and the network's setup, where
+//! network cards can be switched off and on (`route_view.rs` does it).
 //!
 //! It's its own view, so refreshing it every couple of seconds redraws
 //! only the summary, not the terminals and editors. The figures come from
@@ -10,12 +11,15 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    Anchor, AnyElement, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Render, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window,
     anchored, deferred, div, point, px,
 };
 
+use crate::actions::TurnNetworkCard;
 use crate::chrome;
+use crate::netroute::Card;
+use crate::route_view::{RouteEvent, RouteView};
 use crate::syntax_theme;
 use crate::sysmon::{self, Sampler, Snapshot};
 
@@ -29,15 +33,24 @@ pub struct SystemMonitor {
     /// When a click outside last closed the panel: a click on the summary
     /// right then is the same click, and mustn't open it again.
     closed_at: Option<std::time::Instant>,
+    /// Knows the network cards, and turns them off and on.
+    route: Entity<RouteView>,
+    /// The card whose switch was clicked while the internet goes through
+    /// it: turning it off waits for a yes.
+    confirming: Option<String>,
     _poll: Task<()>,
 }
 
 impl SystemMonitor {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(route: Entity<RouteView>, cx: &mut Context<Self>) -> Self {
+        // A card went off or on: the switches follow.
+        cx.observe(&route, |_, _, cx| cx.notify()).detach();
         Self {
             snapshot: None,
             open: false,
             closed_at: None,
+            route,
+            confirming: None,
             _poll: Self::poll(cx),
         }
     }
@@ -80,6 +93,101 @@ impl SystemMonitor {
         })
     }
 
+    /// Asks for a card to be turned off or on. `sure`: the question about
+    /// the internet was answered (if not, the workspace may still ask).
+    fn turn_card(&mut self, device: String, on: bool, sure: bool, cx: &mut Context<Self>) {
+        self.confirming = None;
+        self.route.update(cx, |_, cx| {
+            cx.emit(RouteEvent::TurnCard(TurnNetworkCard { device, on, sure }));
+        });
+        cx.notify();
+    }
+
+    /// A card's switch; or, while it waits for a yes, the question.
+    fn render_switch(&self, card: &Card, cx: &mut Context<Self>) -> AnyElement {
+        let route = self.route.read(cx);
+        if route.turning() == Some(card.device.as_str()) {
+            return div()
+                .flex_shrink_0()
+                .text_color(chrome::hint_text())
+                .child(if card.on { "turning off…" } else { "turning on…" })
+                .into_any_element();
+        }
+        let busy = route.is_switching();
+        let has_internet = route.routes().and_then(|routes| routes.current.as_ref()) == Some(&card.device);
+        let device = card.device.clone();
+
+        if card.on && self.confirming.as_ref() == Some(&device) {
+            let button = |id: &str, text: &str| {
+                div()
+                    .id(SharedString::from(format!("{id}-{}", card.device)))
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(chrome::divider())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(chrome::divider()))
+                    .child(text.to_string())
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_1()
+                .flex_shrink_0()
+                .child(div().text_color(syntax_theme::modified()).child("Your internet uses it"))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(button("keep", "Cancel").on_click(cx.listener(|monitor, _, _, cx| {
+                            monitor.confirming = None;
+                            cx.notify();
+                        })))
+                        .child(
+                            button("off", "Turn off")
+                                .text_color(syntax_theme::removed())
+                                .on_click(cx.listener(move |monitor, _, _, cx| {
+                                    monitor.turn_card(device.clone(), false, true, cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let on = card.on;
+        div()
+            .id(SharedString::from(format!("switch-{device}")))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .w(px(30.0))
+            .h(px(16.0))
+            .p(px(2.0))
+            .rounded_full()
+            .bg(if on { chrome::accent() } else { chrome::divider() })
+            .when(on, |d| d.justify_end())
+            .child(
+                div()
+                    .size(px(12.0))
+                    .rounded_full()
+                    .bg(if on { chrome::text_on_accent() } else { chrome::hint_text() }),
+            )
+            // One change at a time.
+            .when(busy, |d| d.opacity(0.4))
+            .when(!busy, |d| {
+                d.cursor_pointer().on_click(cx.listener(move |monitor, _, _, cx| {
+                    if on && has_internet {
+                        monitor.confirming = Some(device.clone());
+                        cx.notify();
+                    } else {
+                        monitor.turn_card(device.clone(), !on, false, cx);
+                    }
+                }))
+            })
+            .into_any_element()
+    }
+
     /// The details panel, under the bar at the right edge of the window.
     fn render_panel(&self, snapshot: &Snapshot, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = |text: &str| {
@@ -119,6 +227,7 @@ impl SystemMonitor {
             // A click elsewhere closes it.
             .on_mouse_down_out(cx.listener(|monitor, _, _, cx| {
                 monitor.open = false;
+                monitor.confirming = None;
                 monitor.closed_at = Some(std::time::Instant::now());
                 cx.notify();
             }))
@@ -165,6 +274,9 @@ impl SystemMonitor {
                 },
             ));
 
+        let block = || div().flex().gap_2().pt_1().mt_1().border_t_1().border_color(chrome::divider());
+        let cards = self.route.read(cx).routes().map(|routes| routes.cards.clone()).unwrap_or_default();
+
         // One block per interface; clicking an address copies it.
         for interface in &snapshot.interfaces {
             let mut addresses = div().flex().flex_col();
@@ -190,21 +302,43 @@ impl SystemMonitor {
                 sysmon::bytes(interface.tx_total as f64),
             );
             panel = panel.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .pt_1()
-                    .mt_1()
-                    .border_t_1()
-                    .border_color(chrome::divider())
+                block()
                     .child(label(&interface.name).text_color(chrome::view_active()))
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .child(addresses)
                             .child(div().text_color(chrome::hint_text()).child(details)),
+                    )
+                    .children(
+                        cards
+                            .iter()
+                            .find(|card| card.device == interface.name)
+                            .map(|card| self.render_switch(card, cx)),
                     ),
+            );
+        }
+        // Cards without an address (those turned off) aren't among the
+        // interfaces, but are the ones to turn on.
+        for card in &cards {
+            if snapshot.interfaces.iter().any(|interface| interface.name == card.device) {
+                continue;
+            }
+            let state = if card.on { "no address yet" } else { "off" };
+            panel = panel.child(
+                block()
+                    .child(label(&card.device))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(chrome::hint_text())
+                            .child(format!("{} · {state}", card.kind)),
+                    )
+                    .child(self.render_switch(card, cx)),
             );
         }
         panel = panel.child(
@@ -246,6 +380,7 @@ impl Render for SystemMonitor {
                     .take()
                     .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500));
                 monitor.open = !monitor.open && !just_closed;
+                monitor.confirming = None;
                 cx.notify();
             }));
         let Some(snapshot) = &self.snapshot else {

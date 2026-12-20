@@ -720,7 +720,12 @@ impl Render for HistoryView {
             .on_action(cx.listener(Self::paste_action))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
+                cx.listener(|this, _, _, cx| {
+                    // Selected text: a middle click pastes it.
+                    if std::mem::take(&mut this.selecting) {
+                        crate::primary::set(this.selected_text(), cx);
+                    }
+                }),
             )
             .flex()
             .flex_col()

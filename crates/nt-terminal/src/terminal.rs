@@ -304,6 +304,13 @@ impl Terminal {
         self.term.lock().scroll_display(Scroll::Delta(lines));
     }
 
+    /// Scrolls the view to `lines` up from the newest output.
+    pub fn scroll_to(&self, lines: usize) {
+        let mut term = self.term.lock();
+        let delta = lines.min(term.grid().history_size()) as i32 - term.grid().display_offset() as i32;
+        term.scroll_display(Scroll::Delta(delta));
+    }
+
     /// True when the program is using the "alternate screen" (full-screen
     /// programs such as vim, less or htop). The UI uses this to send mouse
     /// wheel events as arrow keys instead of scrolling the history.
@@ -592,6 +599,40 @@ mod tests {
     fn program_output_appears_on_screen() {
         let (terminal, _events) = spawn_script("printf hello; sleep 1");
         assert!(wait_until(|| screen_rows(&terminal)[0] == "hello"));
+    }
+
+    #[test]
+    fn scrolls_to_a_place_in_the_history() {
+        // 20 lines on a 5-row screen; the cursor is on an empty last row.
+        let (terminal, _events) = spawn_script("seq 20; sleep 1");
+        assert!(wait_until(|| screen_rows(&terminal)[3] == "20"));
+        let snapshot = terminal.snapshot();
+        assert_eq!((snapshot.history, snapshot.scrolled_up), (16, 0));
+        terminal.scroll_to(10);
+        assert_eq!(terminal.snapshot().scrolled_up, 10);
+        assert_eq!(screen_rows(&terminal)[0], "7");
+        // Past the oldest line: the oldest.
+        terminal.scroll_to(1000);
+        assert_eq!(screen_rows(&terminal)[0], "1");
+        terminal.scroll_to(0);
+        assert_eq!(screen_rows(&terminal)[3], "20");
+    }
+
+    #[test]
+    fn a_wider_terminal_unwraps_long_lines() {
+        // 60 characters on 40 columns: two rows, then one when wider.
+        let (terminal, _events) = spawn_script("printf '%060d' 7; sleep 1");
+        assert!(wait_until(|| screen_rows(&terminal)[1].ends_with('7')));
+        assert_eq!(terminal.snapshot().used_columns(), 40);
+        terminal.resize(TerminalSize { columns: 300, ..terminal.size() });
+        assert_eq!(terminal.snapshot().used_columns(), 60);
+        assert!(screen_rows(&terminal)[0].ends_with('7'));
+        // And wrapped again: nothing is lost, though the first part moves
+        // up into the history (as when any terminal gets narrower).
+        terminal.resize(TerminalSize { columns: 40, ..terminal.size() });
+        assert_eq!(terminal.snapshot().history, 1);
+        terminal.scroll_to(1);
+        assert_eq!(screen_rows(&terminal)[..2], ["0".repeat(40), format!("{}7", "0".repeat(19))]);
     }
 
     #[test]

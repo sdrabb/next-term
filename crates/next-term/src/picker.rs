@@ -763,6 +763,17 @@ impl Render for Picker {
                     this.refresh(cx);
                 }
             }))
+            // Middle click: the text selected last.
+            .on_mouse_down(
+                gpui::MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(line) = crate::primary::get(cx).and_then(|text| crate::line_input::one_line(&text)) {
+                        this.typed().push_str(&line);
+                        this.refresh(cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .flex()
             .flex_col()
             .w(px(760.0))

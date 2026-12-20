@@ -294,7 +294,7 @@ impl Workspace {
             file_tree,
             file_tree_visible: true,
             sidebar_width: SIDEBAR_WIDTH,
-            system_monitor: cx.new(SystemMonitor::new),
+            system_monitor: cx.new(|cx| SystemMonitor::new(route.clone(), cx)),
             route,
             _route_subscription: route_subscription,
             file_history: Vec::new(),
@@ -2165,6 +2165,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_investments_tab))
             .on_action(cx.listener(Self::choose_internet_route))
             .on_action(cx.listener(Self::use_internet_route))
+            .on_action(cx.listener(Self::turn_network_card))
             .on_action(cx.listener(|this, _: &crate::actions::ShowChangedFiles, window, cx| {
                 // The Code view with the sidebar on its Changes list.
                 if this.in_full_view() {

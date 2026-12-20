@@ -211,6 +211,17 @@ impl Render for TextArea {
                     cx.notify();
                 }),
             )
+            // Middle click: pastes the text selected last, at the cursor.
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    if let Some(text) = crate::primary::get(cx) {
+                        this.content.insert(&text.replace("\r\n", "\n"));
+                    }
+                    cx.notify();
+                }),
+            )
             .size_full()
             .p_2()
             .border_1()

@@ -6,6 +6,10 @@
 //! with the lowest metric is used. Choosing a network changes the metrics
 //! of the live devices only (`nmcli device modify`), never the saved
 //! profiles: reconnecting a network or rebooting undoes it.
+//!
+//! Network cards can also be turned off and on ([`turn_off`], [`turn_on`]):
+//! NetworkManager disconnects the card and leaves it so until it's turned
+//! on again. The hardware itself stays powered (that needs root).
 
 use std::process::Command;
 use std::time::Duration;
@@ -62,9 +66,29 @@ impl Network {
     }
 }
 
+/// A network card that can be turned off, or on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub device: String,
+    /// `Wi-Fi`, `Ethernet`, ...
+    pub kind: String,
+    /// The connection's name, while on.
+    pub name: Option<String>,
+    pub on: bool,
+}
+
+impl Card {
+    /// The network it's on, or (off) which card it is.
+    pub fn label(&self) -> String {
+        format!("{} · {}", self.kind, self.name.as_ref().unwrap_or(&self.device))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Routes {
     pub networks: Vec<Network>,
+    /// The cards that can be turned off or on: not those without a cable.
+    pub cards: Vec<Card>,
     /// The device internet traffic goes out of now (it can be one that
     /// isn't in `networks`, such as a VPN's).
     pub current: Option<String>,
@@ -83,7 +107,7 @@ impl Routes {
         let current = current_device();
         let defaults = run("ip", &["-4", "route", "show", "default"]).unwrap_or_default();
         let chosen = current.as_deref().is_some_and(|device| was_chosen(&defaults, device));
-        Some(Self { networks: parse_devices(&devices), current, chosen })
+        Some(Self { networks: parse_devices(&devices), cards: parse_cards(&devices), current, chosen })
     }
 
     /// The network in use, if it's one of the listed ones.
@@ -140,6 +164,18 @@ impl Routes {
     }
 }
 
+/// Disconnects a card. It stays off (NetworkManager doesn't reconnect it by
+/// itself) until [`turn_on`].
+pub fn turn_off(device: &str) -> anyhow::Result<()> {
+    run("nmcli", &["--wait", "10", "device", "disconnect", device]).map(drop)
+}
+
+/// Connects a card again, with the saved network that suits it best.
+/// Blocks until it's connected (Wi-Fi takes some seconds).
+pub fn turn_on(device: &str) -> anyhow::Result<()> {
+    run("nmcli", &["--wait", "30", "device", "connect", device]).map(drop)
+}
+
 /// Changes a live device's metrics (not its saved profile).
 fn set_metrics(device: &str, ipv4: &str, ipv6: &str) -> anyhow::Result<()> {
     run(
@@ -174,18 +210,58 @@ fn was_chosen(defaults: &str, device: &str) -> bool {
         .any(|metric| metric == CHOSEN || metric == CHOSEN + PENALTY)
 }
 
+/// The value of `name` in one device's block of `nmcli device show`.
+fn field<'a>(block: &'a str, name: &str) -> Option<&'a str> {
+    block
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty() && *value != "--")
+}
+
+/// A device type as people call it.
+fn kind_name(kind: &str) -> &str {
+    match kind {
+        "wifi" => "Wi-Fi",
+        "ethernet" => "Ethernet",
+        "gsm" | "cdma" | "wwan" => "Mobile",
+        "bt" | "bluetooth" => "Bluetooth",
+        "tun" | "wireguard" | "vpn" => "VPN",
+        other => other,
+    }
+}
+
+/// The cards that can be turned off or on, from `nmcli device show`.
+fn parse_cards(text: &str) -> Vec<Card> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let device = field(block, "GENERAL.DEVICE")?;
+            let kind = field(block, "GENERAL.TYPE").filter(|kind| matches!(*kind, "wifi" | "ethernet" | "gsm" | "cdma"))?;
+            let state = field(block, "GENERAL.STATE").filter(|state| !state.contains("externally"))?;
+            // 10: not NetworkManager's; 20: no cable, or the radio is off;
+            // 30: disconnected; 40-100: connecting or connected; 110:
+            // disconnecting; 120: couldn't connect.
+            let on = match state.split(' ').next()?.parse::<u32>().ok()? {
+                30 | 110 | 120 => false,
+                40..=100 => true,
+                _ => return None,
+            };
+            Some(Card {
+                device: device.to_string(),
+                kind: kind_name(kind).to_string(),
+                name: field(block, "GENERAL.CONNECTION").filter(|_| on).map(str::to_string),
+                on,
+            })
+        })
+        .collect()
+}
+
 /// The connected networks that have a gateway, from `nmcli device show`.
 fn parse_devices(text: &str) -> Vec<Network> {
     let mut networks = Vec::new();
     for block in text.split("\n\n") {
-        let field = |name: &str| {
-            block
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.trim())
-                .filter(|value| !value.is_empty() && *value != "--")
-        };
+        let field = |name: &str| field(block, name);
         let (Some(device), Some(uuid)) = (field("GENERAL.DEVICE"), field("GENERAL.CON-UUID")) else { continue };
         // "externally": made by something else (Docker, a VPN client), not
         // NetworkManager's to change.
@@ -194,14 +270,7 @@ fn parse_devices(text: &str) -> Vec<Network> {
         if !connected || (field("IP4.GATEWAY").is_none() && field("IP6.GATEWAY").is_none()) {
             continue;
         }
-        let kind = match field("GENERAL.TYPE").unwrap_or_default() {
-            "wifi" => "Wi-Fi",
-            "ethernet" => "Ethernet",
-            "gsm" | "cdma" | "wwan" => "Mobile",
-            "bt" | "bluetooth" => "Bluetooth",
-            "tun" | "wireguard" | "vpn" => "VPN",
-            other => other,
-        };
+        let kind = kind_name(field("GENERAL.TYPE").unwrap_or_default());
         let connectivity = field("GENERAL.IP4-CONNECTIVITY").and_then(|value| value.chars().next());
         networks.push(Network {
             device: device.to_string(),
@@ -268,7 +337,36 @@ GENERAL.TYPE:ethernet
 GENERAL.STATE:20 (unavailable)
 GENERAL.CONNECTION:
 GENERAL.CON-UUID:
+
+GENERAL.DEVICE:eth2
+GENERAL.TYPE:ethernet
+GENERAL.STATE:30 (disconnected)
+GENERAL.CONNECTION:
+GENERAL.CON-UUID:
+
+GENERAL.DEVICE:p2p-dev-wlan0
+GENERAL.TYPE:wifi-p2p
+GENERAL.STATE:30 (disconnected)
+
+GENERAL.DEVICE:veth01
+GENERAL.TYPE:ethernet
+GENERAL.STATE:10 (unmanaged)
 ";
+
+    #[test]
+    fn cards_to_turn_off_or_on() {
+        let cards = parse_cards(DEVICES);
+        let seen: Vec<_> = cards.iter().map(|card| (card.device.as_str(), card.label(), card.on)).collect();
+        // Not Docker's, nor one without a cable (eth1).
+        assert_eq!(
+            seen,
+            [
+                ("wlan0", "Wi-Fi · Guest: 2nd floor".to_string(), true),
+                ("eth0", "Ethernet · Office".to_string(), true),
+                ("eth2", "Ethernet · eth2".to_string(), false),
+            ]
+        );
+    }
 
     #[test]
     fn only_connected_networks_with_a_gateway() {
