@@ -48,6 +48,10 @@ const BITBAKE: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_bitbake) }
 /// rules colour removed lines like keywords; we want red and green.
 const DIFF_HIGHLIGHTS: &str = include_str!("../queries/diff-highlights.scm");
 
+/// Our rules for device tree files: the grammar's own, adjusted (see the
+/// file's header for what changed and why).
+const DEVICETREE_HIGHLIGHTS: &str = include_str!("../queries/devicetree-highlights.scm");
+
 /// Every supported language. Order matters only for readability.
 pub static LANGUAGES: &[LanguageSpec] = &[
     LanguageSpec {
@@ -90,6 +94,13 @@ pub static LANGUAGES: &[LanguageSpec] = &[
         name: "css",
         grammar: tree_sitter_css::LANGUAGE,
         highlights: &[tree_sitter_css::HIGHLIGHTS_QUERY],
+        injections: "",
+    },
+    LanguageSpec {
+        // Linux / Zephyr / U-Boot device trees: .dts, .dtsi, .overlay.
+        name: "devicetree",
+        grammar: tree_sitter_devicetree::LANGUAGE,
+        highlights: &[DEVICETREE_HIGHLIGHTS],
         injections: "",
     },
     LanguageSpec {
@@ -196,6 +207,7 @@ pub fn by_name(name: &str) -> Option<&'static LanguageSpec> {
         "yml" => "yaml",
         "makefile" => "make",
         "bb" => "bitbake",
+        "dts" | "dtsi" | "dt" => "devicetree",
         other => return LANGUAGES.iter().find(|language| language.name == other),
     };
     LANGUAGES.iter().find(|language| language.name == canonical)
@@ -237,6 +249,9 @@ pub fn detect(path: &Path) -> Option<&'static LanguageSpec> {
         "cmake" => "cmake",
         "mk" => "make",
         "diff" | "patch" => "diff",
+        // Device trees (Linux, U-Boot, Zephyr): sources, includes, Zephyr
+        // board overlays, and compiled-then-decompiled `.dts` alike.
+        "dts" | "dtsi" | "dtso" | "overlay" => "devicetree",
         // Yocto / BitBake recipes, appends, classes and include files.
         "bb" | "bbappend" | "bbclass" | "inc" => "bitbake",
         // Yocto configuration: conf/local.conf, conf/layer.conf,
@@ -268,6 +283,12 @@ mod tests {
         assert_eq!(detected("include/foo.hpp"), Some("cpp"));
         assert_eq!(detected("Makefile"), Some("make"));
         assert_eq!(detected("fix-build.patch"), Some("diff"));
+        assert_eq!(
+            detected("arch/arm64/boot/dts/board.dts"),
+            Some("devicetree")
+        );
+        assert_eq!(detected("soc.dtsi"), Some("devicetree"));
+        assert_eq!(detected("boards/nrf52840dk.overlay"), Some("devicetree"));
         assert_eq!(detected("notes.txt"), None);
     }
 

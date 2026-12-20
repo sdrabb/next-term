@@ -329,6 +329,21 @@ mod tests {
     }
 
     #[test]
+    fn device_tree_nodes_properties_and_values() {
+        let syntax = SyntaxSet::new();
+        let source = "/dts-v1/;\n#include \"soc.dtsi\"\n/ {\n\tuart0: serial@4000 {\n\t\tcompatible = \"ns16550a\";\n\t\treg = <0x4000 0x100>;\n\t\tclocks = <&clk>;\n\t};\n};\n";
+        let spans = syntax.highlight(by_name("devicetree").unwrap(), source);
+        let kind = |needle| kind_of(&spans, source, needle);
+        assert_eq!(kind("/dts-v1/"), Some(HighlightKind::Keyword));
+        assert_eq!(kind("\"ns16550a\""), Some(HighlightKind::String));
+        assert_eq!(kind("0x4000"), Some(HighlightKind::Number));
+        assert_eq!(kind("compatible"), Some(HighlightKind::Property));
+        assert_eq!(kind("uart0"), Some(HighlightKind::Label));
+        assert_eq!(kind("serial"), Some(HighlightKind::Type));
+        assert!(kind("&clk").is_some(), "references are coloured");
+    }
+
+    #[test]
     fn diff_lines_are_added_or_removed() {
         let syntax = SyntaxSet::new();
         let source = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n";

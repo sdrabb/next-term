@@ -58,7 +58,10 @@ pub fn kind_of(name: &str, is_folder: bool) -> FileKind {
         | "svelte" => FileKind::Web,
         "go" => FileKind::Go,
         "sh" | "bash" | "zsh" | "fish" => FileKind::Shell,
-        "bb" | "bbappend" | "bbclass" | "inc" => FileKind::Yocto,
+        // Yocto recipes, and device trees (board support, same colour).
+        "bb" | "bbappend" | "bbclass" | "inc" | "dts" | "dtsi" | "dtso" | "overlay" => {
+            FileKind::Yocto
+        }
         "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg" | "xml" | "env" => {
             FileKind::Config
         }
@@ -66,7 +69,7 @@ pub fn kind_of(name: &str, is_folder: bool) -> FileKind {
         "cmake" | "mk" | "mak" | "gradle" => FileKind::Build,
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" | "bmp" | "mp3" | "mp4" | "wav"
         | "pdf" => FileKind::Media,
-        "lock" | "o" | "a" | "so" | "dylib" | "bin" | "class" | "pyc" | "map" => {
+        "lock" | "o" | "a" | "so" | "dylib" | "bin" | "class" | "pyc" | "map" | "dtb" | "dtbo" => {
             FileKind::Generated
         }
         "patch" | "diff" => FileKind::Config,

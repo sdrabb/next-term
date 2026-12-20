@@ -10,35 +10,92 @@ See [docs/DESIGN.md](docs/DESIGN.md) for goals, architecture and milestones.
 - **M0:** window running your shell.
 - **M1:** Terminator-style splits, tabs, broadcast, selection and copy.
 - **Editing** (most of M3): file tree sidebar and a Vim-style editor with
-  syntax highlighting (including Yocto/BitBake) and git diff markers.
+  syntax highlighting (including Yocto/BitBake and device trees) and git
+  diff markers.
 
 ## Install a release
 
-Download the archive for your system from the
-[releases page](https://github.com/sdrabb/next-term/releases), unpack it,
-and run `next-term` from a terminal, with a project folder:
+Ready-made builds are on the
+[releases page](https://github.com/sdrabb/next-term/releases): one archive
+per system. While the repository is private you need to be signed in to
+GitHub to download them (in the browser, or with the `gh` command).
 
-```sh
-tar -xzf next-term-v0.1.0-linux-x86_64.tar.gz
-./next-term-v0.1.0-linux-x86_64/next-term ~/my/project
-```
+### Linux (Ubuntu 22.04 or newer, x86_64)
 
-- **Linux** (Ubuntu 22.04 or newer, x86_64): it draws with Vulkan, so a
-  Vulkan driver is needed, plus the X11 keyboard library:
-  `sudo apt install mesa-vulkan-drivers libxkbcommon-x11-0` (NVIDIA's
-  own driver brings its own Vulkan support). Wayland and X11 both work.
-- **macOS** (`macos-arm64` for Apple Silicon, `macos-x86_64` for Intel):
-  the binary isn't signed, so the first time macOS refuses to open it.
-  Allow it with `xattr -d com.apple.quarantine ./next-term`, or in System
-  Settings › Privacy & Security.
+1. **Install what it needs to run.** next-term draws with the GPU through
+   Vulkan, and reads the keyboard with xkbcommon:
 
-Releases are built by GitHub Actions (`.github/workflows/release.yml`)
-when a version tag such as `v0.1.0` is pushed.
+   ```sh
+   sudo apt update
+   sudo apt install mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 \
+       libxkbcommon0 libwayland-client0 libfontconfig1 libfreetype6
+   ```
+
+   With NVIDIA's own driver, Vulkan comes with the driver instead of
+   `mesa-vulkan-drivers`. To check that Vulkan works:
+   `sudo apt install vulkan-tools && vulkaninfo --summary`.
+
+2. **Download and unpack** `next-term-<version>-linux-x86_64.tar.gz`,
+   from the releases page or with the GitHub CLI:
+
+   ```sh
+   gh release download v0.1.1 --repo sdrabb/next-term --pattern '*linux*'
+   tar -xzf next-term-v0.1.1-linux-x86_64.tar.gz
+   ```
+
+3. **Run it** with a project folder (default: the current folder):
+
+   ```sh
+   ./next-term-v0.1.1-linux-x86_64/next-term ~/my/project
+   ```
+
+4. **Optional: install it** so `next-term` works from anywhere, with an
+   entry in the applications menu:
+
+   ```sh
+   mkdir -p ~/.local/bin ~/.local/share/applications
+   cp next-term-v0.1.1-linux-x86_64/next-term ~/.local/bin/
+   cat > ~/.local/share/applications/next-term.desktop <<'DESKTOP'
+   [Desktop Entry]
+   Type=Application
+   Name=next-term
+   Comment=Terminals, AI agents and code
+   Exec=next-term
+   Terminal=false
+   Categories=Development;TerminalEmulator;
+   DESKTOP
+   ```
+
+   (`~/.local/bin` is on the PATH on Ubuntu after logging in again.)
+
+It works on both Wayland and X11 (Ubuntu's default session is Wayland).
+If it doesn't start, run it from a terminal with `RUST_LOG=info` to see
+why; "no Vulkan device" or a `vk` error means the Vulkan driver is
+missing (step 1). On Linux, the shortcuts use Ctrl where macOS uses Cmd.
+
+### macOS
+
+`macos-arm64` is for Apple Silicon, `macos-x86_64` for Intel. The binary
+isn't signed, so the first time macOS refuses to open it. Allow it with
+`xattr -d com.apple.quarantine ./next-term`, or in System Settings ›
+Privacy & Security.
+
+### How releases are made
+
+GitHub Actions (`.github/workflows/release.yml`) builds and publishes them
+when a version tag such as `v0.1.1` is pushed.
 
 ## Build and run
 
 Requires Rust (stable, via [rustup](https://rustup.rs)). On macOS, Xcode
-must be installed (for the Metal shader compiler).
+must be installed (for the Metal shader compiler). On Ubuntu, the build
+needs these development packages:
+
+```sh
+sudo apt install build-essential pkg-config cmake clang libfontconfig-dev \
+    libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+    libx11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev libssl-dev libzstd-dev
+```
 
 ```sh
 cargo run --release -- [PROJECT_FOLDER]   # default: the current folder
@@ -289,7 +346,10 @@ unsaved changes warns first; close again to discard them.
 
 Highlighted languages: Rust, C, C++, Python, Go, JavaScript, TypeScript/TSX,
 Bash, JSON, TOML, YAML, Markdown, HTML, CSS, Make, CMake, diff/patch, and
-BitBake (`.bb`, `.bbappend`, `.bbclass`, `.inc`, and `.conf` under `conf/`).
+BitBake (`.bb`, `.bbappend`, `.bbclass`, `.inc`, and `.conf` under `conf/`),
+and device trees (`.dts`, `.dtsi`, `.dtso`, Zephyr `.overlay`: nodes,
+labels, properties, `&references`, values and the `#include` / `#define`
+preprocessor lines).
 
 ## Settings
 

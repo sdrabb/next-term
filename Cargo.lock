@@ -3230,7 +3230,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "next-term"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "nt-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3301,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "nt-editor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "log",
@@ -3312,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "nt-git"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "nt-project"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ignore",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "nt-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "nt-syntax"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
  "log",
@@ -3354,6 +3354,7 @@ dependencies = [
  "tree-sitter-cmake",
  "tree-sitter-cpp",
  "tree-sitter-css",
+ "tree-sitter-devicetree",
  "tree-sitter-diff",
  "tree-sitter-go",
  "tree-sitter-highlight",
@@ -3372,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "nt-terminal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -3383,11 +3384,11 @@ dependencies = [
 
 [[package]]
 name = "nt-theme"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nt-workspace"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "ntapi"
@@ -5497,6 +5498,16 @@ name = "tree-sitter-css"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5cbc5e18f29a2c6d6435891f42569525cf95435a3e01c2f1947abcde178686f"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-devicetree"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6264316c288e1d4fed3002fb6c2d7a8e90d65d519e2ecf64a60c5abd0ee35481"
 dependencies = [
  "cc",
  "tree-sitter-language",
