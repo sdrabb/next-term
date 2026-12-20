@@ -1484,7 +1484,8 @@ impl EditorView {
                             .bg(syntax_theme::cursor()),
                     );
                 }
-                text_area = text_area.child(div().absolute().top_0().left(-shift).child(styled_text(&layout)));
+                // In the flow as before, moved left by the sideways scroll.
+                text_area = text_area.child(div().ml(-shift).child(styled_text(&layout)));
 
                 let mut row = div()
                     .flex()

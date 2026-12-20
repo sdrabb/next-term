@@ -2230,7 +2230,15 @@ impl Render for Workspace {
                         .flex()
                         .flex_col()
                         .child(self.render_project_header(cx))
-                        .child(div().flex_1().min_h_0().child(self.file_tree.clone())),
+                        // The tree fills what's left under the header (a box
+                        // with a definite size, so its list gets a height).
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .relative()
+                                .child(div().absolute().top_0().left_0().size_full().child(self.file_tree.clone())),
+                        ),
                 )
                 .child(render_divider(Axis::Horizontal));
         }
