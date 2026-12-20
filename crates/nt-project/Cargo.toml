@@ -1,0 +1,14 @@
+# Project files: the lazily loaded file tree and reading files for display.
+# No UI code, so it can be tested on its own.
+[package]
+name = "nt-project"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ignore.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

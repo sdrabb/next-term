@@ -15,6 +15,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Our own crates.
 nt-config = { path = "crates/nt-config" }
+nt-project = { path = "crates/nt-project" }
 nt-terminal = { path = "crates/nt-terminal" }
 nt-workspace = { path = "crates/nt-workspace" }
 
@@ -31,10 +32,13 @@ alacritty_terminal = "0.26.0"
 # General purpose.
 anyhow = "1"
 dirs = "6"
+# Directory walking that respects .gitignore (from ripgrep).
+ignore = "0.4"
 env_logger = "0.11"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
+tempfile = "3"
 toml = "0.9"
 
 [profile.release]

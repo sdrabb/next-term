@@ -5,20 +5,26 @@
 //! layout shortcuts (split, close, move focus, resize, maximise, tabs,
 //! broadcast) by updating that layout and re-rendering.
 //!
+//! On the left is the project's file tree (toggled with Ctrl+Shift+B).
+//! Opening a file shows it in a viewer pane beside the focused pane, reusing
+//! the tab's existing viewer if it has one.
+//!
 //! Who does what:
 //! - `nt_workspace` decides *where* panes go (pure logic, unit-tested);
 //! - this file maps pane ids to views and draws the result;
-//! - each `TerminalView` handles its own typing, mouse and drawing.
+//! - each pane view (`TerminalView`, `FileView`) handles its own keys,
+//!   mouse and drawing.
 //!
 //! Like Terminator, each pane has a small title bar: highlighted when the
 //! pane is focused and red while broadcasting.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use nt_config::Config;
 use nt_workspace::{Axis, Direction, Node, PaneId, Tabs};
@@ -26,18 +32,57 @@ use nt_workspace::{Axis, Direction, Node, PaneId, Tabs};
 use crate::actions::{
     BroadcastAll, BroadcastOff, ClosePane, FocusDown, FocusLeft, FocusNextPane, FocusPreviousPane,
     FocusRight, FocusUp, NewTab, NextTab, PreviousTab, ResizeDown, ResizeLeft, ResizeRight,
-    ResizeUp, SplitHorizontally, SplitVertically, ToggleFullScreen, ToggleMaximize,
+    ResizeUp, SplitHorizontally, SplitVertically, ToggleFileTree, ToggleFullScreen, ToggleMaximize,
 };
 use crate::chrome;
+use crate::file_tree_view::{FileTreeEvent, FileTreeView};
+use crate::file_view::{FileView, FileViewEvent};
+use crate::font::FontSettings;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 
 /// Title used when the program in a pane hasn't set one.
 const DEFAULT_TITLE: &str = "next-term";
 
+/// Width of the file tree sidebar.
+const SIDEBAR_WIDTH: f32 = 260.0;
+
+/// The kinds of view a pane can show.
+#[derive(Clone)]
+enum PaneView {
+    Terminal(Entity<TerminalView>),
+    File(Entity<FileView>),
+}
+
+impl PaneView {
+    /// The handle used to give this pane keyboard focus.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            PaneView::Terminal(view) => view.focus_handle(cx),
+            PaneView::File(view) => view.focus_handle(cx),
+        }
+    }
+
+    /// The text for the pane's title bar.
+    fn title(&self, cx: &App) -> String {
+        match self {
+            PaneView::Terminal(view) => view.read(cx).title().unwrap_or(DEFAULT_TITLE).to_string(),
+            PaneView::File(view) => view.read(cx).title().to_string(),
+        }
+    }
+
+    /// The view as an element to place in the layout.
+    fn element(&self) -> AnyElement {
+        match self {
+            PaneView::Terminal(view) => view.clone().into_any_element(),
+            PaneView::File(view) => view.clone().into_any_element(),
+        }
+    }
+}
+
 /// A pane's view, plus our subscription to its events. GPUI cancels a
 /// subscription when its handle is dropped, so it lives as long as the pane.
 struct Pane {
-    view: Entity<TerminalView>,
+    view: PaneView,
     _subscription: Subscription,
 }
 
@@ -45,6 +90,8 @@ struct Pane {
 pub struct Workspace {
     /// Settings used to start new terminals.
     config: Config,
+    /// The project folder: where terminals start and what the tree shows.
+    project_root: PathBuf,
     /// Tabs and their split layouts. `None` only if the very first terminal
     /// failed to start (we then show the error instead of crashing).
     tabs: Option<Tabs>,
@@ -54,32 +101,60 @@ pub struct Workspace {
     next_pane_id: u64,
     /// When true, typing in any terminal goes to all of them.
     broadcasting: bool,
+    /// The project file tree shown on the left.
+    file_tree: Entity<FileTreeView>,
+    /// Whether the file tree is shown.
+    file_tree_visible: bool,
     /// The most recent error to show, e.g. a terminal that failed to start.
     error: Option<String>,
+    /// Keeps our subscription to the file tree's events alive.
+    _file_tree_subscription: Subscription,
 }
 
 impl Workspace {
-    /// Builds the workspace with one tab holding one terminal.
-    pub fn new(config: &Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Builds the workspace for `project_root`, with the file tree and one
+    /// tab holding one terminal.
+    pub fn new(
+        config: &Config,
+        project_root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let file_tree = cx.new(|cx| FileTreeView::new(&project_root, cx));
+        let file_tree_subscription = cx.subscribe_in(&file_tree, window, Self::on_file_tree_event);
+
         let mut workspace = Self {
             config: config.clone(),
+            project_root,
             tabs: None,
             panes: HashMap::new(),
             next_pane_id: 1,
             broadcasting: false,
+            file_tree,
+            file_tree_visible: true,
             error: None,
+            _file_tree_subscription: file_tree_subscription,
         };
-        if let Some(first) = workspace.spawn_pane(window, cx) {
+        if let Some(first) = workspace.spawn_terminal(window, cx) {
             workspace.tabs = Some(Tabs::new(first));
             workspace.focus_active_pane(window, cx);
         }
         workspace
     }
 
+    // ----- Creating panes ---------------------------------------------------------
+
+    /// Hands out a new, unused pane id.
+    fn allocate_pane_id(&mut self) -> PaneId {
+        let id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+        id
+    }
+
     /// Starts a new terminal and registers its view. Returns `None` (and
     /// records the error for display) if the terminal couldn't start.
-    fn spawn_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneId> {
-        let view = match TerminalView::spawn(&self.config, cx) {
+    fn spawn_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneId> {
+        let view = match TerminalView::spawn(&self.config, &self.project_root, cx) {
             Ok(view) => view,
             Err(error) => {
                 log::error!("could not start a terminal: {error:#}");
@@ -87,27 +162,66 @@ impl Workspace {
                 return None;
             }
         };
-        let id = PaneId(self.next_pane_id);
-        self.next_pane_id += 1;
+        let id = self.allocate_pane_id();
 
         let broadcasting = self.broadcasting;
         view.update(cx, |view, _| view.set_broadcasting(broadcasting));
 
         let subscription = cx.subscribe_in(&view, window, move |this, _, event, window, cx| {
-            this.on_pane_event(id, event, window, cx)
+            this.on_terminal_event(id, event, window, cx)
         });
         self.panes.insert(
             id,
             Pane {
-                view,
+                view: PaneView::Terminal(view),
                 _subscription: subscription,
             },
         );
         Some(id)
     }
 
-    /// Reacts to something that happened in pane `id`.
-    fn on_pane_event(
+    /// Creates a viewer for `path` and registers it.
+    fn spawn_file_view(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let title = self.display_path(&path);
+        let font = FontSettings::from_config(&self.config);
+        let view = cx.new(|cx| FileView::new(path, title, font, cx));
+        let id = self.allocate_pane_id();
+
+        let subscription =
+            cx.subscribe_in(
+                &view,
+                window,
+                move |this, _, event, _window, cx| match event {
+                    FileViewEvent::Focused => this.on_pane_clicked(id, cx),
+                },
+            );
+        self.panes.insert(
+            id,
+            Pane {
+                view: PaneView::File(view),
+                _subscription: subscription,
+            },
+        );
+        id
+    }
+
+    /// `path` relative to the project folder, for titles.
+    fn display_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.project_root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
+
+    // ----- Events from panes and the file tree -------------------------------------
+
+    /// Reacts to something that happened in terminal pane `id`.
+    fn on_terminal_event(
         &mut self,
         id: PaneId,
         event: &TerminalViewEvent,
@@ -116,19 +230,14 @@ impl Workspace {
     ) {
         match event {
             TerminalViewEvent::TitleChanged => cx.notify(),
-            TerminalViewEvent::Focused => {
-                if let Some(tabs) = &mut self.tabs {
-                    tabs.active_mut().focus(id);
-                }
-                cx.notify();
-            }
+            TerminalViewEvent::Focused => self.on_pane_clicked(id, cx),
             TerminalViewEvent::BroadcastInput(bytes) => {
-                for view in self.other_views(id) {
+                for view in self.other_terminals(id) {
                     view.read(cx).write_input(bytes.clone());
                 }
             }
             TerminalViewEvent::BroadcastPaste(text) => {
-                for view in self.other_views(id) {
+                for view in self.other_terminals(id) {
                     view.read(cx).paste_text(text);
                 }
             }
@@ -136,14 +245,73 @@ impl Workspace {
         }
     }
 
-    /// The views of every pane except `id`.
-    fn other_views(&self, id: PaneId) -> Vec<Entity<TerminalView>> {
+    /// A pane was clicked: it becomes its tab's focused pane.
+    fn on_pane_clicked(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        if let Some(tabs) = &mut self.tabs {
+            tabs.active_mut().focus(id);
+        }
+        cx.notify();
+    }
+
+    /// Reacts to the file tree: open a file, or hand focus back.
+    fn on_file_tree_event(
+        &mut self,
+        _: &Entity<FileTreeView>,
+        event: &FileTreeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            FileTreeEvent::OpenFile(path) => self.open_file(path.clone(), window, cx),
+            FileTreeEvent::Dismiss => self.focus_active_pane(window, cx),
+        }
+    }
+
+    /// Shows `path` in the active tab: in its file viewer if it has one,
+    /// otherwise in a new viewer to the right of the focused pane.
+    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tabs) = &self.tabs else { return };
+        let existing_viewer = tabs.active().tree.panes().into_iter().find_map(|id| {
+            match self.panes.get(&id).map(|pane| &pane.view) {
+                Some(PaneView::File(view)) => Some((id, view.clone())),
+                _ => None,
+            }
+        });
+
+        let viewer_id = match existing_viewer {
+            Some((id, view)) => {
+                let title = self.display_path(&path);
+                view.update(cx, |view, cx| view.open(path, title, cx));
+                if let Some(tabs) = &mut self.tabs {
+                    tabs.active_mut().focus(id);
+                }
+                id
+            }
+            None => {
+                let id = self.spawn_file_view(path, window, cx);
+                if let Some(tabs) = &mut self.tabs {
+                    tabs.active_mut().split_focused(Axis::Horizontal, id);
+                }
+                id
+            }
+        };
+        log::debug!("showing file in pane {viewer_id:?}");
+        self.focus_active_pane(window, cx);
+    }
+
+    /// The terminal views of every pane except `id` (broadcast targets).
+    fn other_terminals(&self, id: PaneId) -> Vec<Entity<TerminalView>> {
         self.panes
             .iter()
             .filter(|(pane_id, _)| **pane_id != id)
-            .map(|(_, pane)| pane.view.clone())
+            .filter_map(|(_, pane)| match &pane.view {
+                PaneView::Terminal(view) => Some(view.clone()),
+                PaneView::File(_) => None,
+            })
             .collect()
     }
+
+    // ----- Focus and closing -----------------------------------------------------------
 
     /// Gives keyboard focus to the active tab's focused pane, and updates the
     /// window title to match it.
@@ -153,13 +321,7 @@ impl Workspace {
             return;
         };
         window.focus(&pane.view.focus_handle(cx), cx);
-        let title = pane
-            .view
-            .read(cx)
-            .title()
-            .unwrap_or(DEFAULT_TITLE)
-            .to_string();
-        window.set_window_title(&title);
+        window.set_window_title(&pane.view.title(cx));
         cx.notify();
     }
 
@@ -168,7 +330,7 @@ impl Workspace {
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tabs) = &mut self.tabs else { return };
         let window_still_has_panes = tabs.remove_pane(id);
-        // Dropping the view ends the terminal session.
+        // Dropping the view ends its terminal session, if it has one.
         self.panes.remove(&id);
         if window_still_has_panes {
             self.focus_active_pane(window, cx);
@@ -184,7 +346,7 @@ impl Workspace {
 
     /// Splits the focused pane and starts a terminal in the new half.
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(new_pane) = self.spawn_pane(window, cx) else {
+        let Some(new_pane) = self.spawn_terminal(window, cx) else {
             return cx.notify(); // Show the error.
         };
         if let Some(tabs) = &mut self.tabs {
@@ -222,7 +384,7 @@ impl Workspace {
     }
 
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.spawn_pane(window, cx) else {
+        let Some(pane) = self.spawn_terminal(window, cx) else {
             return cx.notify();
         };
         if let Some(tabs) = &mut self.tabs {
@@ -332,12 +494,33 @@ impl Workspace {
         window.toggle_fullscreen();
     }
 
-    /// Turns broadcasting on or off in every pane.
+    /// Ctrl+Shift+B: hidden → show and focus the tree; shown but not
+    /// focused → focus it; shown and focused → hide it and go back to the
+    /// panes.
+    fn toggle_file_tree(
+        &mut self,
+        _: &ToggleFileTree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tree_focus = self.file_tree.focus_handle(cx);
+        if self.file_tree_visible && tree_focus.is_focused(window) {
+            self.file_tree_visible = false;
+            self.focus_active_pane(window, cx);
+        } else {
+            self.file_tree_visible = true;
+            window.focus(&tree_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Turns broadcasting on or off in every terminal.
     fn set_broadcasting(&mut self, broadcasting: bool, cx: &mut Context<Self>) {
         self.broadcasting = broadcasting;
         for pane in self.panes.values() {
-            pane.view
-                .update(cx, |view, _| view.set_broadcasting(broadcasting));
+            if let PaneView::Terminal(view) = &pane.view {
+                view.update(cx, |view, _| view.set_broadcasting(broadcasting));
+            }
         }
         cx.notify();
     }
@@ -358,10 +541,10 @@ impl Workspace {
     // ----- Rendering ------------------------------------------------------------
 
     /// The title shown for a pane.
-    fn pane_title(&self, id: PaneId, cx: &Context<Self>) -> String {
+    fn pane_title(&self, id: PaneId, cx: &App) -> String {
         self.panes
             .get(&id)
-            .and_then(|pane| pane.view.read(cx).title().map(str::to_string))
+            .map(|pane| pane.view.title(cx))
             .unwrap_or_else(|| DEFAULT_TITLE.to_string())
     }
 
@@ -407,7 +590,7 @@ impl Workspace {
     }
 
     /// Renders a layout node: a pane, or a split of child nodes.
-    fn render_node(&self, node: &Node, focused: PaneId, cx: &Context<Self>) -> AnyElement {
+    fn render_node(&self, node: &Node, focused: PaneId, cx: &App) -> AnyElement {
         let split = match node {
             Node::Pane(id) => return self.render_pane(*id, *id == focused, cx),
             Node::Split(split) => split,
@@ -420,7 +603,7 @@ impl Workspace {
         };
         for (index, (child, &ratio)) in split.children.iter().zip(&split.ratios).enumerate() {
             if index > 0 {
-                container = container.child(self.render_divider(split.axis));
+                container = container.child(render_divider(split.axis));
             }
             // A zero basis plus a grow factor equal to the ratio makes the
             // children share the space in exactly those proportions.
@@ -437,22 +620,13 @@ impl Workspace {
         container.into_any_element()
     }
 
-    /// The line between two split children.
-    fn render_divider(&self, axis: Axis) -> AnyElement {
-        let line = div().flex_shrink_0().bg(chrome::divider());
-        match axis {
-            Axis::Horizontal => line.w(chrome::DIVIDER_THICKNESS).h_full(),
-            Axis::Vertical => line.h(chrome::DIVIDER_THICKNESS).w_full(),
-        }
-        .into_any_element()
-    }
-
-    /// One pane: a Terminator-style title bar above the terminal.
-    fn render_pane(&self, id: PaneId, is_focused: bool, cx: &Context<Self>) -> AnyElement {
+    /// One pane: a Terminator-style title bar above the pane's view.
+    fn render_pane(&self, id: PaneId, is_focused: bool, cx: &App) -> AnyElement {
         let Some(pane) = self.panes.get(&id) else {
             return div().into_any_element();
         };
-        let (background, text) = if self.broadcasting {
+        let is_terminal = matches!(pane.view, PaneView::Terminal(_));
+        let (background, text) = if self.broadcasting && is_terminal {
             (chrome::broadcast(), chrome::text_on_accent())
         } else if is_focused {
             (chrome::accent(), chrome::text_on_accent())
@@ -468,24 +642,35 @@ impl Workspace {
             .bg(background)
             .text_color(text)
             .text_xs()
-            .child(div().truncate().child(self.pane_title(id, cx)));
+            .child(div().truncate().child(pane.view.title(cx)));
 
         div()
             .flex()
             .flex_col()
             .size_full()
             .child(title_bar)
-            .child(div().flex_1().min_h_0().child(pane.view.clone()))
+            .child(div().flex_1().min_h_0().child(pane.view.element()))
             .into_any_element()
     }
 }
 
+/// The line between two split children.
+fn render_divider(axis: Axis) -> AnyElement {
+    let line = div().flex_shrink_0().bg(chrome::divider());
+    match axis {
+        Axis::Horizontal => line.w(chrome::DIVIDER_THICKNESS).h_full(),
+        Axis::Vertical => line.h(chrome::DIVIDER_THICKNESS).w_full(),
+    }
+    .into_any_element()
+}
+
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Left to right: optional file tree, then the main column.
         let mut root = div()
             .key_context("Workspace")
             .flex()
-            .flex_col()
+            .flex_row()
             .size_full()
             .bg(chrome::window_background())
             .on_action(cx.listener(Self::split_horizontally))
@@ -507,10 +692,25 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_maximize))
             .on_action(cx.listener(Self::broadcast_all))
             .on_action(cx.listener(Self::broadcast_off))
-            .on_action(cx.listener(Self::toggle_full_screen));
+            .on_action(cx.listener(Self::toggle_full_screen))
+            .on_action(cx.listener(Self::toggle_file_tree));
 
+        if self.file_tree_visible {
+            root = root
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(SIDEBAR_WIDTH))
+                        .h_full()
+                        .child(self.file_tree.clone()),
+                )
+                .child(render_divider(Axis::Horizontal));
+        }
+
+        // The main column: error line, tab bar, then the active tab.
+        let mut main = div().flex().flex_col().flex_1().min_w_0().h_full();
         if let Some(error) = &self.error {
-            root = root.child(
+            main = main.child(
                 div()
                     .flex_shrink_0()
                     .p_2()
@@ -519,21 +719,19 @@ impl Render for Workspace {
                     .child(error.clone()),
             );
         }
-
-        let Some(tabs) = &self.tabs else {
-            return root;
-        };
-        if let Some(tab_bar) = self.render_tab_bar(tabs, cx) {
-            root = root.child(tab_bar);
+        if let Some(tabs) = &self.tabs {
+            if let Some(tab_bar) = self.render_tab_bar(tabs, cx) {
+                main = main.child(tab_bar);
+            }
+            let tab = tabs.active();
+            let content = if tab.zoomed {
+                // Maximised: only the focused pane, filling the tab.
+                self.render_pane(tab.focused(), true, cx)
+            } else {
+                self.render_node(tab.tree.root(), tab.focused(), cx)
+            };
+            main = main.child(div().flex_1().min_h_0().child(content));
         }
-
-        let tab = tabs.active();
-        let content = if tab.zoomed {
-            // Maximised: only the focused pane, filling the tab.
-            self.render_pane(tab.focused(), true, cx)
-        } else {
-            self.render_node(tab.tree.root(), tab.focused(), cx)
-        };
-        root.child(div().flex_1().min_h_0().child(content))
+        root.child(main)
     }
 }

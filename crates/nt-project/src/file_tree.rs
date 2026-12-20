@@ -1,0 +1,236 @@
+//! The project file tree shown in the sidebar.
+//!
+//! The tree is kept as a flat list of the rows currently visible: a folder's
+//! children appear right after it, one level deeper, only while it's
+//! expanded. A flat list is exactly what the UI draws, and lets it draw only
+//! the rows on screen, however big the project is.
+//!
+//! Folders are read **lazily**: only when the user expands them. Opening a
+//! huge repository therefore reads just its top-level folder.
+//!
+//! Listings follow the same rules as `git` and `ripgrep`: anything matched
+//! by `.gitignore` (including ignore files in parent folders) is hidden, as
+//! is the `.git` folder itself. Other dotfiles, such as `.github` or
+//! `.env.example`, are shown.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
+
+/// Whether a row is a folder or a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Directory,
+    File,
+}
+
+/// One visible row of the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Full path on disk.
+    pub path: PathBuf,
+    /// The last part of the path, shown in the UI.
+    pub name: String,
+    /// Nesting level: 0 for items directly in the project folder.
+    pub depth: usize,
+    /// Folder or file.
+    pub kind: EntryKind,
+    /// For folders: whether its children are currently listed below it.
+    pub expanded: bool,
+}
+
+/// The visible rows of a project's file tree.
+#[derive(Debug, Clone)]
+pub struct FileTree {
+    root: PathBuf,
+    entries: Vec<Entry>,
+}
+
+impl FileTree {
+    /// Opens the tree for `root`, listing only its top level.
+    pub fn open(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let root = root.into();
+        let entries = list_directory(&root, 0)?;
+        Ok(Self { root, entries })
+    }
+
+    /// The project folder.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The visible rows, top to bottom.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Expands a collapsed folder or collapses an expanded one. Does nothing
+    /// for files or out-of-range indices.
+    pub fn toggle(&mut self, index: usize) -> anyhow::Result<()> {
+        match self.entries.get(index) {
+            Some(entry) if entry.kind == EntryKind::Directory && entry.expanded => {
+                self.collapse(index);
+                Ok(())
+            }
+            Some(entry) if entry.kind == EntryKind::Directory => self.expand(index),
+            _ => Ok(()),
+        }
+    }
+
+    /// Lists a folder's children below it. Does nothing if it's already
+    /// expanded or isn't a folder.
+    pub fn expand(&mut self, index: usize) -> anyhow::Result<()> {
+        let Some(entry) = self.entries.get(index) else {
+            return Ok(());
+        };
+        if entry.kind != EntryKind::Directory || entry.expanded {
+            return Ok(());
+        }
+        let children = list_directory(&entry.path, entry.depth + 1)?;
+        self.entries[index].expanded = true;
+        // Insert the children right after the folder.
+        self.entries.splice(index + 1..index + 1, children);
+        Ok(())
+    }
+
+    /// Hides a folder's children (and theirs, recursively).
+    pub fn collapse(&mut self, index: usize) {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        if !entry.expanded {
+            return;
+        }
+        entry.expanded = false;
+        let depth = entry.depth;
+        // Descendants are the rows right after it that are nested deeper.
+        let end = self.entries[index + 1..]
+            .iter()
+            .position(|row| row.depth <= depth)
+            .map_or(self.entries.len(), |offset| index + 1 + offset);
+        self.entries.drain(index + 1..end);
+    }
+
+    /// The row of the folder containing row `index`, if it isn't top-level.
+    pub fn parent_index(&self, index: usize) -> Option<usize> {
+        let depth = self.entries.get(index)?.depth;
+        if depth == 0 {
+            return None;
+        }
+        self.entries[..index]
+            .iter()
+            .rposition(|row| row.depth == depth - 1)
+    }
+}
+
+/// Lists one folder (not recursively), skipping ignored files, sorted with
+/// folders first and then by name, ignoring case.
+fn list_directory(dir: &Path, depth: usize) -> anyhow::Result<Vec<Entry>> {
+    let walker = ignore::WalkBuilder::new(dir)
+        .max_depth(Some(1)) // Just this folder's direct children.
+        .hidden(false) // Show dotfiles...
+        .filter_entry(|entry| entry.file_name() != ".git") // ...except .git.
+        .require_git(false) // Honour .gitignore even outside a git repo.
+        .build();
+
+    let mut entries = Vec::new();
+    for result in walker {
+        let item = result.with_context(|| format!("listing {}", dir.display()))?;
+        if item.depth() == 0 {
+            continue; // The folder itself.
+        }
+        let is_dir = item.file_type().is_some_and(|kind| kind.is_dir());
+        entries.push(Entry {
+            name: item.file_name().to_string_lossy().into_owned(),
+            path: item.into_path(),
+            depth,
+            kind: if is_dir {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            expanded: false,
+        });
+    }
+    entries.sort_by(compare_entries);
+    Ok(entries)
+}
+
+/// Folders before files; otherwise alphabetical, ignoring case.
+fn compare_entries(a: &Entry, b: &Entry) -> Ordering {
+    let rank = |entry: &Entry| match entry.kind {
+        EntryKind::Directory => 0,
+        EntryKind::File => 1,
+    };
+    rank(a)
+        .cmp(&rank(b))
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A small project:
+    /// ```text
+    /// .gitignore   (ignores "target/")
+    /// README.md
+    /// src/main.rs
+    /// src/util/mod.rs
+    /// target/out.bin
+    /// ```
+    fn sample_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        fs::write(root.join("README.md"), "hello").unwrap();
+        fs::create_dir_all(root.join("src/util")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(root.join("src/util/mod.rs"), "").unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("target/out.bin"), "").unwrap();
+        dir
+    }
+
+    fn names(tree: &FileTree) -> Vec<&str> {
+        tree.entries()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn top_level_lists_folders_first_and_skips_ignored() {
+        let dir = sample_project();
+        let tree = FileTree::open(dir.path()).unwrap();
+        // `target/` is ignored; folders come before files.
+        assert_eq!(names(&tree), vec!["src", ".gitignore", "README.md"]);
+    }
+
+    #[test]
+    fn expanding_inserts_children_and_collapsing_removes_them() {
+        let dir = sample_project();
+        let mut tree = FileTree::open(dir.path()).unwrap();
+
+        tree.toggle(0).unwrap(); // expand src
+        tree.toggle(1).unwrap(); // expand src/util
+        assert_eq!(
+            names(&tree),
+            vec![
+                "src",
+                "util",
+                "mod.rs",
+                "main.rs",
+                ".gitignore",
+                "README.md"
+            ]
+        );
+        assert_eq!(tree.entries()[2].depth, 2);
+        assert_eq!(tree.parent_index(2), Some(1));
+
+        tree.toggle(0).unwrap(); // collapse src: util's rows go too
+        assert_eq!(names(&tree), vec!["src", ".gitignore", "README.md"]);
+    }
+}

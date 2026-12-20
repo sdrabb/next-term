@@ -18,6 +18,7 @@
 //! other terminals.
 
 use std::cell::Cell;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -37,7 +38,8 @@ use nt_terminal::{
 use crate::actions::{
     Copy, DecreaseFontSize, IncreaseFontSize, Paste, ResetFontSize, ScrollPageDown, ScrollPageUp,
 };
-use crate::terminal_paint::{self, CellMetrics, FontSettings};
+use crate::font::FontSettings;
+use crate::terminal_paint::{self, CellMetrics};
 
 /// Smallest font size the zoom shortcuts go down to.
 const MIN_FONT_SIZE: f32 = 6.0;
@@ -99,14 +101,17 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    /// Starts the user's shell (or the configured program) and returns a
-    /// view showing it.
-    pub fn spawn(config: &Config, cx: &mut App) -> anyhow::Result<Entity<Self>> {
+    /// Starts the user's shell (or the configured program) in
+    /// `working_directory` and returns a view showing it.
+    pub fn spawn(
+        config: &Config,
+        working_directory: &Path,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
         let options = TerminalOptions {
             program: config.terminal.shell.clone(),
             args: config.terminal.shell_args.clone(),
-            // Start where next-term was launched from, like other terminals.
-            working_directory: std::env::current_dir().ok(),
+            working_directory: Some(working_directory.to_path_buf()),
             scrollback_lines: config.terminal.scrollback_lines,
             theme: Theme::default(),
             // The real size is set on the first frame, once the pane is laid out.
@@ -114,11 +119,7 @@ impl TerminalView {
         };
         let (terminal, events) = Terminal::spawn(options)?;
 
-        let font = FontSettings {
-            family: config.font.family.clone().into(),
-            size: px(config.font.size),
-            line_height: config.font.line_height,
-        };
+        let font = FontSettings::from_config(config);
         let option_as_meta = config.terminal.option_as_meta;
 
         Ok(cx.new(|cx| Self {

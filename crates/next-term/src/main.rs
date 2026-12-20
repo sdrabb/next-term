@@ -1,24 +1,34 @@
 //! next-term: tiled terminals, AI agent sessions and a modal code editor in
 //! one fast, GPU-drawn window.
 //!
+//! Usage: `next-term [PROJECT_FOLDER]` (default: the current folder).
+//!
 //! This is the application entry point. It:
-//! 1. loads the user's settings,
+//! 1. loads the user's settings and works out the project folder,
 //! 2. starts the GPUI application (event loop + GPU renderer),
 //! 3. registers keyboard shortcuts, and
 //! 4. opens the main window with a [`Workspace`] inside.
 //!
 //! Module overview:
-//! - [`actions`]: named commands (Quit, Paste, ...) and their shortcuts.
+//! - [`actions`]: named commands (split, copy, ...) and their shortcuts.
 //! - [`chrome`]: colours and sizes of tab bar, title bars and dividers.
+//! - [`font`]: font settings shared by terminals and the file viewer.
 //! - [`workspace`]: the root view of a window; owns and lays out the panes.
 //! - [`terminal_view`]: a pane showing one terminal session.
 //! - [`terminal_paint`]: draws a terminal screen snapshot with the GPU.
+//! - [`file_tree_view`]: the project file tree sidebar.
+//! - [`file_view`]: a read-only pane showing a file.
 
 mod actions;
 mod chrome;
+mod file_tree_view;
+mod file_view;
+mod font;
 mod terminal_paint;
 mod terminal_view;
 mod workspace;
+
+use std::path::PathBuf;
 
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
@@ -31,11 +41,18 @@ fn main() {
     env_logger::init();
 
     let config = Config::load_or_default();
+    let project_root = match project_root_from_args() {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("next-term: {error:#}");
+            std::process::exit(2);
+        }
+    };
 
     application().run(move |cx: &mut App| {
         actions::register(cx);
 
-        let bounds = Bounds::centered(None, size(px(1000.0), px(650.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1200.0), px(750.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..WindowOptions::default()
@@ -43,11 +60,25 @@ fn main() {
         // Opening a window finishes asynchronously; if it fails, the error
         // is logged.
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| Workspace::new(&config, window, cx))
+            cx.new(|cx| Workspace::new(&config, project_root, window, cx))
         })
         .detach_and_log_err(cx);
 
         // Bring the app to the front when it starts.
         cx.activate(true);
     });
+}
+
+/// The project folder: the first command-line argument if given, otherwise
+/// the current folder. Returned as an absolute path.
+fn project_root_from_args() -> anyhow::Result<PathBuf> {
+    let path = match std::env::args_os().nth(1) {
+        Some(argument) => PathBuf::from(argument),
+        None => std::env::current_dir()?,
+    };
+    let path = path
+        .canonicalize()
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+    anyhow::ensure!(path.is_dir(), "{} is not a folder", path.display());
+    Ok(path)
 }

@@ -14,38 +14,26 @@
 //! advance of exactly one cell width per character.
 
 use gpui::{
-    App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, SharedString, Size,
-    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, font, outline, point, px,
-    rgb, size,
+    App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, Size, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, Window, fill, font, outline, point, px, rgb, size,
 };
 use nt_terminal::{CellSnapshot, CellStyle, CursorShape, Rgb, Snapshot, TerminalSize};
+
+use crate::font::FontSettings;
 
 /// Thickness of the bar and underline cursors and of text decorations.
 const LINE_THICKNESS: Pixels = px(2.0);
 
-/// The font settings a terminal is drawn with.
-#[derive(Debug, Clone)]
-pub struct FontSettings {
-    /// Font family, e.g. "Menlo".
-    pub family: SharedString,
-    /// Font size.
-    pub size: Pixels,
-    /// Row height as a multiple of the font size.
-    pub line_height: f32,
-}
-
-impl FontSettings {
-    /// The GPUI font for text with the given style.
-    fn font_for(&self, style: CellStyle) -> Font {
-        let mut result = font(self.family.clone());
-        if style.bold {
-            result.weight = FontWeight::BOLD;
-        }
-        if style.italic {
-            result.style = FontStyle::Italic;
-        }
-        result
+/// The GPUI font for terminal text with the given style.
+fn font_for(font_settings: &FontSettings, style: CellStyle) -> Font {
+    let mut result = font(font_settings.family.clone());
+    if style.bold {
+        result.weight = FontWeight::BOLD;
     }
+    if style.italic {
+        result.style = FontStyle::Italic;
+    }
+    result
 }
 
 /// The size of one character cell in pixels.
@@ -276,7 +264,7 @@ fn text_run(len: usize, fg: Rgb, style: CellStyle, font_settings: &FontSettings)
     let color = to_hsla(fg);
     TextRun {
         len,
-        font: font_settings.font_for(style),
+        font: font_for(font_settings, style),
         color,
         background_color: None, // Backgrounds are painted separately (pass 1).
         underline: style.underline.then_some(UnderlineStyle {
@@ -294,7 +282,7 @@ fn text_run(len: usize, fg: Rgb, style: CellStyle, font_settings: &FontSettings)
 /// Whether a cell with this colour and style can join `run`.
 fn run_matches(run: &TextRun, fg: Rgb, style: CellStyle, font_settings: &FontSettings) -> bool {
     run.color == to_hsla(fg)
-        && run.font == font_settings.font_for(style)
+        && run.font == font_for(font_settings, style)
         && run.underline.is_some() == style.underline
         && run.strikethrough.is_some() == style.strikethrough
 }

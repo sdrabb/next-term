@@ -55,7 +55,7 @@ crates/
   nt-terminal/      PTY + VT emulation (alacritty_terminal); no UI code
   nt-workspace/     pane tree (splits/tabs), layouts, broadcast groups
   nt-editor/        rope buffer (ropey), vim state machine, tree-sitter
-  nt-project/       file tree, fuzzy finder, search (ignore/grep), git (gix)
+  nt-project/       file tree, file reading; later fuzzy finder, search, git (gix)
   nt-lsp/           LSP client (lsp-types + tokio)
   nt-config/        TOML config, profiles, keymaps
 ```

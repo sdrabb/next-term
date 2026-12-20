@@ -8,7 +8,9 @@
 //! Each binding has a *context* naming the part of the UI where it applies:
 //! - `None`: everywhere;
 //! - `"Workspace"`: anywhere in a window (handled by `Workspace`);
-//! - `"Terminal"`: only while a terminal pane is focused.
+//! - `"Terminal"`: only while a terminal pane is focused;
+//! - `"FileTree"` / `"FileView"`: while the sidebar / a file viewer is
+//!   focused. Plain letters (j, k, ...) are safe there, unlike in a terminal.
 //!
 //! The shortcuts follow Terminator's defaults on both macOS and Linux, so
 //! muscle memory carries over. Ctrl+Shift+<letter> combinations are safe
@@ -43,6 +45,35 @@ actions!(
         ToggleMaximize,
         BroadcastAll,
         BroadcastOff,
+        ToggleFileTree,
+    ]
+);
+
+// Commands in the file tree sidebar.
+actions!(
+    file_tree,
+    [
+        SelectNext,
+        SelectPrevious,
+        Activate,
+        Expand,
+        Collapse,
+        Dismiss
+    ]
+);
+
+// Commands in the file viewer.
+actions!(
+    file_view,
+    [
+        LineDown,
+        LineUp,
+        HalfPageDown,
+        HalfPageUp,
+        PageDown,
+        PageUp,
+        GoToTop,
+        GoToBottom
     ]
 );
 
@@ -66,6 +97,8 @@ pub fn register(cx: &mut App) {
 
     let workspace = Some("Workspace");
     let terminal = Some("Terminal");
+    let file_tree = Some("FileTree");
+    let file_view = Some("FileView");
 
     cx.bind_keys([
         // Quit and full screen.
@@ -105,6 +138,34 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-+", IncreaseFontSize, terminal),
         KeyBinding::new("ctrl--", DecreaseFontSize, terminal),
         KeyBinding::new("ctrl-0", ResetFontSize, terminal),
+        // Project file tree: show/hide and focus it.
+        KeyBinding::new("ctrl-shift-b", ToggleFileTree, workspace),
+        // File tree navigation (Vim keys and arrows).
+        KeyBinding::new("j", SelectNext, file_tree),
+        KeyBinding::new("down", SelectNext, file_tree),
+        KeyBinding::new("k", SelectPrevious, file_tree),
+        KeyBinding::new("up", SelectPrevious, file_tree),
+        KeyBinding::new("enter", Activate, file_tree),
+        KeyBinding::new("l", Expand, file_tree),
+        KeyBinding::new("right", Expand, file_tree),
+        KeyBinding::new("h", Collapse, file_tree),
+        KeyBinding::new("left", Collapse, file_tree),
+        KeyBinding::new("escape", Dismiss, file_tree),
+        // File viewer navigation (Vim keys and the usual keys).
+        KeyBinding::new("j", LineDown, file_view),
+        KeyBinding::new("down", LineDown, file_view),
+        KeyBinding::new("k", LineUp, file_view),
+        KeyBinding::new("up", LineUp, file_view),
+        KeyBinding::new("ctrl-d", HalfPageDown, file_view),
+        KeyBinding::new("ctrl-u", HalfPageUp, file_view),
+        KeyBinding::new("ctrl-f", PageDown, file_view),
+        KeyBinding::new("pagedown", PageDown, file_view),
+        KeyBinding::new("ctrl-b", PageUp, file_view),
+        KeyBinding::new("pageup", PageUp, file_view),
+        KeyBinding::new("g g", GoToTop, file_view),
+        KeyBinding::new("home", GoToTop, file_view),
+        KeyBinding::new("shift-g", GoToBottom, file_view),
+        KeyBinding::new("end", GoToBottom, file_view),
     ]);
 
     // The usual macOS shortcuts, alongside Terminator's.
@@ -117,6 +178,7 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("cmd--", DecreaseFontSize, terminal),
             KeyBinding::new("cmd-0", ResetFontSize, terminal),
             KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, workspace),
+            KeyBinding::new("cmd-b", ToggleFileTree, workspace),
         ]);
     }
 }
