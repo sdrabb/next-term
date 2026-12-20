@@ -48,16 +48,28 @@ actions!(
         BroadcastAll,
         BroadcastOff,
         ToggleFileTree,
-        SwitchView,    // F8: Terminals <-> Code
-        FindFile,      // fuzzy file finder (SPC p f)
-        SearchProject, // search text in the project (SPC /)
-        SwitchBuffer,  // list of open files (SPC b b)
-        SearchBuffer,  // search lines of the current file (SPC s s)
-        ShowTerminals, // go to the Terminals view
-        ShowCode,      // go to the Code view
-        ShowInCode,    // open the focused terminal's folder in the Code view
-        SelectTheme,   // theme picker (SPC T s)
-        NextTheme,     // next theme (SPC T n)
+        SwitchView,     // F8: Terminals <-> Code
+        FindFile,       // fuzzy file finder (SPC p f)
+        SearchProject,  // search text in the project (SPC /)
+        SwitchBuffer,   // list of open files (SPC b b)
+        SearchBuffer,   // search lines of the current file (SPC s s)
+        ShowTerminals,  // go to the Terminals view
+        ShowCode,       // go to the Code view
+        ShowInCode,     // open the focused terminal's folder in the Code view
+        SelectTheme,    // theme picker (SPC T s)
+        NextTheme,      // next theme (SPC T n)
+        CommandPalette, // every leader command, searchable (SPC SPC)
+        BalanceSplits,  // equal sizes for all splits (SPC w =)
+        OpenSettings,   // the settings file (SPC f e d)
+        FocusPane1,     // SPC 1 ... SPC 9: the n-th pane of the tab
+        FocusPane2,
+        FocusPane3,
+        FocusPane4,
+        FocusPane5,
+        FocusPane6,
+        FocusPane7,
+        FocusPane8,
+        FocusPane9,
     ]
 );
 
@@ -76,7 +88,16 @@ actions!(
 
 // Commands in the editor. (Most editing is Vim keys, handled by the
 // editor itself; these are the shortcuts that also work outside Vim.)
-actions!(editor, [Save, ToggleDiff, ToggleWhitespace]);
+actions!(
+    editor,
+    [
+        Save,
+        ToggleDiff,
+        ToggleWhitespace,
+        ToggleLineNumbers,
+        CopyFilePath
+    ]
+);
 
 // Commands handled by the focused terminal pane.
 actions!(

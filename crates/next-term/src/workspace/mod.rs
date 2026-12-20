@@ -61,18 +61,19 @@ use nt_syntax::SyntaxSet;
 use nt_workspace::{Axis, Direction, Node, PaneId, Tabs, ViewKind, Views};
 
 use crate::actions::{
-    BroadcastAll, BroadcastOff, ClosePane, FindFile, FocusDown, FocusLeft, FocusNextPane,
-    FocusPreviousPane, FocusRight, FocusUp, NewTab, NextTab, PreviousTab, ResizeDown, ResizeLeft,
-    ResizeRight, ResizeUp, SearchBuffer, SearchProject, ShowCode, ShowInCode, ShowTerminals,
-    SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen,
-    ToggleMaximize,
+    BalanceSplits, BroadcastAll, BroadcastOff, ClosePane, CommandPalette, FindFile, FocusDown,
+    FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3, FocusPane4, FocusPane5,
+    FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusPreviousPane, FocusRight, FocusUp, NewTab,
+    NextTab, OpenSettings, PreviousTab, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
+    SearchBuffer, SearchProject, ShowCode, ShowInCode, ShowTerminals, SplitHorizontally,
+    SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen, ToggleMaximize,
 };
 use crate::chrome;
 use crate::context_menu::ContextMenu;
 use crate::editor_view::{EditorView, EditorViewEvent};
 use crate::file_tree_view::{FileTreeEvent, FileTreeView};
 use crate::font::FontSettings;
-use crate::leader::{self, Step};
+use crate::leader::{self, LeaderKey, Step};
 use crate::picker::{PickTarget, Picker, PickerEvent, PickerItem, PickerKind};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 
@@ -150,8 +151,12 @@ pub struct Workspace {
     syntax: Arc<SyntaxSet>,
     /// The open picker popup, and our subscription to its events.
     picker: Option<(Entity<Picker>, Subscription)>,
-    /// Keys typed after `Space`, while a leader sequence is in progress.
+    /// Keys typed after the leader key, while a sequence is in progress.
     leader: Option<String>,
+    /// How the key that started the sequence is shown ("SPC", "Ctrl+F").
+    leader_label: String,
+    /// The second leader key from the settings, which works everywhere.
+    leader_key: Option<LeaderKey>,
     /// The terminal folder the file tree last followed (so switching views
     /// without a `cd` in between doesn't move the tree again).
     last_synced_dir: Option<PathBuf>,
@@ -208,6 +213,8 @@ impl Workspace {
             syntax: Arc::new(SyntaxSet::new()),
             picker: None,
             leader: None,
+            leader_label: String::new(),
+            leader_key: LeaderKey::parse(&config.leader_key),
             last_synced_dir: None,
             _keystroke_interceptor: keystroke_interceptor,
             error: None,
@@ -585,8 +592,9 @@ impl Workspace {
     // ----- Leader keys ----------------------------------------------------------
 
     /// Sees every keystroke before key bindings and views do. Collects
-    /// leader sequences (`Space`, then keys) where Space isn't text: in an
-    /// editor in Normal mode, or in the file tree.
+    /// leader sequences, started by `Space` where Space isn't text (an
+    /// editor in Normal mode, the file tree) or by the second leader key
+    /// (Ctrl+F by default) anywhere, terminals included.
     fn on_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -600,19 +608,37 @@ impl Workspace {
         let modifiers = keystroke.modifiers;
         let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
 
+        let second_leader = self
+            .leader_key
+            .as_ref()
+            .filter(|leader_key| leader_key.matches(keystroke))
+            .map(|leader_key| leader_key.label().to_string());
+
         let Some(sequence) = &mut self.leader else {
-            // Not in a sequence: only Space, where it's free, starts one.
+            // Not in a sequence: Space where it's free, or the second
+            // leader key anywhere, starts one (not over a popup picker).
             let space_is_free = event
                 .context_stack
                 .iter()
                 .any(|context| context.contains("vim_normal") || context.contains("FileTree"));
-            if plain && keystroke.key == "space" && space_is_free && self.picker.is_none() {
+            let space_starts = plain && keystroke.key == "space" && space_is_free;
+            if self.picker.is_none() && (space_starts || second_leader.is_some()) {
                 self.leader = Some(String::new());
+                self.leader_label = second_leader.unwrap_or_else(|| "SPC".to_string());
                 cx.stop_propagation();
                 cx.notify();
             }
             return;
         };
+
+        // The second leader key pressed twice: the program in the focused
+        // pane gets it (like tmux's prefix key). Not stopping the
+        // keystroke lets it go on to the focused view.
+        if second_leader.is_some() && sequence.is_empty() {
+            self.leader = None;
+            cx.notify();
+            return;
+        }
 
         // In a sequence: every key belongs to it.
         cx.stop_propagation();
@@ -643,7 +669,11 @@ impl Workspace {
                     window.dispatch_action((binding.action)(), cx);
                 }
                 Step::Unbound => {
-                    log::debug!("SPC {} is not bound", leader::spaced(sequence));
+                    log::debug!(
+                        "{} {} is not bound",
+                        self.leader_label,
+                        leader::spaced(sequence)
+                    );
                     self.leader = None;
                 }
             }
@@ -652,6 +682,55 @@ impl Workspace {
             self.leader = None;
         }
         cx.notify();
+    }
+
+    // ----- Commands only reachable through the leader -------------------------
+
+    /// `SPC SPC` / `SPC ?`: every leader command in a searchable list.
+    fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.new(Picker::commands);
+        self.show_picker_entity(picker, window, cx);
+    }
+
+    /// `SPC w =`: gives every split of the shown tab equal sizes.
+    fn balance_splits(&mut self, _: &BalanceSplits, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_tabs(window, cx, |tabs| tabs.active_mut().tree.equalize());
+    }
+
+    /// `SPC f e d`: opens the settings file, creating an empty one (with a
+    /// pointer to the documentation) if there's none yet.
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = nt_config::Config::default_path() else {
+            return;
+        };
+        if !path.exists() {
+            let created = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| {
+                    std::fs::write(
+                        &path,
+                        "# next-term settings: see the README's \"Settings\" section.\n\
+                         # Changes apply when next-term starts.\n",
+                    )
+                });
+            if let Err(error) = created {
+                log::warn!("couldn't create {}: {error}", path.display());
+                return;
+            }
+        }
+        self.open_file(path, window, cx);
+    }
+
+    /// `SPC 1` ... `SPC 9`: focuses the n-th pane of the shown tab (in
+    /// reading order: left to right, top to bottom).
+    fn focus_pane_number(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_tabs(window, cx, |tabs| {
+            let tab = tabs.active_mut();
+            if let Some(&pane) = tab.tree.panes().get(number - 1) {
+                tab.focus(pane);
+            }
+        });
     }
 
     // ----- Picker ---------------------------------------------------------------
@@ -727,6 +806,12 @@ impl Workspace {
                     this.theme_before_preview = None;
                     this.apply_theme(name, cx);
                     this.focus_active_pane(window, cx);
+                }
+                PickerEvent::Picked(PickTarget::Command(index)) => {
+                    this.focus_active_pane(window, cx);
+                    // Runs in the focused pane, like typing its keys.
+                    let binding = &leader::BINDINGS[*index];
+                    window.dispatch_action((binding.action)(), cx);
                 }
                 PickerEvent::Picked(target) => this.open_target(target.clone(), window, cx),
                 PickerEvent::Dismissed => {
@@ -1188,8 +1273,8 @@ fn render_divider(axis: Axis) -> AnyElement {
 
 /// Spacemacs' "which-key": a panel at the bottom listing the keys that
 /// can follow the leader keys typed so far.
-fn render_leader_hints(sequence: &str) -> AnyElement {
-    let typed = format!("SPC {}", leader::spaced(sequence));
+fn render_leader_hints(label: &str, sequence: &str) -> AnyElement {
+    let typed = format!("{label} {}", leader::spaced(sequence));
     let mut grid = div().flex().flex_wrap().gap_x_6().gap_y_1();
     for (key, description) in leader::hints(sequence) {
         let is_group = description.starts_with('+');
@@ -1198,7 +1283,11 @@ fn render_leader_hints(sequence: &str) -> AnyElement {
                 .flex()
                 .gap_2()
                 .w(px(220.0))
-                .child(div().text_color(chrome::accent()).child(key.to_string()))
+                .child(
+                    div()
+                        .text_color(chrome::accent())
+                        .child(leader::key_name(key)),
+                )
                 .child(
                     div()
                         .text_color(if is_group {
@@ -1269,6 +1358,18 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_in_code))
             .on_action(cx.listener(Self::select_theme))
             .on_action(cx.listener(Self::next_theme))
+            .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::balance_splits))
+            .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(|this, _: &FocusPane1, w, cx| this.focus_pane_number(1, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane2, w, cx| this.focus_pane_number(2, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane3, w, cx| this.focus_pane_number(3, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane4, w, cx| this.focus_pane_number(4, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane5, w, cx| this.focus_pane_number(5, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane6, w, cx| this.focus_pane_number(6, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane7, w, cx| this.focus_pane_number(7, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane8, w, cx| this.focus_pane_number(8, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane9, w, cx| this.focus_pane_number(9, w, cx)))
             .on_action(cx.listener(Self::find_file))
             .on_action(cx.listener(Self::search_project))
             .on_action(cx.listener(Self::switch_buffer))
@@ -1320,7 +1421,7 @@ impl Render for Workspace {
 
         // Overlays: the which-key hints at the bottom, the picker on top.
         if let Some(sequence) = &self.leader {
-            root = root.child(render_leader_hints(sequence));
+            root = root.child(render_leader_hints(&self.leader_label, sequence));
         }
         if let Some((menu, position, _, _)) = &self.context_menu {
             root = root.child(self.render_context_menu(menu.clone(), *position, cx));

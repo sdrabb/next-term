@@ -158,6 +158,19 @@ impl PaneTree {
         tidy(root).map(|root| Self { root })
     }
 
+    /// Gives every split's children equal shares (Spacemacs' "balance
+    /// windows").
+    pub fn equalize(&mut self) {
+        fn equalize(node: &mut Node) {
+            if let Node::Split(split) = node {
+                let share = 1.0 / split.children.len() as f32;
+                split.ratios.iter_mut().for_each(|ratio| *ratio = share);
+                split.children.iter_mut().for_each(equalize);
+            }
+        }
+        equalize(&mut self.root);
+    }
+
     /// The root node, for the UI to render recursively.
     pub fn root(&self) -> &Node {
         &self.root
@@ -450,6 +463,18 @@ mod tests {
             .find(|(id, _)| *id == pane)
             .unwrap()
             .1
+    }
+
+    #[test]
+    fn equalize_gives_equal_shares() {
+        let mut tree = PaneTree::new(PaneId(1));
+        tree.split(PaneId(1), Axis::Horizontal, PaneId(2));
+        tree.resize(PaneId(1), Direction::Right, 0.2);
+        tree.equalize();
+        let Node::Split(split) = tree.root() else {
+            panic!("expected a split");
+        };
+        assert_eq!(split.ratios, vec![0.5, 0.5]);
     }
 
     #[test]

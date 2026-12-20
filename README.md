@@ -96,24 +96,38 @@ faint), using the theme's colours.
 
 ## Leader keys (Spacemacs style)
 
-Press `Space` in an editor (Normal mode) or in the file tree, then a
-sequence. A panel at the bottom shows which keys can come next.
+Press `Space` in an editor (Normal mode) or in the file tree, or
+**Ctrl+F anywhere** (terminals and Insert mode included), then a sequence.
+A panel at the bottom shows which keys can come next; Escape or Ctrl+G
+cancels, Backspace steps back. Below, `SPC` means either key, e.g.
+Ctrl+F `p` `f` finds a file.
+
+Ctrl+F pressed twice sends a real Ctrl+F to the program (e.g. Vim's page
+down, or a shell's "forward one character"). Choose another key with
+`leader_key = "alt-m"` in the settings, or `leader_key = ""` to turn it
+off.
 
 | Keys | Does |
 |---|---|
+| `SPC SPC` / `SPC ?` | Every command, searchable, with its keys (Spacemacs' M-x) |
+| `SPC 1` … `SPC 9` | Go to pane 1–9 of the tab (left to right, top to bottom) |
 | `SPC p f` / `SPC f f` | Find a file in the project (fuzzy) — also Cmd+P |
 | `SPC /` / `SPC s p` | Search text in the project (regex, smart case) — also Cmd+Shift+F |
 | `SPC s s` | Search lines in the current file |
 | `SPC b b` | Jump to an open file |
 | `SPC b d` | Close the file |
 | `SPC f s` | Save |
+| `SPC f y` | Copy the file's path |
+| `SPC f e d` | Open the settings file |
 | `SPC f t` | Show/hide the file tree |
 | `SPC g d` | Diff against the last commit |
-| `SPC t w` | Show/hide whitespace marks |
-| `SPC w /` / `SPC w -` | Split right / below (with a terminal) |
+| `SPC t w` / `SPC t n` | Show/hide whitespace marks / line numbers |
+| `SPC w /` or `w v` / `SPC w -` or `w s` | Split right / below (with a terminal) |
+| `SPC w =` | Give all splits equal sizes |
 | `SPC w h j k l` / `SPC w w` | Move to the pane left/down/up/right / next |
 | `SPC w d` / `SPC w m` | Close / maximise the pane |
 | `SPC '` | Switch to the Terminals view |
+| `SPC l c` / `SPC l n` / `SPC l p` | New tab / next tab / previous tab |
 | `SPC T s` / `SPC T n` | Choose a theme / next theme |
 | `SPC q q` | Quit |
 
@@ -191,6 +205,7 @@ render_whitespace = true  # show spaces as · and tabs as →
 
 # Top level (before any [section]):
 # theme = "tokyo-night"
+# leader_key = "ctrl-f"   # a leader that works everywhere; "" turns it off
 ```
 
 ## Code layout

@@ -34,7 +34,9 @@ use nt_editor::{
 };
 use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 
-use crate::actions::{Copy, Paste, Save, ToggleDiff, ToggleWhitespace};
+use crate::actions::{
+    Copy, CopyFilePath, Paste, Save, ToggleDiff, ToggleLineNumbers, ToggleWhitespace,
+};
 use crate::chrome;
 use crate::editor_line::{DisplayLine, layout_line};
 use crate::font::{CellMetrics, FontSettings};
@@ -86,6 +88,8 @@ pub struct EditorView {
     diff_view: Option<Vec<DiffRow>>,
     /// Draw spaces and tabs as faint `·` / `→` marks.
     show_whitespace: bool,
+    /// Whether the gutter shows line numbers (`SPC t n`).
+    show_line_numbers: bool,
     /// Where to put the cursor once the file has loaded (when opened at a
     /// line, e.g. from a search result).
     pending_cursor: Option<Position>,
@@ -142,6 +146,7 @@ impl EditorView {
             changes_task: None,
             diff_view: None,
             show_whitespace,
+            show_line_numbers: true,
             pending_cursor: None,
             transient_message: None,
             close_warned: false,
@@ -453,6 +458,24 @@ impl EditorView {
         self.set_message(format!("Whitespace marks {state}"), cx);
     }
 
+    fn toggle_line_numbers(
+        &mut self,
+        _: &ToggleLineNumbers,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_line_numbers = !self.show_line_numbers;
+        let state = if self.show_line_numbers { "on" } else { "off" };
+        self.set_message(format!("Line numbers {state}"), cx);
+    }
+
+    /// `SPC f y`: puts the file's full path on the clipboard.
+    fn copy_file_path(&mut self, _: &CopyFilePath, _: &mut Window, cx: &mut Context<Self>) {
+        let path = self.path().display().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        self.set_message(format!("Copied {path}"), cx);
+    }
+
     /// Copy: in Visual mode, yanks the selection (which also goes to the
     /// system clipboard).
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -482,6 +505,10 @@ impl EditorView {
             .editor
             .as_ref()
             .map_or(1, |editor| editor.buffer().line_count());
+        if !self.show_line_numbers {
+            // Just the change marker and a cell of space.
+            return MARKER_WIDTH + metrics.width;
+        }
         let digits = lines.to_string().len().max(3);
         MARKER_WIDTH + metrics.width * (digits + 2) as f32
     }
@@ -504,6 +531,7 @@ impl EditorView {
         let selection = editor.selection();
         let insert_mode = editor.mode() == Mode::Insert;
         let digits = buffer.line_count().to_string().len().max(3);
+        let show_numbers = self.show_line_numbers;
 
         range
             .map(|line| {
@@ -560,11 +588,11 @@ impl EditorView {
                             .h_full()
                             .when_some(marker, |d, color| d.bg(color)),
                     )
-                    .child(
-                        div()
-                            .text_color(number_color)
-                            .child(format!(" {:>digits$} ", line + 1)),
-                    );
+                    .child(div().text_color(number_color).child(if show_numbers {
+                        format!(" {:>digits$} ", line + 1)
+                    } else {
+                        " ".to_string()
+                    }));
 
                 // Text, with the cursor drawn underneath it.
                 let mut text_area = div().relative().flex_1().h_full();
@@ -738,6 +766,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::toggle_whitespace))
+            .on_action(cx.listener(Self::toggle_line_numbers))
+            .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste));
 

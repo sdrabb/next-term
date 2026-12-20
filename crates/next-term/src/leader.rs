@@ -1,8 +1,14 @@
 //! Spacemacs-style leader keys: `Space`, then a short mnemonic sequence.
 //!
-//! The leader works wherever plain letters aren't text: in an editor in
-//! Normal mode and in the file tree (not in terminals, where Space must
-//! reach the shell). The workspace watches keystrokes (see
+//! Two keys start a sequence:
+//! - `Space`, wherever plain letters aren't text: in an editor in Normal
+//!   mode and in the file tree (not in terminals, where Space must reach
+//!   the shell);
+//! - the second leader key from the settings (`leader_key`, Ctrl+F by
+//!   default), everywhere, terminals included. Pressed twice, it goes to
+//!   the program instead.
+//!
+//! The workspace watches keystrokes (see
 //! `Workspace::on_keystroke`), collects the sequence, shows which keys can
 //! come next (like Spacemacs' "which-key"), and when a sequence is
 //! complete dispatches its action to the focused view, exactly as if its
@@ -11,13 +17,90 @@
 //! To add a command: add an action (actions.rs), handle it in a view, and
 //! list it in [`BINDINGS`]. Prefix keys get a name in [`GROUPS`].
 
-use gpui::Action;
+use gpui::{Action, Keystroke};
 
 use crate::actions::{
-    ClosePane, FindFile, FocusDown, FocusLeft, FocusNextPane, FocusRight, FocusUp, NextTheme, Quit,
-    Save, SearchBuffer, SearchProject, SelectTheme, SplitHorizontally, SplitVertically,
-    SwitchBuffer, SwitchView, ToggleDiff, ToggleFileTree, ToggleMaximize, ToggleWhitespace,
+    BalanceSplits, ClosePane, CommandPalette, CopyFilePath, FindFile, FocusDown, FocusLeft,
+    FocusNextPane, FocusPane1, FocusPane2, FocusPane3, FocusPane4, FocusPane5, FocusPane6,
+    FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp, NewTab, NextTab, NextTheme,
+    OpenSettings, PreviousTab, Quit, Save, SearchBuffer, SearchProject, SelectTheme,
+    SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleDiff, ToggleFileTree,
+    ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
+
+/// A key that starts a leader sequence besides Space, from the
+/// `leader_key` setting, e.g. `"ctrl-f"`: modifiers joined by `-`, then
+/// the key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaderKey {
+    key: String,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    /// How it's shown in the hints, e.g. "Ctrl+F".
+    label: String,
+}
+
+impl LeaderKey {
+    /// Parses `"ctrl-f"`, `"alt-m"`, `"cmd-k"`... `None` for an empty or
+    /// unknown description (the second leader is then off).
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_lowercase();
+        let (modifiers, key) = match text.rsplit_once('-') {
+            // "ctrl--" is Ctrl+minus.
+            Some((modifiers, "")) => (modifiers.strip_suffix('-')?, "-"),
+            Some((modifiers, key)) => (modifiers, key),
+            None => ("", text.as_str()),
+        };
+        if key.is_empty() {
+            return None;
+        }
+        let mut leader = LeaderKey {
+            key: key.to_string(),
+            control: false,
+            alt: false,
+            shift: false,
+            platform: false,
+            label: String::new(),
+        };
+        // The label's parts, e.g. ["Ctrl", "F"].
+        let mut parts: Vec<String> = Vec::new();
+        for modifier in modifiers.split('-').filter(|part| !part.is_empty()) {
+            let (flag, name) = match modifier {
+                "ctrl" | "control" => (&mut leader.control, "Ctrl"),
+                "alt" | "option" => (&mut leader.alt, "Alt"),
+                "shift" => (&mut leader.shift, "Shift"),
+                "cmd" | "super" | "win" => (&mut leader.platform, "Cmd"),
+                _ => return None,
+            };
+            *flag = true;
+            parts.push(name.to_string());
+        }
+        // A bare letter would make that letter untypeable.
+        if parts.is_empty() && key.chars().count() == 1 {
+            return None;
+        }
+        parts.push(key.to_uppercase());
+        leader.label = parts.join("+");
+        Some(leader)
+    }
+
+    /// Whether `keystroke` is this key.
+    pub fn matches(&self, keystroke: &Keystroke) -> bool {
+        let modifiers = keystroke.modifiers;
+        keystroke.key.eq_ignore_ascii_case(&self.key)
+            && modifiers.control == self.control
+            && modifiers.alt == self.alt
+            && modifiers.shift == self.shift
+            && modifiers.platform == self.platform
+    }
+
+    /// How it's shown, e.g. "Ctrl+F".
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
 
 /// A complete leader sequence and what it does.
 pub struct Binding {
@@ -33,7 +116,9 @@ pub struct Binding {
 pub const GROUPS: &[(&str, &str)] = &[
     ("b", "buffers"),
     ("f", "files"),
+    ("fe", "emacs/settings"),
     ("g", "git"),
+    ("l", "layouts (tabs)"),
     ("p", "project"),
     ("q", "quit"),
     ("s", "search"),
@@ -44,12 +129,25 @@ pub const GROUPS: &[(&str, &str)] = &[
 
 /// Every leader command, Spacemacs' keys where it has one.
 pub const BINDINGS: &[Binding] = &[
+    bind(" ", "all commands (M-x)", || Box::new(CommandPalette)),
+    bind("?", "list all keys", || Box::new(CommandPalette)),
+    bind("1", "pane 1", || Box::new(FocusPane1)),
+    bind("2", "pane 2", || Box::new(FocusPane2)),
+    bind("3", "pane 3", || Box::new(FocusPane3)),
+    bind("4", "pane 4", || Box::new(FocusPane4)),
+    bind("5", "pane 5", || Box::new(FocusPane5)),
+    bind("6", "pane 6", || Box::new(FocusPane6)),
+    bind("7", "pane 7", || Box::new(FocusPane7)),
+    bind("8", "pane 8", || Box::new(FocusPane8)),
+    bind("9", "pane 9", || Box::new(FocusPane9)),
     bind("/", "search in project", || Box::new(SearchProject)),
     bind("'", "terminals (F8)", || Box::new(SwitchView)),
     bind("bb", "open files", || Box::new(SwitchBuffer)),
     bind("bd", "close file", || Box::new(ClosePane)),
     bind("ff", "find file", || Box::new(FindFile)),
     bind("fs", "save", || Box::new(Save)),
+    bind("fed", "open settings file", || Box::new(OpenSettings)),
+    bind("fy", "copy file path", || Box::new(CopyFilePath)),
     bind("ft", "file tree", || Box::new(ToggleFileTree)),
     bind("gd", "diff against HEAD", || Box::new(ToggleDiff)),
     bind("pf", "find file in project", || Box::new(FindFile)),
@@ -58,9 +156,16 @@ pub const BINDINGS: &[Binding] = &[
     bind("ss", "search in this file", || Box::new(SearchBuffer)),
     bind("sp", "search in project", || Box::new(SearchProject)),
     bind("tw", "whitespace marks", || Box::new(ToggleWhitespace)),
+    bind("tn", "line numbers", || Box::new(ToggleLineNumbers)),
+    bind("ln", "next tab", || Box::new(NextTab)),
+    bind("lp", "previous tab", || Box::new(PreviousTab)),
+    bind("lc", "new tab", || Box::new(NewTab)),
     bind("Ts", "choose theme", || Box::new(SelectTheme)),
     bind("Tn", "next theme", || Box::new(NextTheme)),
     bind("w/", "split right", || Box::new(SplitVertically)),
+    bind("wv", "split right", || Box::new(SplitVertically)),
+    bind("ws", "split below", || Box::new(SplitHorizontally)),
+    bind("w=", "balance splits", || Box::new(BalanceSplits)),
     bind("w-", "split below", || Box::new(SplitHorizontally)),
     bind("wd", "close pane", || Box::new(ClosePane)),
     bind("wm", "maximise pane", || Box::new(ToggleMaximize)),
@@ -122,6 +227,13 @@ pub fn hints(sequence: &str) -> Vec<(char, String)> {
         if hints.iter().any(|(key, _)| *key == next) {
             continue;
         }
+        // `1` to `9` are listed once, as a range.
+        if next.is_ascii_digit() && sequence.is_empty() {
+            if next == '1' {
+                hints.push(('1', "…9 go to pane by number".to_string()));
+            }
+            continue;
+        }
         let description = if rest.chars().count() == 1 {
             binding.description.to_string()
         } else {
@@ -139,17 +251,24 @@ pub fn hints(sequence: &str) -> Vec<(char, String)> {
 }
 
 /// "pf" -> "p f", for showing sequences.
+/// How one key of a sequence is shown: Space as "SPC", others as typed.
+pub fn key_name(key: char) -> String {
+    if key == ' ' {
+        "SPC".to_string()
+    } else {
+        key.to_string()
+    }
+}
+
+/// Space itself is shown as "SPC" (`SPC SPC`, Spacemacs' M-x).
 pub fn spaced(sequence: &str) -> String {
-    sequence
-        .chars()
-        .map(String::from)
-        .collect::<Vec<_>>()
-        .join(" ")
+    sequence.chars().map(key_name).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Modifiers;
 
     #[test]
     fn sequences_resolve_step_by_step() {
@@ -173,6 +292,40 @@ mod tests {
                 ('f', "find file in project".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn leader_keys_are_parsed_and_matched() {
+        let leader = LeaderKey::parse("ctrl-f").unwrap();
+        assert_eq!(leader.label(), "Ctrl+F");
+        let mut keystroke = Keystroke {
+            modifiers: Modifiers::control(),
+            key: "f".into(),
+            key_char: None,
+        };
+        assert!(leader.matches(&keystroke));
+        keystroke.modifiers = Modifiers::none();
+        assert!(!leader.matches(&keystroke));
+
+        assert_eq!(LeaderKey::parse("Alt-M").unwrap().label(), "Alt+M");
+        assert!(LeaderKey::parse("").is_none());
+        assert!(
+            LeaderKey::parse("f").is_none(),
+            "a bare letter isn't allowed"
+        );
+        assert!(LeaderKey::parse("hyper-f").is_none());
+    }
+
+    #[test]
+    fn digits_are_one_hint_and_nested_groups_are_named() {
+        let top = hints("");
+        assert_eq!(
+            top.iter().filter(|(key, _)| key.is_ascii_digit()).count(),
+            1
+        );
+        assert!(hints("f").contains(&('e', "+emacs/settings".to_string())));
+        assert!(matches!(lookup("fed"), Step::Run(_)));
+        assert!(matches!(lookup(" "), Step::Run(_)));
     }
 
     #[test]

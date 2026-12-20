@@ -45,6 +45,10 @@ pub struct Config {
     /// AI agent CLIs that a restored session starts again, resuming their
     /// last conversation. See [`AgentConfig`].
     pub agents: Vec<AgentConfig>,
+    /// A second leader key that works everywhere, terminals included
+    /// (where Space must type a space), e.g. "ctrl-f". Pressing it twice
+    /// sends it to the program. Empty to turn it off.
+    pub leader_key: String,
 }
 
 /// An AI agent CLI that sessions know how to resume.
@@ -110,6 +114,7 @@ impl Default for Config {
             editor: EditorConfig::default(),
             theme: None,
             agents: AgentConfig::defaults(),
+            leader_key: "ctrl-f".to_string(),
         }
     }
 }

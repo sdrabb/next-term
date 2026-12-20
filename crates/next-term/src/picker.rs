@@ -7,7 +7,8 @@
 //! - **Buffers** (`SPC b b`): the open files, fuzzy-matched;
 //! - **Lines** (`SPC s s`): lines of the current file matching a search;
 //! - **Search** (`SPC /`): lines of every project file matching a search;
-//! - **Themes** (`SPC T s`): the colour themes, previewed as you move.
+//! - **Themes** (`SPC T s`): the colour themes, previewed as you move;
+//! - **Commands** (`SPC SPC`, `SPC ?`): every leader command with its keys.
 //!
 //! Filtering and searching run on background threads, so the list stays
 //! responsive on large projects; results of outdated queries are dropped.
@@ -49,6 +50,7 @@ pub enum PickerKind {
     Lines,
     Search,
     Themes,
+    Commands,
 }
 
 impl PickerKind {
@@ -59,6 +61,7 @@ impl PickerKind {
             PickerKind::Lines => "Search in file",
             PickerKind::Search => "Search in project",
             PickerKind::Themes => "Theme (moving previews it)",
+            PickerKind::Commands => "Commands (Enter runs one)",
         }
     }
 
@@ -67,7 +70,7 @@ impl PickerKind {
     fn is_fuzzy(self) -> bool {
         matches!(
             self,
-            PickerKind::Files | PickerKind::Buffers | PickerKind::Themes
+            PickerKind::Files | PickerKind::Buffers | PickerKind::Themes | PickerKind::Commands
         )
     }
 }
@@ -83,6 +86,8 @@ pub enum PickTarget {
     },
     /// Switch to the theme with this name.
     Theme(&'static str),
+    /// Run the leader command at this index of `leader::BINDINGS`.
+    Command(usize),
 }
 
 /// What the picker tells its owner.
@@ -226,6 +231,23 @@ impl Picker {
         Self::items(PickerKind::Themes, items, cx)
     }
 
+    /// Every leader command, labelled with what it does and its keys.
+    pub fn commands(cx: &mut Context<Self>) -> Self {
+        let items = crate::leader::BINDINGS
+            .iter()
+            .enumerate()
+            .map(|(index, binding)| PickerItem {
+                label: binding.description.to_string(),
+                detail: format!(
+                    "{:<9}",
+                    format!("SPC {}", crate::leader::spaced(binding.keys))
+                ),
+                target: PickTarget::Command(index),
+            })
+            .collect();
+        Self::items(PickerKind::Commands, items, cx)
+    }
+
     /// Search in the lines of one file.
     pub fn lines(path: PathBuf, text: String, cx: &mut Context<Self>) -> Self {
         let mut picker = Self::empty(PickerKind::Lines, cx);
@@ -254,9 +276,9 @@ impl Picker {
         let query = self.query.clone();
         let kind = self.kind;
         let work = match kind {
-            PickerKind::Files | PickerKind::Buffers | PickerKind::Themes => {
+            PickerKind::Files | PickerKind::Buffers | PickerKind::Themes | PickerKind::Commands => {
                 let candidates = self.candidates.clone();
-                let paths = kind != PickerKind::Themes;
+                let paths = matches!(kind, PickerKind::Files | PickerKind::Buffers);
                 cx.background_executor().spawn(async move {
                     let labels: Vec<&str> =
                         candidates.iter().map(|item| item.label.as_str()).collect();
