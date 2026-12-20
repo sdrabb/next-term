@@ -2,7 +2,7 @@
 //!
 //! A [`Session`] records both views (Terminals and Code), their tabs and
 //! split layouts, and what each pane showed:
-//! - a terminal: its folder, and the command to resume the AI agent that
+//! - a terminal: its folder, the name given to it, and the command to resume the AI agent that
 //!   was running in it (e.g. `claude --continue`), if any;
 //! - an editor: its file and cursor position.
 //!
@@ -109,6 +109,9 @@ pub enum PaneState {
         /// Command to type into the new shell to resume what was running
         /// (only for known AI agents, e.g. `claude --continue`).
         resume: Option<String>,
+        /// The name the user gave it, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     Editor {
         path: PathBuf,
@@ -323,6 +326,7 @@ mod tests {
         PaneState::Terminal {
             cwd: Some(PathBuf::from(cwd)),
             resume: None,
+            title: None,
         }
     }
 
@@ -385,6 +389,13 @@ mod tests {
     }
 
     #[test]
+    fn terminals_saved_without_a_name_still_load() {
+        let pane: PaneState =
+            serde_json::from_str(r#"{"kind": "terminal", "cwd": "/x", "resume": null}"#).unwrap();
+        assert_eq!(pane, terminal("/x"));
+    }
+
+    #[test]
     fn save_and_load_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/session.json");
@@ -400,6 +411,7 @@ mod tests {
                 Some(PaneState::Terminal {
                     cwd: None,
                     resume: Some("claude --continue".into()),
+                    title: Some("build".into()),
                 })
             }),
             code: None,

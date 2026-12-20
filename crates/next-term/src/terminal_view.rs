@@ -86,6 +86,8 @@ pub struct TerminalView {
     default_font_size: Pixels,
     /// Title set by the program, if any.
     title: Option<String>,
+    /// The name the user gave it, shown instead of `title`.
+    custom_title: Option<String>,
     /// Whether Option/Alt acts as Meta (see `nt_config::TerminalConfig`).
     option_as_meta: bool,
     /// When true, input is also reported as `BroadcastInput` events.
@@ -165,6 +167,7 @@ impl TerminalView {
             default_font_size: font.size,
             font,
             title: None,
+            custom_title: None,
             option_as_meta,
             broadcasting: false,
             selecting: false,
@@ -179,9 +182,22 @@ impl TerminalView {
         }))
     }
 
-    /// The title the program set, if any.
+    /// The name the user gave the terminal, or else the title the program
+    /// set, if any.
     pub fn title(&self) -> Option<&str> {
-        self.title.as_deref()
+        self.custom_title.as_deref().or(self.title.as_deref())
+    }
+
+    /// The name the user gave the terminal, if any.
+    pub fn custom_title(&self) -> Option<&str> {
+        self.custom_title.as_deref()
+    }
+
+    /// Names the terminal; `None` or a blank name goes back to the
+    /// program's title.
+    pub fn set_custom_title(&mut self, title: Option<&str>, cx: &mut Context<Self>) {
+        self.custom_title = title.map(str::trim).filter(|title| !title.is_empty()).map(Into::into);
+        cx.emit(TerminalViewEvent::TitleChanged);
     }
 
     /// Turns broadcasting on or off for this pane (see
@@ -216,6 +232,12 @@ impl TerminalView {
     /// Pastes text into the program. Used for broadcast pastes.
     pub fn paste_text(&self, text: &str) {
         self.terminal.paste(text);
+    }
+
+    /// Whether the program takes pasted text as such, rather than as keys
+    /// (where each line break would be Enter).
+    pub fn accepts_paste(&self) -> bool {
+        self.terminal.accepts_paste()
     }
 
     /// Starts a task that waits for terminal events and applies them to the

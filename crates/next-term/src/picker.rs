@@ -51,6 +51,10 @@ const VISIBLE_ROWS: usize = 16;
 pub enum PickerKind {
     Files,
     Buffers,
+    /// The shown view's tabs (the bar's `▾`).
+    Tabs,
+    /// The terminals running an AI agent, to give it lines of a file.
+    Agents,
     Lines,
     Search,
     Themes,
@@ -68,6 +72,8 @@ impl PickerKind {
         match self {
             PickerKind::Files => "Find file",
             PickerKind::Buffers => "Open files",
+            PickerKind::Tabs => "Open tabs",
+            PickerKind::Agents => "Give the lines to which agent?",
             PickerKind::Lines => "Search in file",
             PickerKind::Search => "Search in project",
             PickerKind::Themes => "Theme (moving previews it)",
@@ -92,6 +98,7 @@ impl PickerKind {
             self,
             PickerKind::Files
                 | PickerKind::Buffers
+                | PickerKind::Tabs
                 | PickerKind::Folders
                 | PickerKind::Projects
                 | PickerKind::ProjectList
@@ -110,6 +117,10 @@ pub enum PickTarget {
         /// Line and column (from 0) to put the cursor on, if any.
         position: Option<(usize, usize)>,
     },
+    /// Show the tab with this pane.
+    Tab(nt_workspace::PaneId),
+    /// Give the selected lines to the agent in this pane.
+    Agent(nt_workspace::PaneId),
     /// Switch to the theme with this name.
     Theme(&'static str),
     /// Run the leader command at this index of `leader::BINDINGS`.

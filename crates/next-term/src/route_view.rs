@@ -1,5 +1,5 @@
-//! The bar's internet route, next to the system monitor: the network in
-//! use (yellow when it has no internet). A click asks the workspace for
+//! The bar's internet route, next to the system monitor: an icon for the
+//! network in use (yellow when it has no internet), named in its tooltip. A click asks the workspace for
 //! the menu to pick another one, or to turn a network card off or on. The
 //! work is in `netroute.rs`, always on a
 //! background thread; this is its own view, as the system monitor is, so
@@ -7,14 +7,17 @@
 
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    AppContext as _, Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
 
 use crate::actions::TurnNetworkCard;
+use crate::icons::Icon;
 use crate::netroute::{self, Internet, Routes};
 use crate::toast::Toast;
+use crate::workspace::TabTooltip;
 use crate::{chrome, syntax_theme};
 
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -149,21 +152,29 @@ impl Render for RouteView {
             (None, None) => syntax_theme::removed(),
             _ => chrome::hint_text(),
         };
-        let text = if self.switching.is_some() { "switching…".to_string() } else { self.label() };
+        // Its icon says what kind of network; the tooltip, which.
+        let wireless = routes.current_network().is_some_and(|network| network.kind == "Wi-Fi");
+        let icon = if wireless { Icon::Wifi } else { Icon::Network };
+        let tooltip = if self.switching.is_some() {
+            "Internet: switching…".to_string()
+        } else {
+            match routes.current_network() {
+                Some(network) => format!("Internet: {} ({})", self.label(), network.internet.label()),
+                None => format!("Internet: {}", self.label()),
+            }
+        };
         div()
             .id("internet-route")
             .flex()
             .items_center()
             .h_full()
-            .px_3()
+            .px_2()
             .flex_shrink_0()
-            .max_w(px(220.0))
-            .border_r_1()
-            .border_color(chrome::divider())
             .cursor_pointer()
-            .text_color(color)
+            .when(self.switching.is_some(), |item| item.opacity(0.5))
             .hover(|item| item.bg(chrome::divider()))
-            .child(div().min_w_0().truncate().child(format!("⇄ {text}")))
+            .child(icon.draw(color))
+            .tooltip(move |_, cx| cx.new(|_| TabTooltip(tooltip.clone())).into())
             .on_click(cx.listener(|_, event: &gpui::ClickEvent, _, cx| {
                 cx.emit(RouteEvent::OpenMenu(event.position()));
             }))

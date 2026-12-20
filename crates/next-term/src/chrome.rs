@@ -69,4 +69,4 @@ pub const DIVIDER_THICKNESS: Pixels = px(1.0);
 pub const TITLE_BAR_HEIGHT: Pixels = px(20.0);
 
 /// Height of the tab bar.
-pub const TAB_BAR_HEIGHT: Pixels = px(26.0);
+pub const TAB_BAR_HEIGHT: Pixels = px(32.0);

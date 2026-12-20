@@ -114,9 +114,17 @@ The window has two views, each with its own tabs and splits:
 
 **Ctrl+Shift+Space** switches between them on any keyboard. Also:
 Ctrl+` (on layouts with a backtick key), Cmd+1 / Cmd+2 on macOS, `SPC '` in the editor or
-file tree, or a click on the view names in the bar at the top.
+file tree, or a click on the view's icon in the bar at the top.
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
+
+**The bar at the top**, from the left: open a folder or file; the views
+(Terminals, Code, Changes, History, TODO) as icons, the shown one with its
+name, and badges for changed files and overdue tasks; the file tree's
+button (in the Code view); the tabs; the network and system monitor. Hover
+anything for its name and shortcut. When the tabs don't fit, scroll them
+with the mouse wheel, or click **▾** for a list to pick from. **+** opens
+a terminal, or in the Code view a file of the project.
 **Click a git mark** (the coloured bar left of the line numbers) to see
 the change, as in VS Code: what the lines were (red) and are now
 (green), with **Revert** (puts the committed lines back; undo with `u`
@@ -255,6 +263,15 @@ you're on (a permalink) when it's pushed, else to the branch; the status
 line says so, and warns when the file has uncommitted changes (the
 website's lines may differ).
 
+**Give lines to an AI agent:** select part of a file and press Ctrl+Shift+L
+(or `SPC a a`, or **Give to the AI agent** in the right-click menu). Where
+the lines are (`src/main.rs:10-20`) and their text go into the prompt of the
+agent running in a terminal, and you're taken there to type your question:
+nothing is sent until you press Enter. With several agents running, you
+choose one from a list; with nothing selected, it's the cursor's line. Text
+over 50 kB isn't pasted, only where it is. The agents it looks for are
+those of `[[agents]]` in the settings (claude, copilot and pi by default).
+
 **Search in the project** (`SPC /`, Ctrl+Shift+F) has **files to
 include** and **files to exclude** lines, as in VS Code: Tab moves
 between the query and them. Comma-separated: a name matches anywhere
@@ -291,12 +308,17 @@ The Code view follows your terminal: `cd` somewhere, switch to Code, and the fil
 tree opens at that folder. A folder outside the current project switches
 the tree (and the finder and search) to that folder's git repository.
 With several terminals, it follows the one you last used in the Terminals
-view (the focused pane of the shown tab). The project's name is shown in
-the bar ("Code · name").
+view (the focused pane of the shown tab). The project's name is at the top
+of the file tree, and in the tooltip of the bar's Code icon.
 
 Right-click a terminal for a menu: copy/paste, split, new tab, maximise,
 close, broadcast, wrap or scroll long lines, clear scrollback, reset,
 zoom, open its folder in Code, and themes.
+
+**Naming a terminal:** double-click its title bar or its tab and type. Enter
+or a click elsewhere keeps the name, Escape doesn't (Ctrl+U clears the box).
+The name stays whatever the program calls itself, and is saved with the
+session; an empty name goes back to the program's title.
 
 **Scrollbars in a terminal:** the one at the right shows where you are in
 the history; drag it, or click the track to jump. Long lines normally wrap
@@ -338,16 +360,16 @@ more room; double-click it to share the space equally again. The sizes
 are saved with the session. Ctrl+Shift+arrows still resize from the
 keyboard.
 
-The right end of the bar always shows CPU and memory use, network
-traffic (↓ received, ↑ sent per second) and the main interface with its
-IPv4 address; CPU or memory above 85% turns red. Click it for the
-details: host and uptime, load, swap, the default gateway, DNS servers,
+The right end of the bar always shows CPU and memory use; above 85% they
+turn red. Hover it for the memory in GB, the network traffic (↓ received,
+↑ sent per second) and the main interface with its IPv4 address. Click it
+for the details: host and uptime, load, swap, the default gateway, DNS servers,
 and every interface with its addresses, MAC and traffic (click an
 address to copy it).
 
-**Internet route** (Linux with NetworkManager): left of those, `⇄ Wi-Fi ·
-Home` is the network the computer reaches the internet through, yellow
-when NetworkManager detects no internet on it. Click it, or `SPC t r`,
+**Internet route** (Linux with NetworkManager): left of those, an
+icon is the network the computer reaches the internet through (hover it
+for its name), yellow when NetworkManager detects no internet on it. Click it, or `SPC t r`,
 to use another connected network, or "Automatic" to let the system
 decide again. It applies to the whole computer, not only next-term, and
 connections that are open (SSH, downloads) may drop. Only the live
@@ -509,11 +531,12 @@ file to start fresh.
 
 `SPC T s` lists the themes (moving through the list previews them),
 `SPC T n` goes to the next one; type in the list to filter (e.g. "duo").
-Built in: Catppuccin Mocha (default) and Latte (light), Dracula, Gruvbox
-Dark, Nord, One Dark, Solarized Dark and Light, Spacemacs Dark, Tokyo Night,
-Zenburn, Spacegray, Base16 Eighties (with Solarized Light and Spacemacs
-Dark, the themes of [makohoek's Spacemacs setup](https://github.com/makohoek/dotfiles/tree/master/spacemacs)),
-Modus Vivendi from [modus-themes](https://github.com/protesilaos/modus-themes),
+Built in: Modus Vivendi (default, from
+[modus-themes](https://github.com/protesilaos/modus-themes)), Catppuccin
+Mocha and Latte (light), Dracula, Gruvbox Dark, Nord, One Dark, Solarized
+Dark and Light, Spacemacs Dark, Tokyo Night, Zenburn, Spacegray, Base16
+Eighties (with Solarized Light and Spacemacs Dark, the themes of
+[makohoek's Spacemacs setup](https://github.com/makohoek/dotfiles/tree/master/spacemacs)),
 and all 40 [ef-themes](https://github.com/protesilaos/ef-themes) by
 Protesilaos Stavrou (ef-duo-dark, ef-duo-light, ef-dream, ef-winter,
 ef-summer, ef-elea-dark, ef-maris-light, colour-blind-safe
@@ -564,6 +587,7 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC p I` | Re-read the project's folders |
 | `SPC /` / `SPC s p` | Search text in the project (regex, smart case; Tab: files to include / exclude) — also Cmd+Shift+F |
 | `SPC s s` | Search lines in the current file |
+| `SPC a a` | Give the selected lines to the AI agent (also Ctrl+Shift+L) |
 | `SPC b b` | Jump to an open file |
 | `SPC TAB` | Back to the previous file; again to come back (reopens it if it was closed) |
 | `SPC b d` | Close the file |
@@ -571,7 +595,7 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC f y` | Copy the file's full path (also Alt+Shift+C) |
 | `SPC f Y` | Copy the file's path from the project folder (also Ctrl+Alt+Shift+C) |
 | `SPC f e d` | Open the settings file |
-| `SPC f t` | Show/hide the file tree (also the "Files" button in the bar) |
+| `SPC f t` | Show/hide the file tree (also its button in the bar) |
 | `SPC t v` | Switch the editor between Vim and VS Code keys |
 | `SPC l x` / `o` / `r` / `a` | Close the tab / the others / those to its right / all |
 | `SPC g c` | Changed files in the sidebar (also Ctrl+Shift+G) |
@@ -597,7 +621,7 @@ Terminator's defaults, on macOS and Linux alike.
 |---|---|
 | Switch Terminals / Code view | Ctrl+Shift+Space, Ctrl+` (not Terminator keys) |
 | Go to Terminals / Code / Changes | Alt+1 / Alt+2 / Alt+3 (Cmd+1/2/3 on macOS) |
-| Open a folder or file | Ctrl+Alt+O (also Cmd+O on macOS, Ctrl+O in VS Code mode), or the "Open" button at the left of the bar |
+| Open a folder or file | Ctrl+Alt+O (also Cmd+O on macOS, Ctrl+O in VS Code mode), or the folder button at the left of the bar |
 | Close the finder or a menu | Escape, wherever the focus is |
 | Split top/bottom | Ctrl+Shift+O |
 | Split left/right | Ctrl+Shift+E |
@@ -615,8 +639,8 @@ Terminator's defaults, on macOS and Linux alike.
 | Full screen | F11 (Ctrl+Cmd+F on macOS) |
 | Quit | Ctrl+Shift+Q (also Cmd+Q on macOS) |
 
-**File tree** (Ctrl+Shift+B, Cmd+B on macOS, Ctrl+B in VS Code mode, or the
-"Files" button at the top: show it, again: hide it):
+**File tree** (Ctrl+Shift+B, Cmd+B on macOS, Ctrl+B in VS Code mode, or its
+button in the bar at the top: show it, again: hide it):
 `j`/`k` or arrows move, `l`/`h` expand/collapse, Enter opens, Escape returns
 to the panes. As in VS Code, the tree follows the file you're on: opening a
 file, switching tabs or panes selects it there, expanding its folders and

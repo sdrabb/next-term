@@ -27,7 +27,7 @@ use crate::actions::{
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
     ProjectTree, Quit, ShowInvestments, ChooseInternetRoute, ShowChangedFiles, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, ToggleInvestmentsTab, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
-    ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
+    SendToAgent, ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A key that starts a leader sequence besides Space, from the
@@ -119,6 +119,7 @@ pub struct Binding {
 
 /// Names of prefix keys, shown in the hints as `+name`.
 pub const GROUPS: &[(&str, &str)] = &[
+    ("a", "AI agents"),
     ("b", "buffers"),
     ("f", "files"),
     ("fe", "emacs/settings"),
@@ -147,6 +148,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("9", "pane 9", || Box::new(FocusPane9)),
     bind("/", "search in project", || Box::new(SearchProject)),
     bind("'", "terminals / code", || Box::new(SwitchView)),
+    bind("aa", "give the selected lines to the AI agent", || Box::new(SendToAgent)),
     bind("bb", "open files", || Box::new(SwitchBuffer)),
     bind("\t", "previous file", || Box::new(AlternateFile)),
     bind("bd", "close file", || Box::new(ClosePane)),

@@ -17,7 +17,7 @@ use super::{PaneView, Workspace};
 use crate::actions::{
     FileHistory, ShowInvestments, ToggleInvestmentsTab, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, CopyTabFileName,
     BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink,
-    Cut, OpenOnRemote,
+    Cut, OpenOnRemote, SendToAgent,
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
     OpenFile, OpenFolder, OpenMenu, Paste, RecentFiles, RecentFilesEverywhere, Redo, ResetFontSize, ResetTerminal, ToggleLongLines,
     RevealInTree, SelectAll, SelectTheme, ShowInCode, SplitHorizontally, SplitVertically,
@@ -106,6 +106,7 @@ impl Workspace {
             MenuEntry::item("Copy", key("Mod+C", "y (Visual)"), Copy),
             MenuEntry::item("Paste", key("Mod+V", "Ctrl+Shift+V"), Paste),
             MenuEntry::item("Select all", key("Mod+A", ""), SelectAll),
+            MenuEntry::item("Give to the AI agent", "Ctrl+Shift+L", SendToAgent),
             MenuEntry::Separator,
             MenuEntry::item("Undo", key("Mod+Z", "u"), Undo),
             MenuEntry::item("Redo", key("Mod+Shift+Z", "Ctrl+R"), Redo),

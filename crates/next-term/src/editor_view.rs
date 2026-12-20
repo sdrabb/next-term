@@ -46,6 +46,7 @@ use nt_editor::{
 use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 
 use crate::line_input::{LineInput, LineKey, render_line};
+use crate::workspace::Excerpt;
 use crate::actions::{
     Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink, Cut, OpenOnRemote, ToggleAnalyze, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
     Save, SelectAll, SelectLine, ToggleComment, ToggleDiff, ToggleKeymap, ToggleLineNumbers,
@@ -321,6 +322,25 @@ impl EditorView {
     /// with (Ctrl+Shift+F).
     pub fn selected_search_text(&self) -> Option<String> {
         self.editor.as_ref()?.selected_search_text()
+    }
+
+    /// The selected text, or else the cursor's line (in Analyze mode, the
+    /// highlighted one), to give to an AI agent.
+    pub fn excerpt(&self) -> Option<Excerpt> {
+        let editor = self.editor.as_ref()?;
+        let buffer = editor.buffer();
+        let modified = buffer.is_modified();
+        let line = match &self.analyze {
+            Some(analyze) => analyze.selected_line()?,
+            None => {
+                if let (Some(selection), Some(text)) = (editor.selection(), editor.selected_text()) {
+                    let (first, last) = (selection.start.line + 1, selection.end.line + 1);
+                    return Some(Excerpt { first, last, text, modified });
+                }
+                editor.cursor().line
+            }
+        };
+        Some(Excerpt { first: line + 1, last: line + 1, text: buffer.line(line), modified })
     }
 
     /// The file shown.

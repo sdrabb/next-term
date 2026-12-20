@@ -23,6 +23,7 @@
 //! - [`leader`]: Spacemacs-style `Space` key sequences and their commands.
 //! - [`picker`]: the find-file / search / theme popup.
 //! - [`context_menu`]: the right-click menu.
+//! - [`icons`]: the bar's icons.
 //! - [`file_colors`]: file tree colours by file type.
 //! - [`theme`]: the active theme as terminal colours.
 
@@ -37,6 +38,7 @@ mod file_colors;
 mod file_tree_view;
 mod font;
 mod history;
+mod icons;
 mod leader;
 mod netroute;
 mod picker;

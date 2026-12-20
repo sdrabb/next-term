@@ -1,6 +1,5 @@
-//! The system monitor at the right of the bar: a one-line summary (CPU,
-//! memory, network traffic, the main interface's address), always shown;
-//! a click opens a panel with the details and the network's setup, where
+//! The system monitor at the right of the bar: CPU and memory use, always
+//! shown (network traffic and the address are in the tooltip); a click opens a panel with the details and the network's setup, where
 //! network cards can be switched off and on (`route_view.rs` does it).
 //!
 //! It's its own view, so refreshing it every couple of seconds redraws
@@ -11,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Anchor, AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Render, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window,
     anchored, deferred, div, point, px,
 };
@@ -21,6 +20,7 @@ use crate::chrome;
 use crate::netroute::Card;
 use crate::route_view::{RouteEvent, RouteView};
 use crate::syntax_theme;
+use crate::workspace::TabTooltip;
 use crate::sysmon::{self, Sampler, Snapshot};
 
 /// CPU or memory use above this share is shown in the warning colour.
@@ -402,24 +402,29 @@ impl Render for SystemMonitor {
                     .text_color(level(snapshot.cpu))
                     .child(format!("CPU {:>2.0}%", snapshot.cpu)),
             )
-            .child(div().text_color(level(memory_share)).child(format!(
-                "RAM {}/{}",
+            .child(
+                div()
+                    .text_color(level(memory_share))
+                    .child(format!("RAM {memory_share:>2.0}%")),
+            );
+        let address = match snapshot.primary() {
+            Some(interface) => format!("{} {}", interface.name, interface.ipv4().unwrap_or("no IPv4")),
+            None => "offline".to_string(),
+        };
+        if snapshot.primary().is_none() {
+            item = item.child(div().text_color(syntax_theme::removed()).child("offline"));
+        }
+        // The rest, without opening the panel.
+        if !self.open {
+            let tooltip = format!(
+                "RAM {}/{} · ↓{} ↑{} · {address}",
                 sysmon::bytes(snapshot.memory_used as f64),
-                sysmon::bytes(snapshot.memory_total as f64)
-            )))
-            .child(format!(
-                "↓{} ↑{}",
+                sysmon::bytes(snapshot.memory_total as f64),
                 sysmon::bytes(snapshot.rx_rate),
                 sysmon::bytes(snapshot.tx_rate)
-            ));
-        item = match snapshot.primary() {
-            Some(interface) => item.child(format!(
-                "{} {}",
-                interface.name,
-                interface.ipv4().unwrap_or("no IPv4")
-            )),
-            None => item.child(div().text_color(syntax_theme::removed()).child("offline")),
-        };
+            );
+            item = item.tooltip(move |_, cx| cx.new(|_| TabTooltip(tooltip.clone())).into());
+        }
         if self.open {
             let panel = self.render_panel(snapshot, window, cx);
             item = item.child(panel);

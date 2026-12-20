@@ -155,6 +155,7 @@ pub static THEMES: LazyLock<Vec<Theme>> =
 
 /// The themes defined in this file.
 const OURS: [Theme; 14] = [
+    MODUS_VIVENDI,
     CATPPUCCIN_MOCHA,
     CATPPUCCIN_LATTE,
     DRACULA,
@@ -168,7 +169,6 @@ const OURS: [Theme; 14] = [
     ZENBURN,
     SPACEGRAY,
     BASE16_EIGHTIES,
-    MODUS_VIVENDI,
 ];
 
 const CATPPUCCIN_MOCHA: Theme = Theme {
@@ -725,6 +725,11 @@ mod tests {
             assert_eq!(find(theme.name), Some(theme));
         }
         assert_eq!(find("no-such-theme"), None);
+    }
+
+    #[test]
+    fn modus_vivendi_is_the_default() {
+        assert_eq!(THEMES[0].name, "modus-vivendi");
     }
 
     #[test]

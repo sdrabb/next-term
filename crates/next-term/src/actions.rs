@@ -156,6 +156,9 @@ actions!(
         // Azure DevOps...): open them in the browser, or copy the link.
         OpenOnRemote,
         CopyRemoteLink,
+        // The selected lines, into the prompt of the AI agent running in a
+        // terminal (handled by the workspace).
+        SendToAgent,
         // VS Code-style editing commands (also in the right-click menu).
         Cut,
         Undo,
@@ -275,6 +278,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", ToggleDiff, editor),
         KeyBinding::new("ctrl-shift-a", ToggleAnalyze, editor),
         KeyBinding::new("ctrl-shift-c", Copy, editor),
+        KeyBinding::new("ctrl-shift-l", SendToAgent, editor),
         // The file's path, as VS Code: Alt+Shift+C full, with Ctrl relative
         // (in the file tree: the selected file's).
         KeyBinding::new("alt-shift-c", CopyFilePath, editor),

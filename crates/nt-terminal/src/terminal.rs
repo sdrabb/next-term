@@ -256,12 +256,17 @@ impl Terminal {
         self.send(Msg::Input(bytes.into()));
     }
 
+    /// Whether the program asked for pasted text to be marked as such
+    /// ("bracketed paste"). Otherwise it can't tell it from typing.
+    pub fn accepts_paste(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
     /// Pastes text. If the program asked for "bracketed paste" (most shells
     /// and editors do), the text is wrapped in markers so the program knows
     /// it was pasted and doesn't, say, run each pasted line as a command.
     pub fn paste(&self, text: &str) {
-        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        if bracketed {
+        if self.accepts_paste() {
             // Strip any end marker inside the text so it can't escape early.
             let clean = text.replace("\x1b[201~", "");
             self.write(format!("\x1b[200~{clean}\x1b[201~").into_bytes());

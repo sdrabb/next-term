@@ -80,8 +80,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
         match pane {
-            PaneState::Terminal { cwd, resume } => {
-                self.spawn_terminal(cwd.as_deref(), resume.clone(), window, cx)
+            PaneState::Terminal { cwd, resume, title } => {
+                let id = self.spawn_terminal(cwd.as_deref(), resume.clone(), window, cx)?;
+                if let Some(PaneView::Terminal(view)) = self.panes.get(&id).map(|pane| &pane.view) {
+                    view.update(cx, |view, cx| view.set_custom_title(title.as_deref(), cx));
+                }
+                Some(id)
             }
             PaneState::Editor { path, line, column } => {
                 if !path.is_file() {
@@ -144,6 +148,7 @@ impl Workspace {
                 Some(PaneState::Terminal {
                     cwd: view.working_directory(),
                     resume,
+                    title: view.custom_title().map(Into::into),
                 })
             }
             PaneView::Editor(view) => {

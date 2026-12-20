@@ -6,7 +6,7 @@
 //! focus, resize, maximise, tabs, broadcast) by updating that layout and
 //! re-rendering.
 //!
-//! The two views, switched with Ctrl+Shift+Space or by clicking their names in the bar at
+//! The two views, switched with Ctrl+Shift+Space or by clicking their icons in the bar at
 //! the top:
 //! - **Terminals**: shells and AI agent sessions, one per tab or split;
 //! - **Code**: the project's file tree (Ctrl+Shift+B) and editors.
@@ -37,18 +37,24 @@
 //! Larger parts live in their own files:
 //! - [`session`]: saving the layout on the way out and restoring it at
 //!   startup, agents included;
+//! - [`bar`]: the bar at the top (views, tabs, system monitor);
 //! - [`menus`]: the right-click menus of terminals and editors;
 //! - [`changes`]: showing the Changes view (review, stage, commit);
 //! - [`project`]: the project commands (`SPC p`);
+//! - [`rename`]: naming terminals (double-click on the title);
+//! - [`agent`]: giving part of a file to an AI agent;
 //! - [`appearance`]: switching colour themes.
 
+mod agent;
 mod appearance;
+mod bar;
 mod changes;
 mod history;
 mod menus;
 mod todo;
 mod invest;
 mod project;
+mod rename;
 mod route;
 mod session;
 
@@ -56,11 +62,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeystrokeEvent, ParentElement as _, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use nt_config::Config;
 use nt_editor::Keymap;
@@ -77,7 +82,7 @@ use crate::actions::{
     NextTab, OpenSettings, PreviousTab, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
     RevealInTree, SearchBuffer, SearchProject, ShowCode, ShowInCode, ShowTerminals,
     SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen,
-    ToggleKeymap, ToggleMaximize, OpenMenu, ShowInvestments,
+    ToggleKeymap, ToggleMaximize,
 };
 use crate::changes::ChangesView;
 use crate::history::HistoryView;
@@ -91,6 +96,8 @@ use crate::font::FontSettings;
 use crate::leader::{self, LeaderKey, Step};
 use crate::picker::{PickTarget, Picker, PickerEvent, PickerItem, PickerKind};
 use crate::system_monitor::SystemMonitor;
+pub use agent::Excerpt;
+use rename::RenamePlace;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 
 /// Title used when the program in a pane hasn't set one.
@@ -213,9 +220,16 @@ pub struct Workspace {
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Option<PaneId>, Subscription)>,
     /// The tab a tab menu was opened on (its Close… entries act on it).
     tab_menu_target: Option<usize>,
+    /// How far the bar's tabs are scrolled sideways, and the tab last
+    /// scrolled to: the view, its index, how many tabs there were, and
+    /// the width they had.
+    tab_scroll: ScrollHandle,
+    tab_in_view: Option<(ViewKind, usize, usize, Pixels)>,
     /// While the theme picker previews themes: the theme to go back to if
     /// it's closed without choosing.
     theme_before_preview: Option<&'static str>,
+    /// The terminal being named, while its text box is open.
+    rename: Option<rename::Rename>,
     /// Where this project's session is saved (`None`: nowhere to save).
     session_path: Option<PathBuf>,
     /// The session as last written, to skip writing when nothing changed.
@@ -312,7 +326,10 @@ impl Workspace {
             _file_tree_subscription: file_tree_subscription,
             context_menu: None,
             tab_menu_target: None,
+            tab_scroll: ScrollHandle::new(),
+            tab_in_view: None,
             theme_before_preview: None,
+            rename: None,
             session_path: None,
             last_saved_session: None,
             _autosave: None,
@@ -1160,6 +1177,15 @@ impl Workspace {
                     let binding = &leader::BINDINGS[*index];
                     window.dispatch_action((binding.action)(), cx);
                 }
+                PickerEvent::Picked(PickTarget::Tab(pane)) => {
+                    let pane = *pane;
+                    this.update_tabs(window, cx, |tabs| {
+                        if let Some(index) = tabs.tab_of(pane) {
+                            tabs.select(index);
+                        }
+                    });
+                }
+                PickerEvent::Picked(PickTarget::Agent(pane)) => this.send_to_agent_in(*pane, window, cx),
                 PickerEvent::Picked(PickTarget::Folder(folder)) => {
                     this.reveal_in_tree(&folder.clone(), window, cx);
                 }
@@ -1478,354 +1504,6 @@ impl Workspace {
             .unwrap_or_else(|| DEFAULT_TITLE.to_string())
     }
 
-    /// The bar at the top: the "Open" button, the views (the shown one
-    /// highlighted), then the shown view's tabs, then a reminder of the
-    /// keys that switch views.
-    fn render_view_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut bar = div()
-            .flex()
-            .flex_row()
-            .flex_shrink_0()
-            .h(chrome::TAB_BAR_HEIGHT)
-            .bg(chrome::bar_background())
-            .text_color(chrome::bar_text())
-            .text_xs();
-
-        // "Open": a folder (the project) or a file, with the mouse; its
-        // menu is the same as Ctrl+Alt+O's.
-        bar = bar
-            .child(
-                div()
-                    .id("open-menu")
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .cursor_pointer()
-                    .text_color(chrome::view_active())
-                    .hover(|button| button.bg(chrome::divider()))
-                    .child("Open ▾")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_menu(&OpenMenu, window, cx);
-                    })),
-            )
-            .child(render_divider(Axis::Horizontal));
-
-        for kind in ViewKind::ALL {
-            let is_shown = kind == self.views.active_kind()
-                && !self.in_full_view();
-            bar = bar.child(
-                div()
-                    .id(kind.label())
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .when(is_shown, |pill| {
-                        pill.bg(chrome::view_active())
-                            .text_color(chrome::text_on_accent())
-                    })
-                    .child(self.view_label(kind, cx))
-                    // Clicking a view's name shows it.
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_view(kind, window, cx);
-                    })),
-            );
-        }
-        // The Changes view (git), with how many files changed.
-        let change_count = self.file_tree.read(cx).change_count();
-        bar = bar.child(
-            div()
-                .id("changes-view")
-                .flex()
-                .items_center()
-                .px_3()
-                .when(self.showing_changes, |pill| {
-                    pill.bg(chrome::view_active())
-                        .text_color(chrome::text_on_accent())
-                })
-                .child(if change_count > 0 {
-                    format!("Changes · {change_count}")
-                } else {
-                    "Changes".to_string()
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.showing_changes {
-                        this.hide_changes(window, cx);
-                    } else {
-                        this.show_changes(window, cx);
-                    }
-                })),
-        );
-
-        // In the Code view: a button showing / hiding the file tree.
-        // The History view (commits, like gitk).
-        bar = bar.child(
-            div()
-                .id("history-view")
-                .flex()
-                .items_center()
-                .px_3()
-                .when(self.showing_history, |pill| {
-                    pill.bg(chrome::view_active())
-                        .text_color(chrome::text_on_accent())
-                })
-                .child("History")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.showing_history {
-                        this.hide_changes(window, cx);
-                    } else {
-                        this.show_history(None, window, cx);
-                    }
-                })),
-        );
-        // The TODO view, with how many are overdue (in red).
-        let overdue = self.todo.read(cx).overdue_count();
-        bar = bar.child(
-            div()
-                .id("todo-view")
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_3()
-                .when(self.showing_todo, |pill| {
-                    pill.bg(chrome::view_active())
-                        .text_color(chrome::text_on_accent())
-                })
-                .child("TODO")
-                .when(overdue > 0, |pill| {
-                    pill.child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(crate::syntax_theme::removed())
-                            .text_color(chrome::text_on_accent())
-                            .child(format!("{overdue} overdue")),
-                    )
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.showing_todo {
-                        this.hide_changes(window, cx);
-                    } else {
-                        this.show_todo(window, cx);
-                    }
-                })),
-        );
-        // The Investments view, if on: today's change (a percentage only,
-        // never an amount) and price alerts.
-        if let Some(invest) = &self.invest {
-            let (day_change, alerts) = invest.read(cx).bar_status();
-            bar = bar.child(
-                div()
-                    .id("invest-view")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .when(self.showing_invest, |pill| {
-                        pill.bg(chrome::view_active())
-                            .text_color(chrome::text_on_accent())
-                    })
-                    .child("Invest")
-                    .when_some(day_change, |pill, change| {
-                        let color = if change >= 0.0 {
-                            crate::syntax_theme::added()
-                        } else {
-                            crate::syntax_theme::removed()
-                        };
-                        pill.child(
-                            div()
-                                .when(!self.showing_invest, |text| text.text_color(color))
-                                .child(nt_invest::format_percent(change)),
-                        )
-                    })
-                    .when(alerts > 0, |pill| {
-                        pill.child(
-                            div()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(crate::syntax_theme::modified())
-                                .text_color(chrome::text_on_accent())
-                                .child(format!("⚠ {alerts}")),
-                        )
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_investments(&ShowInvestments, window, cx);
-                    }))
-                    // Right-click: a menu to hide the tab.
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                            this.invest_pill_menu(event.position, window, cx);
-                        }),
-                    ),
-            );
-        }
-
-        if self.views.active_kind() == ViewKind::Code
-            && !self.in_full_view()
-        {
-            let tree_shown = self.file_tree_visible || self.views.active_tabs().is_none();
-            bar = bar.child(render_divider(Axis::Horizontal)).child(
-                div()
-                    .id("toggle-file-tree")
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .cursor_pointer()
-                    .text_color(if tree_shown {
-                        chrome::view_active()
-                    } else {
-                        chrome::hint_text()
-                    })
-                    .child(if tree_shown { "▣ Files" } else { "□ Files" })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_file_tree_visibility(window, cx);
-                    })),
-            );
-        }
-        bar = bar.child(render_divider(Axis::Horizontal));
-
-        if let Some(tabs) = self.views.active_tabs() {
-            for (index, tab) in tabs.iter().enumerate() {
-                let is_active = index == tabs.active_index();
-                let (title, modified) = self.tab_label(tab.focused(), cx);
-                let full_title = self.pane_title(tab.focused(), cx);
-                let group = SharedString::from(format!("tab-{index}"));
-                let text = if is_active {
-                    chrome::text_on_accent()
-                } else {
-                    chrome::bar_text()
-                };
-                // The close button, as in VS Code: × on the active tab and
-                // when the tab is hovered; ● for unsaved changes, which turns
-                // into × when the button itself is hovered.
-                let button_group = SharedString::from(format!("close-tab-{index}"));
-                let transparent = gpui::transparent_black();
-                let mark = |symbol: &'static str| div().absolute().child(symbol);
-                let cross = mark("×")
-                    .when(!is_active || modified, |cross| cross.text_color(transparent))
-                    .when(!modified, |cross| {
-                        cross.group_hover(group.clone(), |cross| cross.text_color(text))
-                    })
-                    .group_hover(button_group.clone(), |cross| cross.text_color(text));
-                let close = div()
-                    .id(("close-tab", index))
-                    .group(button_group.clone())
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded_sm()
-                    .flex_shrink_0()
-                    .hover(|button| button.bg(chrome::divider()))
-                    .when(modified, |button| {
-                        button.child(
-                            mark("●").group_hover(button_group.clone(), |dot| {
-                                dot.text_color(transparent)
-                            }),
-                        )
-                    })
-                    .child(cross)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_tab(index, window, cx);
-                    }));
-                bar = bar.child(
-                    div()
-                        .id(("tab", index))
-                        .group(group)
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .pl_3()
-                        .pr_1()
-                        .max_w(px(240.0))
-                        .text_color(text)
-                        .when(is_active, |tab| tab.bg(chrome::accent()))
-                        .border_r_1()
-                        .border_color(chrome::divider())
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| TabTooltip(full_title.clone())).into()
-                        })
-                        .child(div().truncate().child(title))
-                        .child(close)
-                        // Clicking a tab shows it; a middle-click closes it.
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.update_tabs(window, cx, |tabs| tabs.select(index));
-                        }))
-                        .on_mouse_up(
-                            gpui::MouseButton::Middle,
-                            cx.listener(move |this, _, window, cx| {
-                                this.close_tab(index, window, cx);
-                            }),
-                        )
-                        // Right-click: Close, Close others, ... Close all.
-                        .on_mouse_down(
-                            gpui::MouseButton::Right,
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.tab_menu(index, event.position, window, cx);
-                            }),
-                        ),
-                );
-            }
-        }
-
-        bar.child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .min_w_0()
-                    .flex_shrink(1.0)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_color(chrome::hint_text())
-                    .child({
-                        // Alt+1/2/3 (Cmd on macOS) go straight to a view.
-                        let view_key = if cfg!(target_os = "macos") { "Cmd" } else { "Alt" };
-                        let back = if self.showing_changes {
-                            format!("F9 or q → {}", self.views.active_kind().label())
-                        } else if self.showing_history {
-                            format!("F10 or q → {}", self.views.active_kind().label())
-                        } else if self.showing_todo {
-                            format!("F12 or q → {}", self.views.active_kind().label())
-                        } else if self.showing_invest {
-                            format!("q → {}", self.views.active_kind().label())
-                        } else {
-                            format!(
-                                "Ctrl+Shift+Space → {}",
-                                self.views.active_kind().other().label()
-                            )
-                        };
-                        format!(
-                            "{view_key}+1 Terminals · {view_key}+2 Code · {view_key}+3 Changes · \
-                             {back} · Ctrl+Alt+O Open"
-                        )
-                    }),
-            )
-            .child(render_divider(Axis::Horizontal))
-            .child(self.route.clone())
-            .child(self.system_monitor.clone())
-            .into_any_element()
-    }
-
-    /// A view's name in the bar; the Code view also names its project.
-    fn view_label(&self, kind: ViewKind, cx: &App) -> String {
-        let project = self
-            .file_tree
-            .read(cx)
-            .root()
-            .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned());
-        match (kind, project) {
-            (ViewKind::Code, Some(project)) => format!("Code · {project}"),
-            _ => kind.label().to_string(),
-        }
-    }
-
     /// What an empty view shows instead of panes.
     fn render_empty_view(&self) -> AnyElement {
         let hint = match self.views.active_kind() {
@@ -1924,7 +1602,7 @@ impl Workspace {
     }
 
     /// One pane: a Terminator-style title bar above the pane's view.
-    fn render_pane(&self, id: PaneId, is_focused: bool, cx: &App) -> AnyElement {
+    fn render_pane(&self, id: PaneId, is_focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(pane) = self.panes.get(&id) else {
             return div().into_any_element();
         };
@@ -1936,7 +1614,12 @@ impl Workspace {
         } else {
             (chrome::bar_background(), chrome::bar_text())
         };
+        let title = match self.render_rename(id, RenamePlace::TitleBar, cx) {
+            Some(input) => input,
+            None => div().truncate().child(pane.view.title(cx)).into_any_element(),
+        };
         let title_bar = div()
+            .id(("title-bar", id.0))
             .flex()
             .items_center()
             .flex_shrink_0()
@@ -1945,7 +1628,13 @@ impl Workspace {
             .bg(background)
             .text_color(text)
             .text_xs()
-            .child(div().truncate().child(pane.view.title(cx)));
+            .child(title)
+            // Double-click: name the terminal.
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    this.start_rename(id, RenamePlace::TitleBar, window, cx);
+                }
+            }));
 
         div()
             .flex()
@@ -1957,9 +1646,8 @@ impl Workspace {
     }
 }
 
-/// The tooltip of a tab in the bar: the file's full path (or the pane's
-/// title).
-pub(super) struct TabTooltip(String);
+/// A one-line tooltip: a tab's full path, a button's name and shortcut.
+pub(super) struct TabTooltip(pub(super) String);
 
 impl Render for TabTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -2102,8 +1790,9 @@ fn render_leader_hints(label: &str, sequence: &str) -> AnyElement {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_tree_with_file(cx);
+        self.keep_shown_tab_in_view(window, cx);
         // Top to bottom: the view bar, then the shown view. The Code view
         // has the file tree on its left.
         // In VS Code mode, while the Code view is shown, its shortcuts
@@ -2208,6 +1897,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::switch_buffer))
             .on_action(cx.listener(Self::alternate_file))
             .on_action(cx.listener(Self::search_buffer))
+            .on_action(cx.listener(Self::send_to_agent))
             .child(self.render_view_bar(cx));
 
         let mut body = div().flex().flex_row().flex_1().min_h_0().relative();
