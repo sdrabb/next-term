@@ -265,10 +265,57 @@ impl Config {
         Self::parse(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
+    /// Turns the Investments view on or off in the settings file (made if
+    /// missing), keeping everything else in it as written.
+    pub fn save_investments_enabled(enabled: bool) -> anyhow::Result<()> {
+        let path = Self::default_path().context("no home folder for the settings")?;
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let new_text = with_investments_enabled(&text, enabled);
+        Self::parse(&new_text).context("the settings wouldn't read after the change")?;
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(&path, new_text).with_context(|| format!("writing {}", path.display()))
+    }
+
     /// Parses settings from TOML text.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         Ok(toml::from_str(text)?)
     }
+}
+
+/// `text` (a settings file) with `[investments] enabled` set: the line
+/// changed in place, or added to the section, or the section added.
+fn with_investments_enabled(text: &str, enabled: bool) -> String {
+    let setting = format!("enabled = {enabled}");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let header = lines.iter().position(|line| line.trim() == "[investments]");
+    match header {
+        Some(header) => {
+            let end = lines[header + 1..]
+                .iter()
+                .position(|line| line.trim_start().starts_with('['))
+                .map_or(lines.len(), |offset| header + 1 + offset);
+            let existing = (header + 1..end).find(|&index| {
+                let line = lines[index].trim_start();
+                line.starts_with("enabled") && line["enabled".len()..].trim_start().starts_with('=')
+            });
+            match existing {
+                Some(index) => lines[index] = setting,
+                None => lines.insert(header + 1, setting),
+            }
+        }
+        None => {
+            if lines.last().is_some_and(|line| !line.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[investments]".into());
+            lines.push(setting);
+        }
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
 }
 
 /// A monospace font that ships with the operating system, so the app looks
@@ -342,6 +389,21 @@ mod tests {
         let config = Config::parse("[investments]\nenabled = true\nrefresh_minutes = 5\n").unwrap();
         assert!(config.investments.enabled);
         assert_eq!(config.investments.refresh_minutes, 5);
+    }
+
+    #[test]
+    fn investments_switch_keeps_the_file() {
+        let file = "# my settings\n[editor]\nkeymap = \"vim\"\n\n# Investments\n[investments]\nenabled = true # on\nrefresh_minutes = 5\n\n[[agents]]\nname = \"x\"\nresume = \"x\"\n";
+        let off = with_investments_enabled(file, false);
+        assert_eq!(off, file.replace("enabled = true # on", "enabled = false"));
+        assert!(!Config::parse(&off).unwrap().investments.enabled);
+        assert_eq!(Config::parse(&off).unwrap().editor.keymap, "vim");
+        // No `enabled` line yet: added under the header.
+        let added = with_investments_enabled("[investments]\nrefresh_minutes = 5\n", true);
+        assert_eq!(added, "[investments]\nenabled = true\nrefresh_minutes = 5\n");
+        // No section: appended.
+        assert_eq!(with_investments_enabled("theme = \"x\"\n", true), "theme = \"x\"\n\n[investments]\nenabled = true\n");
+        assert_eq!(with_investments_enabled("", false), "[investments]\nenabled = false\n");
     }
 
     #[test]

@@ -181,6 +181,10 @@ pub struct Workspace {
     tree_synced: Option<PathBuf>,
     /// The most recent error to show, e.g. a terminal that failed to start.
     error: Option<String>,
+    /// The toast shown (see `toast.rs`), with a number telling toasts
+    /// apart, and the timer that hides it.
+    toast: Option<(crate::toast::Toast, u64)>,
+    toast_task: Option<Task<()>>,
     /// Keeps our subscription to the file tree's events alive.
     _file_tree_subscription: Subscription,
     /// Syntax highlighting setup, shared by all editors (built lazily per
@@ -293,6 +297,8 @@ impl Workspace {
             last_synced_dir: None,
             _keystroke_interceptor: keystroke_interceptor,
             error: None,
+            toast: None,
+            toast_task: None,
             _file_tree_subscription: file_tree_subscription,
             context_menu: None,
             theme_before_preview: None,
@@ -407,6 +413,7 @@ impl Workspace {
                     EditorViewEvent::ContextMenu(position) => {
                         this.show_editor_menu(id, *position, window, cx)
                     }
+                    EditorViewEvent::Notify(toast) => this.show_toast(toast.clone(), cx),
                 },
             );
         self.panes.insert(
@@ -555,6 +562,7 @@ impl Workspace {
             }
             FileTreeEvent::Renamed { from, to } => self.follow_rename(from, to, cx),
             FileTreeEvent::Deleted(_) => cx.notify(),
+            FileTreeEvent::Notify(toast) => self.show_toast(toast.clone(), cx),
         }
     }
 
@@ -1607,7 +1615,14 @@ impl Workspace {
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_investments(&ShowInvestments, window, cx);
-                    })),
+                    }))
+                    // Right-click: a menu to hide the tab.
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            this.invest_pill_menu(event.position, window, cx);
+                        }),
+                    ),
             );
         }
 
@@ -2100,6 +2115,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_history))
             .on_action(cx.listener(Self::toggle_todo))
             .on_action(cx.listener(Self::toggle_investments))
+            .on_action(cx.listener(Self::toggle_investments_tab))
             .on_action(cx.listener(Self::file_history))
             .on_action(cx.listener(Self::reveal_in_tree_action))
             .on_action(cx.listener(Self::switch_project))
@@ -2241,7 +2257,34 @@ impl Workspace {
 
     /// Adds what's drawn over the views: the which-key hints at the bottom,
     /// the context menu, the picker on top.
+    /// Shows `toast` for a moment (replacing the one shown).
+    fn show_toast(&mut self, toast: crate::toast::Toast, cx: &mut Context<Self>) {
+        let number = self.toast.as_ref().map_or(0, |(_, number)| number + 1);
+        let duration = toast.duration();
+        self.toast = Some((toast, number));
+        self.toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast.as_ref().is_some_and(|(_, shown)| *shown == number) {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     fn render_overlays(&self, mut root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        // A toast in the bottom-right corner, above the status line.
+        if let Some((toast, _)) = &self.toast {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(36.0))
+                    .right(px(16.0))
+                    .child(toast.render()),
+            );
+        }
         // Overlays: the which-key hints at the bottom, the picker on top.
         if let Some(sequence) = &self.leader {
             root = root.child(render_leader_hints(&self.leader_label, sequence));

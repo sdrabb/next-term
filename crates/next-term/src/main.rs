@@ -48,6 +48,7 @@ mod terminal_view;
 mod line_input;
 mod invest_view;
 mod todo_view;
+mod toast;
 mod text_area;
 mod theme;
 mod workspace;

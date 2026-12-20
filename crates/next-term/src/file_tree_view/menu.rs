@@ -247,14 +247,14 @@ impl FileTreeView {
             }
             TreeOp::Duplicate(path) => match file_ops::duplicate(&path) {
                 Ok(copy) => self.done(&copy, format!("Created {}", relative(&copy)), cx),
-                Err(error) => self.fail(error),
+                Err(error) => self.fail(error, cx),
             },
             TreeOp::Copy(path) => {
-                self.message = Some((format!("Copied {} (p pastes it)", relative(&path)), false));
+                self.say(format!("Copied {} (p pastes it)", relative(&path)), false, cx);
                 self.clipboard = Some((path, false));
             }
             TreeOp::Cut(path) => {
-                self.message = Some((format!("Cut {} (p moves it)", relative(&path)), false));
+                self.say(format!("Cut {} (p moves it)", relative(&path)), false, cx);
                 self.clipboard = Some((path, true));
             }
             TreeOp::Paste(folder) => {
@@ -272,17 +272,17 @@ impl FileTreeView {
                         }
                         self.done(&target, format!("Pasted {}", relative(&target)), cx);
                     }
-                    Err(error) => self.fail(error),
+                    Err(error) => self.fail(error, cx),
                 }
             }
             TreeOp::CopyPath(path) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-                self.message = Some((format!("Copied {}", path.display()), false));
+                self.say(format!("Copied {}", path.display()), false, cx);
             }
             TreeOp::CopyRelativePath(path) => {
                 let text = relative(&path);
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                self.message = Some((format!("Copied {text}"), false));
+                self.say(format!("Copied {text}"), false, cx);
             }
             TreeOp::OpenTerminal(folder) => cx.emit(FileTreeEvent::OpenTerminal(folder)),
             TreeOp::Reveal(path) => reveal_in_file_manager(&path),
@@ -290,7 +290,7 @@ impl FileTreeView {
                 if let Some(tree) = &mut self.tree
                     && let Err(error) = tree.refresh()
                 {
-                    self.fail(error);
+                    self.fail(error, cx);
                 }
             }
         }
@@ -324,7 +324,7 @@ impl FileTreeView {
             }
             Err(error) => {
                 // Keep what was typed, to fix it.
-                self.message = Some((format!("{error:#}"), true));
+                self.say(format!("{error:#}"), true, cx);
                 self.prompt = Some(prompt);
             }
         }
@@ -338,13 +338,11 @@ impl FileTreeView {
             match file_ops::delete(&path) {
                 Ok(how) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.message = Some((
-                        match how {
-                            Deleted::ToTrash => format!("Moved {name} to the trash"),
-                            Deleted::ForGood => format!("Deleted {name}"),
-                        },
-                        false,
-                    ));
+                    let message = match how {
+                        Deleted::ToTrash => format!("Moved {name} to the trash"),
+                        Deleted::ForGood => format!("Deleted {name}"),
+                    };
+                    self.say(message, false, cx);
                     if let Some(tree) = &mut self.tree {
                         let _ = tree.refresh();
                         let count = tree.entries().len();
@@ -352,7 +350,7 @@ impl FileTreeView {
                     }
                     cx.emit(FileTreeEvent::Deleted(path));
                 }
-                Err(error) => self.fail(error),
+                Err(error) => self.fail(error, cx),
             }
         }
         cx.notify();
@@ -360,15 +358,22 @@ impl FileTreeView {
 
     /// After a change: re-read the folders, select `path`, say `message`.
     fn done(&mut self, path: &Path, message: String, cx: &mut Context<Self>) {
-        self.message = Some((message, false));
+        self.say(message, false, cx);
         if let Some(tree) = &mut self.tree {
             let _ = tree.refresh();
         }
         self.reveal(path, cx);
     }
 
-    fn fail(&mut self, error: anyhow::Error) {
-        self.message = Some((format!("{error:#}"), true));
+    fn fail(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        self.say(format!("{error:#}"), true, cx);
+    }
+
+    /// Says what happened: under the tree, and as a toast.
+    fn say(&mut self, message: String, error: bool, cx: &mut Context<Self>) {
+        let toast = if error { crate::toast::Toast::failed(message.clone()) } else { crate::toast::Toast::done(message.clone()) };
+        cx.emit(FileTreeEvent::Notify(toast));
+        self.message = Some((message, error));
     }
 
     /// Whether the tree is in a menu, a name or a question (keys go there,

@@ -15,7 +15,7 @@ use nt_workspace::PaneId;
 
 use super::Workspace;
 use crate::actions::{
-    FileHistory,
+    FileHistory, ShowInvestments, ToggleInvestmentsTab,
     BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, CopyRemoteLink,
     Cut, OpenOnRemote,
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
@@ -156,7 +156,22 @@ impl Workspace {
             MenuEntry::item("Find file in project…", "SPC p f", FindFile),
             MenuEntry::item("Recent file in project…", "SPC p r", RecentFiles),
             MenuEntry::item("Recent file, any project…", "SPC f r", RecentFilesEverywhere),
+            MenuEntry::Separator,
+            MenuEntry::item(
+                if self.invest.is_some() { "Hide the Investments tab" } else { "Show the Investments tab" },
+                "SPC t I",
+                ToggleInvestmentsTab,
+            ),
         ]
+    }
+
+    /// Right-click on the bar's Invest pill.
+    pub(super) fn invest_pill_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = vec![
+            MenuEntry::item("Open Investments", "Alt+5", ShowInvestments),
+            MenuEntry::item("Hide the Investments tab", "SPC t I", ToggleInvestmentsTab),
+        ];
+        self.show_menu(None, entries, position, window, cx);
     }
 
     /// Ctrl+Alt+O (or the "Open" button): the "Open" menu, under the

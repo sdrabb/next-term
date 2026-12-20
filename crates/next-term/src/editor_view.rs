@@ -67,6 +67,8 @@ pub enum EditorViewEvent {
     Close,
     /// Right-click at this window position: show the editor menu.
     ContextMenu(Point<Pixels>),
+    /// Something happened to the file (saved, copied, ...): say so.
+    Notify(crate::toast::Toast),
 }
 
 /// Analyze mode's state (see `analyze.rs`).
@@ -603,6 +605,14 @@ impl EditorView {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
                 EditorEvent::Close => cx.emit(EditorViewEvent::Close),
+                EditorEvent::Saved(lines) => {
+                    let name = self.path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                    let noun = if lines == 1 { "line" } else { "lines" };
+                    cx.emit(EditorViewEvent::Notify(crate::toast::Toast::done(format!("Saved {name} · {lines} {noun}"))));
+                }
+                EditorEvent::SaveFailed(error) => {
+                    cx.emit(EditorViewEvent::Notify(crate::toast::Toast::failed(format!("Not saved: {error}"))));
+                }
             }
         }
         let cursor_line = editor.cursor().line;
@@ -623,6 +633,13 @@ impl EditorView {
     fn set_message(&mut self, message: String, cx: &mut Context<Self>) {
         self.transient_message = Some(message);
         cx.notify();
+    }
+
+    /// Says what happened to the file: in the status line, and as a toast.
+    fn notify_file(&mut self, message: String, error: bool, cx: &mut Context<Self>) {
+        let toast = if error { crate::toast::Toast::failed(message.clone()) } else { crate::toast::Toast::done(message.clone()) };
+        cx.emit(EditorViewEvent::Notify(toast));
+        self.set_message(message, cx);
     }
 
     fn save_file(&mut self, cx: &mut Context<Self>) {
@@ -767,7 +784,7 @@ impl EditorView {
     fn copy_file_path(&mut self, _: &CopyFilePath, _: &mut Window, cx: &mut Context<Self>) {
         let path = self.path().display().to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-        self.set_message(format!("Copied {path}"), cx);
+        self.notify_file(format!("Copied {path}"), false, cx);
     }
 
     fn open_on_remote(&mut self, _: &OpenOnRemote, _: &mut Window, cx: &mut Context<Self>) {
@@ -805,7 +822,7 @@ impl EditorView {
             let _ = this.update(cx, |view, cx| {
                 let link = match result {
                     Ok(link) => link,
-                    Err(error) => return view.set_message(format!("No web link: {error:#}"), cx),
+                    Err(error) => return view.notify_file(format!("No web link: {error:#}"), true, cx),
                 };
                 let mut note = String::new();
                 if !link.pinned {
@@ -816,10 +833,10 @@ impl EditorView {
                 }
                 if open {
                     open_in_browser(&link.url);
-                    view.set_message(format!("Opened {}{note}", link.url), cx);
+                    view.notify_file(format!("Opened {}{note}", link.url), false, cx);
                 } else {
                     cx.write_to_clipboard(ClipboardItem::new_string(link.url.clone()));
-                    view.set_message(format!("Copied {}{note}", link.url), cx);
+                    view.notify_file(format!("Copied {}{note}", link.url), false, cx);
                 }
             });
         })

@@ -136,6 +136,10 @@ pub enum EditorEvent {
     Close,
     /// Put this text on the system clipboard (after a yank or delete).
     CopyToClipboard(String),
+    /// The file was saved (`:w`, Ctrl+S, ...), with this many lines.
+    Saved(usize),
+    /// Saving failed, with this error.
+    SaveFailed(String),
 }
 
 /// The selected text in Visual mode, for drawing.
@@ -438,10 +442,12 @@ impl Editor {
                     self.buffer.path().display(),
                     self.buffer.line_count()
                 ));
+                self.events.push(EditorEvent::Saved(self.buffer.line_count()));
                 true
             }
             Err(error) => {
                 self.message = Some(format!("Save failed: {error:#}"));
+                self.events.push(EditorEvent::SaveFailed(format!("{error:#}")));
                 false
             }
         }

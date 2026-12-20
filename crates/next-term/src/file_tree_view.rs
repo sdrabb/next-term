@@ -62,6 +62,8 @@ pub enum FileTreeEvent {
     Renamed { from: PathBuf, to: PathBuf },
     /// A file or folder was deleted.
     Deleted(PathBuf),
+    /// Something was done (created, renamed, copied, ...) or failed: say so.
+    Notify(crate::toast::Toast),
 }
 
 /// The sidebar view.

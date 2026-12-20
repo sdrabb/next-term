@@ -83,7 +83,7 @@ impl EditorView {
         editor.restore_lines(start, count, &lines);
         self.peek = None;
         self.after_edit(cx);
-        self.set_message("Change reverted (u / Ctrl+Z undoes it; save to keep it)".into(), cx);
+        self.notify_file("Change reverted (u / Ctrl+Z undoes it; save to keep it)".into(), false, cx);
     }
 
     /// Saves, then stages just this change.
@@ -110,6 +110,11 @@ impl EditorView {
         let task = cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |view, cx| {
+                let toast = match &result {
+                    Ok(_) => crate::toast::Toast::done("Change staged"),
+                    Err(error) => crate::toast::Toast::failed(format!("Not staged: {error:#}")),
+                };
+                cx.emit(super::EditorViewEvent::Notify(toast));
                 if let Some(peek) = &mut view.peek {
                     peek.task = None;
                     peek.note = Some(match result {

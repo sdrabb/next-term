@@ -155,7 +155,10 @@ Home/End, Ctrl+←/→ by word, Delete, Ctrl+Backspace, Ctrl+A/E/U/W as in
 the shell, Ctrl+V to paste and Ctrl+C to copy (Cmd on macOS).
 
 **Investments view** (optional, off by default: no view and no network
-requests until you add this to `~/.config/next-term/config.toml`):
+requests until you turn it on). Turn the tab on or off with `SPC t I`,
+"Show / Hide the Investments tab" in the **Open ▾** menu or Ctrl+Shift+P,
+or by right-clicking the Invest pill; it takes effect at once and is saved
+in `~/.config/next-term/config.toml`:
 
 ```toml
 [investments]
@@ -634,6 +637,12 @@ The gutter marks lines changed since the last git commit: green for added,
 blue for modified, red where lines were deleted. Spaces and tabs show as
 faint `·` and `→` marks (setting `render_whitespace`, or `SPC t w`). Closing an editor with
 unsaved changes warns first; close again to discard them.
+
+**Feedback on file actions:** saving (Ctrl+S, `:w`, `:wq`), a failed
+save, copying a path or a web link, reverting or staging a change, and
+the file tree's new / rename / duplicate / copy / cut / paste / delete each
+show a short message in the window's bottom-right corner: green ✓ when
+done, red ✗ with the reason when not (errors stay longer).
 
 Highlighted languages: Rust, C, C++, Python, Go, JavaScript, TypeScript/TSX,
 Bash, JSON, TOML, YAML, Markdown, HTML, CSS, Make, CMake, diff/patch, and

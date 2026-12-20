@@ -95,6 +95,7 @@ actions!(
         FileHistory,  // the History view of the focused file (SPC g f)
         ShowTodo,     // the TODO view: tasks and code TODOs (F12, SPC t t)
         ShowInvestments, // the Investments view, if on (Alt+5, SPC t i)
+        ToggleInvestmentsTab, // turns the Investments tab on / off (SPC t I)
         OpenMenu,     // the "Open" menu of the bar (Ctrl+Alt+O)
         OpenFile,     // open any file with the system's file chooser (SPC f o)
         OpenFolder,   // open any folder as the project (SPC p o)
