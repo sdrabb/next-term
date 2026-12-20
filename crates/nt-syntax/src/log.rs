@@ -171,6 +171,19 @@ fn highlight_line(line: &str, offset: usize, spans: &mut Vec<HighlightSpan>) {
     }
 }
 
+/// The spans of one line of terminal output, if it looks like a log line
+/// (it starts with a time, or it's one of journalctl's `-- … --`
+/// separators). Other output (prompts, `ls`) gets `None`: it isn't a log.
+pub fn log_line(line: &str) -> Option<Vec<HighlightSpan>> {
+    let separator = line.starts_with("-- ") && line.trim_end().ends_with("--");
+    if !separator && !patterns().time.is_match(line) {
+        return None;
+    }
+    let mut spans = Vec::new();
+    highlight_line(line, 0, &mut spans);
+    Some(spans)
+}
+
 /// Whether `text` (the start of a file) looks like a log: most of its first
 /// non-empty lines start with a time, or it's journalctl output.
 pub fn looks_like_log(text: &str) -> bool {
@@ -212,6 +225,17 @@ mod tests {
         let warning = "2026-12-16T10:23:45.123+01:00 host app[42]: WARNING: low memory";
         assert_eq!(kinds(warning).last(), Some(&("WARNING: low memory", HighlightKind::LogWarning)));
         assert_eq!(kinds("-- Boot 1a2b3c4d --"), [("-- Boot 1a2b3c4d --", HighlightKind::Heading)]);
+    }
+
+    #[test]
+    fn only_log_lines_of_terminal_output() {
+        let line = "Dec 16 10:23:45 yocto-box systemd[1]: Started Network Manager.";
+        assert_eq!(log_line(line), Some(highlight(line)));
+        assert!(log_line("[   12.345678] usb 1-1: new device").is_some());
+        assert!(log_line("-- Boot 1a2b3c4d --").is_some());
+        assert_eq!(log_line("me@box:~$ ls -l"), None);
+        assert_eq!(log_line("total 42 error.txt"), None);
+        assert_eq!(log_line(""), None);
     }
 
     #[test]

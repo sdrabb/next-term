@@ -33,6 +33,8 @@ pub(crate) enum Grammar {
     TreeSitter(LanguageFn),
     /// Logs: line by line, with patterns (see `log.rs`).
     Log,
+    /// Zim wiki pages (see `zim.rs`).
+    Zim,
 }
 
 impl std::fmt::Debug for LanguageSpec {
@@ -148,6 +150,13 @@ pub static LANGUAGES: &[LanguageSpec] = &[
         // journalctl output, syslog, dmesg, BitBake and other logs.
         name: "log",
         grammar: Grammar::Log,
+        highlights: &[],
+        injections: "",
+    },
+    LanguageSpec {
+        // The pages of a Zim notebook.
+        name: "zim",
+        grammar: Grammar::Zim,
         highlights: &[],
         injections: "",
     },
@@ -288,7 +297,9 @@ pub fn detect(path: &Path) -> Option<&'static LanguageSpec> {
 /// a file whose lines start with times is a log (journalctl output saved
 /// as `.txt`, a serial console capture, ...).
 pub fn detect_with_text(path: &Path, text: &str) -> Option<&'static LanguageSpec> {
-    detect(path).or_else(|| crate::log::looks_like_log(text).then(|| by_name("log")).flatten())
+    detect(path)
+        .or_else(|| text.starts_with(crate::zim::CONTENT_TYPE).then(|| by_name("zim")).flatten())
+        .or_else(|| crate::log::looks_like_log(text).then(|| by_name("log")).flatten())
 }
 
 /// `app.log.1`, `syslog.2`: a rotated log (not compressed).

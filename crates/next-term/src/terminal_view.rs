@@ -90,6 +90,8 @@ pub struct TerminalView {
     custom_title: Option<String>,
     /// Whether Option/Alt acts as Meta (see `nt_config::TerminalConfig`).
     option_as_meta: bool,
+    /// Colour log lines in the output (see [`crate::terminal_logs`]).
+    highlight_logs: bool,
     /// When true, input is also reported as `BroadcastInput` events.
     broadcasting: bool,
     /// True while the left mouse button is held after starting a selection.
@@ -169,6 +171,7 @@ impl TerminalView {
             title: None,
             custom_title: None,
             option_as_meta,
+            highlight_logs: config.terminal.highlight_logs,
             broadcasting: false,
             selecting: false,
             grid_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
@@ -236,6 +239,11 @@ impl TerminalView {
 
     /// Whether the program takes pasted text as such, rather than as keys
     /// (where each line break would be Enter).
+    /// The selected text, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        self.terminal.selection_text()
+    }
+
     pub fn accepts_paste(&self) -> bool {
         self.terminal.accepts_paste()
     }
@@ -467,12 +475,21 @@ impl TerminalView {
         window.focus(&self.focus_handle, cx);
         cx.emit(TerminalViewEvent::Focused);
 
+        // Ctrl+click (Cmd+click on macOS) on a link opens it.
+        let position = self.cell_at(event.position, window);
+        if event.modifiers.secondary(cx)
+            && event.click_count == 1
+            && let Some(link) = self.terminal.link_at(position, nt_syntax::link_at)
+        {
+            crate::editor_view::open_in_browser(&link);
+            return;
+        }
+
         let kind = match event.click_count {
             2 => SelectionKind::Word,
             3.. => SelectionKind::Line,
             _ => SelectionKind::Simple,
         };
-        let position = self.cell_at(event.position, window);
         self.terminal.start_selection(position, kind);
         self.selecting = true;
         cx.notify();
@@ -537,7 +554,10 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self.terminal.snapshot();
+        let mut snapshot = self.terminal.snapshot();
+        if self.highlight_logs {
+            crate::terminal_logs::highlight(&mut snapshot);
+        }
         let is_focused = self.focus_handle.is_focused(window);
         let background = terminal_paint::to_hsla(snapshot.background);
 

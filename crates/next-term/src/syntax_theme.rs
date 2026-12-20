@@ -74,8 +74,13 @@ pub fn removed_background() -> Rgba {
 
 /// The colour for a kind of syntax.
 pub fn color(kind: HighlightKind) -> Rgba {
+    rgb(color_hex(kind))
+}
+
+/// The same, as `0xRRGGBB`.
+pub fn color_hex(kind: HighlightKind) -> u32 {
     let syntax = &theme().syntax;
-    rgb(match kind {
+    match kind {
         HighlightKind::Keyword => syntax.keyword,
         HighlightKind::Function => syntax.function,
         HighlightKind::Macro | HighlightKind::StringSpecial | HighlightKind::Escape => {
@@ -96,5 +101,5 @@ pub fn color(kind: HighlightKind) -> Rgba {
         HighlightKind::DiffRemoved | HighlightKind::LogError => theme().status.removed,
         HighlightKind::LogWarning => theme().status.modified,
         HighlightKind::LogSuccess => theme().status.added,
-    })
+    }
 }

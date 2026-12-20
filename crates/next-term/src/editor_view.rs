@@ -48,7 +48,7 @@ use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 use crate::line_input::{LineInput, LineKey, render_line};
 use crate::workspace::Excerpt;
 use crate::actions::{
-    Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink, Cut, OpenOnRemote, ToggleAnalyze, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
+    Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink, Cut, OpenOnRemote, ToggleAnalyze, DeleteLine, FindInFile, InsertDateTime, FindNext, FindPrevious, GoToLine, Paste, Redo,
     Save, SelectAll, SelectLine, ToggleComment, ToggleDiff, ToggleKeymap, ToggleLineNumbers,
     ToggleWhitespace, Undo,
 };
@@ -71,6 +71,9 @@ pub enum EditorViewEvent {
     ContextMenu(Point<Pixels>),
     /// Something happened to the file (saved, copied, ...): say so.
     Notify(crate::toast::Toast),
+    /// Paste with a picture (and no text) on the clipboard: the owner
+    /// may keep it (the notes do, as Zim).
+    PasteImage(gpui::Image),
 }
 
 /// Analyze mode's state (see `analyze.rs`).
@@ -240,7 +243,8 @@ pub struct EditorView {
     /// when they change, the scrollbar needs one more frame to measure.
     drawn_rows: (bool, usize),
     /// The widest line in display columns, and the buffer version it was
-    /// measured for (tabs count as one; drawing lines corrects that).
+    /// measured for (in the background, with the highlighting; tabs count
+    /// as one, and drawing lines corrects that).
     widest: Cell<(u64, usize)>,
     /// A character's width, from the last frame.
     cell_width: f32,
@@ -538,20 +542,23 @@ impl EditorView {
         if self.highlighted_version == Some(version) || self.highlight_task.is_some() {
             return;
         }
-        let Some(language) = self.language else {
-            self.highlighted_version = Some(version);
-            return;
-        };
-        let text = editor.buffer().to_text();
+        // A copy of the text is instant (ropes share their pieces); making it
+        // one string, highlighting it and finding its widest line (for the
+        // sideways scroll) can take a while in big files: in the background.
+        let rope = editor.buffer().rope().clone();
+        let language = self.language;
         let syntax = self.syntax.clone();
         let work = cx.background_executor().spawn(async move {
-            let spans = syntax.highlight(language, &text);
-            spans_by_line(&text, &spans)
+            let text = rope.to_string();
+            let widest = text.lines().map(|line| line.trim_end_matches('\r').chars().count()).max().unwrap_or(0);
+            let lines = language.map_or_else(Vec::new, |language| spans_by_line(&text, &syntax.highlight(language, &text)));
+            (lines, widest)
         });
         self.highlight_task = Some(cx.spawn(async move |this, cx| {
-            let lines = work.await;
+            let (lines, widest) = work.await;
             let _ = this.update(cx, |view, cx| {
                 view.highlights = lines;
+                view.widest.set((version, widest));
                 view.highlighted_version = Some(version);
                 view.highlight_task = None;
                 // The text may have changed meanwhile: go again if so.
@@ -569,11 +576,11 @@ impl EditorView {
         if self.changes_version == Some(version) || self.changes_task.is_some() {
             return;
         }
-        let text = editor.buffer().to_text();
+        let rope = editor.buffer().rope().clone();
         let base = base.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { LineChanges::compute(&base, &text) });
+            .spawn(async move { LineChanges::compute(&base, &rope.to_string()) });
         self.changes_task = Some(cx.spawn(async move |this, cx| {
             let changes = work.await;
             let _ = this.update(cx, |view, cx| {
@@ -697,6 +704,27 @@ impl EditorView {
         self.set_message(message, cx);
     }
 
+    /// Adds `text` at the end of the file and saves it (for the notes).
+    pub fn append_and_save(&mut self, text: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let editor = self.editor.as_mut().ok_or_else(|| anyhow::anyhow!("still loading"))?;
+        let buffer = editor.buffer();
+        let last = buffer.line_count().saturating_sub(1);
+        let end = nt_editor::Position::new(last, buffer.line(last).chars().count());
+        editor.set_cursor(end);
+        editor.paste_text(text);
+        let saved = editor.save();
+        self.after_edit(cx);
+        anyhow::ensure!(saved, "could not save {}", self.path.display());
+        Ok(())
+    }
+
+    /// Saves the file now, if it has unsaved changes.
+    pub fn save_now(&mut self, cx: &mut Context<Self>) {
+        if self.is_modified() {
+            self.save_file(cx);
+        }
+    }
+
     fn save_file(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = &mut self.editor {
             editor.save();
@@ -768,6 +796,47 @@ impl EditorView {
             layout.index_at(display_column)
         };
         Some(Position::new(line, column))
+    }
+
+    /// Ctrl+click on text line `line` at window x-coordinate `x`: opens the
+    /// link there, if there's one. Returns whether it did.
+    fn open_link_at(&mut self, line: usize, x: Pixels, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = &self.editor else { return false };
+        let metrics = CellMetrics::measure(&self.font, window);
+        let text_x = f32::from(x - self.origin.get().x - self.gutter_width(metrics)) + self.hscroll.offset();
+        let raw = editor.buffer().line(line);
+        let layout = layout_line(&raw, &[], None, None, false);
+        let column = (text_x / f32::from(metrics.width)).floor();
+        let length = raw.chars().count();
+        if column < 0.0 || column as usize >= layout.column_of(length) {
+            return false;
+        }
+        let index = layout.index_at(column as usize);
+        let byte = raw.char_indices().nth(index).map_or(raw.len(), |(byte, _)| byte);
+        self.open_link(nt_syntax::link_at(&raw, byte), cx)
+    }
+
+    /// The same on row `row` of Analyze mode.
+    fn open_analyze_link_at(&mut self, row: usize, x: Pixels, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.analyze.as_ref().and_then(|analyze| analyze.rows().get(row)).map(|row| row.text.clone()) else {
+            return false;
+        };
+        let metrics = CellMetrics::measure(&self.font, window);
+        let text_x = f32::from(x - self.origin.get().x - self.analyze_gutter_width(metrics)) + self.hscroll.offset();
+        let column = (text_x / f32::from(metrics.width)).floor();
+        // As shown: tabs expanded, one column per char.
+        let (shown, _) = analyze::display_text(&text, &[]);
+        let Some((byte, _)) = (column >= 0.0).then(|| shown.char_indices().nth(column as usize)).flatten() else {
+            return false;
+        };
+        self.open_link(nt_syntax::link_at(&shown, byte), cx)
+    }
+
+    fn open_link(&mut self, link: Option<String>, cx: &mut Context<Self>) -> bool {
+        let Some(link) = link else { return false };
+        open_in_browser(&link);
+        self.notify_file(format!("Opening {link}"), false, cx);
+        true
     }
 
     /// The left button went down on text line `line`: place the cursor
@@ -1007,6 +1076,16 @@ impl EditorView {
         }
     }
 
+    /// Ctrl+D in notes / `SPC i d`: the date and time at the cursor.
+    fn insert_date_time(&mut self, _: &InsertDateTime, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else { return };
+        if self.analyze.is_some() || self.diff_view.is_some() {
+            return;
+        }
+        editor.paste_text(&jiff::Zoned::now().strftime("%Y-%m-%d %H:%M").to_string());
+        self.after_edit(cx);
+    }
+
     fn find_in_file(&mut self, _: &FindInFile, _: &mut Window, cx: &mut Context<Self>) {
         self.edit(cx, Editor::start_find);
     }
@@ -1024,9 +1103,22 @@ impl EditorView {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.paste_string(&text, cx);
+        let Some(item) = cx.read_from_clipboard() else { return };
+        if let Some(text) = item.text() {
+            return self.paste_string(&text, cx);
         }
+        let image = item.entries().iter().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+            _ => None,
+        });
+        if let Some(image) = image {
+            cx.emit(EditorViewEvent::PasteImage(image));
+        }
+    }
+
+    /// Puts `text` at the cursor (as pasting it would).
+    pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.paste_string(text, cx);
     }
 
     /// Pastes at the cursor, or into what's being typed.
@@ -1416,6 +1508,15 @@ impl EditorView {
                         ),
                     )
                     // Click highlights the line; double-click opens it.
+                    // Ctrl+click (Cmd+click on macOS) on a link opens it.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if event.modifiers.secondary(cx) && this.open_analyze_link_at(index, event.position.x, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                         if let Some(analyze) = &mut this.analyze {
                             analyze.selected = index;
@@ -1583,6 +1684,9 @@ impl EditorView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if event.modifiers.secondary(cx) && this.open_link_at(line, event.position.x, window, cx) {
+                                return;
+                            }
                             this.press_line(line, event, window, cx);
                         }),
                     )
@@ -1978,6 +2082,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::delete_line))
             .on_action(cx.listener(Self::toggle_comment))
             .on_action(cx.listener(Self::find_in_file))
+            .on_action(cx.listener(Self::insert_date_time))
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
             .on_action(cx.listener(Self::go_to_line));
@@ -2028,13 +2133,7 @@ impl Render for EditorView {
         self.cell_width = f32::from(metrics.width);
         let gutter = self.gutter_width(metrics);
         let sideways = self.editor.is_some() && self.analyze.is_none() && self.diff_view.is_none();
-        if let Some(editor) = self.editor.as_ref().filter(|_| sideways) {
-            let buffer = editor.buffer();
-            let (version, _) = self.widest.get();
-            if version != buffer.version() {
-                let widest = (0..buffer.line_count()).map(|line| buffer.line_len(line)).max().unwrap_or(0);
-                self.widest.set((buffer.version(), widest));
-            }
+        if sideways {
             let columns = self.widest.get().1 + 2;
             let viewport = self.area_width.get() - f32::from(gutter) - crate::scrollbar::WIDTH;
             self.hscroll.set_sizes(viewport, columns as f32 * self.cell_width);

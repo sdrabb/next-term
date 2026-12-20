@@ -37,6 +37,9 @@ pub struct Snapshot {
     pub scrolled_up: usize,
     /// True when the user has scrolled up into the history.
     pub is_scrolled_back: bool,
+    /// For each visible row, whether its line goes on in the next row
+    /// (a long line the terminal wrapped).
+    pub wraps: Vec<bool>,
 }
 
 /// One character cell, ready to draw.
@@ -51,6 +54,9 @@ pub struct CellSnapshot {
     pub bg: Rgb,
     /// Bold, italic and so on.
     pub style: CellStyle,
+    /// True when the program left the text in the default colour, so the
+    /// UI may colour it (log highlighting). Coloured output keeps its own.
+    pub plain: bool,
 }
 
 /// Text attributes of a cell.
@@ -103,7 +109,9 @@ impl Snapshot {
             fg: theme.foreground,
             bg: default_bg,
             style: CellStyle::default(),
+            plain: true,
         };
+        let mut wraps = vec![false; rows];
         let mut cells = vec![blank; columns * rows];
 
         // When scrolled back, line numbers go negative: line `-display_offset`
@@ -121,6 +129,11 @@ impl Snapshot {
             let cell = &indexed.cell;
             let flags = cell.flags;
 
+            if column + 1 == columns && flags.contains(Flags::WRAPLINE) {
+                wraps[row as usize] = true;
+            }
+            let plain = matches!(cell.fg, Color::Named(NamedColor::Foreground))
+                && !flags.intersects(Flags::INVERSE | Flags::HIDDEN | Flags::DIM);
             let mut fg = theme.resolve(cell.fg, overrides);
             let mut bg = theme.resolve(cell.bg, overrides);
             if flags.contains(Flags::INVERSE) {
@@ -150,6 +163,7 @@ impl Snapshot {
                     underline: flags.intersects(Flags::ALL_UNDERLINES),
                     strikethrough: flags.contains(Flags::STRIKEOUT),
                 },
+                plain,
             };
         }
 
@@ -165,6 +179,7 @@ impl Snapshot {
             history: grid.history_size(),
             scrolled_up: display_offset.max(0) as usize,
             is_scrolled_back: display_offset > 0,
+            wraps,
         }
     }
 

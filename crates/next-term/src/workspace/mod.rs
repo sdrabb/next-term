@@ -51,6 +51,7 @@ mod bar;
 mod changes;
 mod history;
 mod menus;
+mod notes;
 mod todo;
 mod invest;
 mod project;
@@ -251,6 +252,12 @@ pub struct Workspace {
     todo: Entity<TodoView>,
     showing_todo: bool,
     _todo_subscription: Subscription,
+    /// The notebook (Zim), whether it's shown, and the note waiting for
+    /// a page to be picked (with how many lines it has).
+    notes: Entity<crate::notes_view::NotesView>,
+    showing_notes: bool,
+    pending_note: Option<(String, usize)>,
+    _notes_subscription: Subscription,
     /// The Investments view, if turned on in the settings.
     invest: Option<Entity<InvestView>>,
     showing_invest: bool,
@@ -277,8 +284,20 @@ impl Workspace {
         let history =
             cx.new(|cx| HistoryView::new(&project_root, FontSettings::from_config(config), cx));
         let history_subscription = cx.subscribe_in(&history, window, Self::on_history_event);
+        let syntax = Arc::new(SyntaxSet::new());
         let todo = cx.new(|cx| TodoView::new(&nt_project::project_root_of(&project_root), cx));
         let todo_subscription = cx.subscribe_in(&todo, window, Self::on_todo_event);
+        let notes = {
+            let settings = crate::notes_view::EditorSettings {
+                font: FontSettings::from_config(config),
+                syntax: syntax.clone(),
+                show_whitespace: config.editor.render_whitespace,
+                keymap: Keymap::parse(&config.editor.keymap).unwrap_or(Keymap::VsCode),
+            };
+            let notebook = crate::notebook::Notebook::new(crate::notes_view::notebook_root(config.notebook.as_deref()));
+            cx.new(|cx| crate::notes_view::NotesView::new(notebook, settings, cx))
+        };
+        let notes_subscription = cx.subscribe_in(&notes, window, Self::on_notes_event);
         let route = cx.new(crate::route_view::RouteView::new);
         let route_subscription = cx.subscribe_in(&route, window, Self::on_route_event);
         let invest = config
@@ -313,7 +332,7 @@ impl Workspace {
             _route_subscription: route_subscription,
             file_history: Vec::new(),
             tree_synced: None,
-            syntax: Arc::new(SyntaxSet::new()),
+            syntax,
             picker: None,
             leader: None,
             leader_label: String::new(),
@@ -342,6 +361,10 @@ impl Workspace {
             todo,
             showing_todo: false,
             _todo_subscription: todo_subscription,
+            notes,
+            showing_notes: false,
+            pending_note: None,
+            _notes_subscription: notes_subscription,
             invest,
             showing_invest: false,
             _invest_subscription: invest_subscription,
@@ -442,6 +465,9 @@ impl Workspace {
                         this.show_editor_menu(id, *position, window, cx)
                     }
                     EditorViewEvent::Notify(toast) => this.show_toast(toast.clone(), cx),
+                    EditorViewEvent::PasteImage(_) => {
+                        this.show_toast(crate::toast::Toast::failed("Pictures can be pasted into Notes pages"), cx)
+                    }
                 },
             );
         self.panes.insert(
@@ -706,6 +732,15 @@ impl Workspace {
         let PickTarget::File { path, position } = target else {
             return;
         };
+        // A line of the open notes page: there, not in a Code tab.
+        if self.showing_notes && self.notes.read(cx).page_path().as_ref() == Some(&path) {
+            if let Some(editor) = self.notes.read(cx).editor().cloned() {
+                let (line, column) = position.unwrap_or((0, 0));
+                editor.update(cx, |editor, cx| editor.go_to(Position::new(line, column), cx));
+                window.focus(&editor.focus_handle(cx), cx);
+            }
+            return;
+        }
         let Some(editor) = self.open_file(path, window, cx) else {
             return;
         };
@@ -752,7 +787,7 @@ impl Workspace {
     /// Whether a view filling the window is shown (Changes, History, TODO)
     /// instead of the Terminals or Code view.
     fn in_full_view(&self) -> bool {
-        self.showing_changes || self.showing_history || self.showing_todo || self.showing_invest
+        self.showing_changes || self.showing_history || self.showing_todo || self.showing_notes || self.showing_invest
     }
 
     /// Gives keyboard focus to the shown view's focused pane, and updates
@@ -769,6 +804,10 @@ impl Workspace {
         }
         if self.showing_todo {
             window.focus(&self.todo.focus_handle(cx), cx);
+            return cx.notify();
+        }
+        if self.showing_notes {
+            window.focus(&self.notes.focus_handle(cx), cx);
             return cx.notify();
         }
         if self.showing_invest
@@ -1090,6 +1129,10 @@ impl Workspace {
 
     /// `SPC /`: search text in every project file.
     fn search_project(&mut self, _: &SearchProject, window: &mut Window, cx: &mut Context<Self>) {
+        // In the notebook: search all its pages.
+        if self.showing_notes {
+            return self.notes.update(cx, |notes, cx| notes.search_pages(window, cx));
+        }
         let root = self.project_root.clone();
         // Text selected in the focused editor is what's looked for.
         let selected = self
@@ -1140,7 +1183,13 @@ impl Workspace {
 
     /// `SPC s s`: search the lines of the focused editor's file.
     fn search_buffer(&mut self, _: &SearchBuffer, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self.views.focused_pane().and_then(|id| self.editor(id)) else {
+        // In the notebook: the open page.
+        let view = if self.showing_notes {
+            self.notes.read(cx).editor().cloned()
+        } else {
+            self.views.focused_pane().and_then(|id| self.editor(id))
+        };
+        let Some(view) = view else {
             return;
         };
         let (path, text) = {
@@ -1186,6 +1235,10 @@ impl Workspace {
                     });
                 }
                 PickerEvent::Picked(PickTarget::Agent(pane)) => this.send_to_agent_in(*pane, window, cx),
+                PickerEvent::Picked(PickTarget::NotesPage(page)) => {
+                    this.focus_active_pane(window, cx);
+                    this.add_note_to(&page.clone(), cx);
+                }
                 PickerEvent::Picked(PickTarget::Folder(folder)) => {
                     this.reveal_in_tree(&folder.clone(), window, cx);
                 }
@@ -1223,6 +1276,7 @@ impl Workspace {
                 }
                 PickerEvent::Picked(target) => this.open_target(target.clone(), window, cx),
                 PickerEvent::Dismissed => {
+                    this.pending_note = None;
                     this.end_theme_preview(cx);
                     this.focus_active_pane(window, cx);
                 }
@@ -1899,6 +1953,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::alternate_file))
             .on_action(cx.listener(Self::search_buffer))
             .on_action(cx.listener(Self::send_to_agent))
+            .on_action(cx.listener(Self::add_to_notes))
+            .on_action(cx.listener(Self::toggle_notes))
+            .on_action(cx.listener(Self::open_in_zim))
+            .on_action(cx.listener(Self::export_notes))
             .child(self.render_view_bar(cx));
 
         let mut body = div().flex().flex_row().flex_1().min_h_0().relative();
@@ -1913,6 +1971,10 @@ impl Render for Workspace {
         }
         if self.showing_todo {
             body = body.child(div().size_full().child(self.todo.clone()));
+            return self.render_overlays(root.relative().child(body), cx);
+        }
+        if self.showing_notes {
+            body = body.child(div().size_full().child(self.notes.clone()));
             return self.render_overlays(root.relative().child(body), cx);
         }
         if self.showing_invest

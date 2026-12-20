@@ -159,7 +159,7 @@ impl Workspace {
             .is_some_and(|command| AgentConfig::find(&self.config.agents, &command).is_some())
     }
 
-    fn terminal_folder(&self, pane: PaneId, cx: &App) -> Option<String> {
+    pub(super) fn terminal_folder(&self, pane: PaneId, cx: &App) -> Option<String> {
         match &self.panes.get(&pane)?.view {
             PaneView::Terminal(view) => Some(view.read(cx).working_directory()?.display().to_string()),
             PaneView::Editor(_) => None,

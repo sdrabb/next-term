@@ -49,6 +49,9 @@ impl Workspace {
         if let Some(width) = session.file_tree_width {
             self.sidebar_width = width;
         }
+        if let Some(width) = session.notes_tree_width {
+            self.notes.update(cx, |notes, _| notes.set_sidebar_width(width));
+        }
 
         for (kind, saved) in [
             (ViewKind::Terminals, &session.terminals),
@@ -130,6 +133,7 @@ impl Workspace {
             file_tree_visible: self.file_tree_visible,
             file_tree_width: (self.sidebar_width != super::SIDEBAR_WIDTH)
                 .then_some(self.sidebar_width),
+            notes_tree_width: self.notes.read(cx).custom_sidebar_width(),
             tree_root: self.file_tree.read(cx).root().map(Into::into),
             terminals: capture(ViewKind::Terminals),
             code: capture(ViewKind::Code),

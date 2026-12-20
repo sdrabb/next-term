@@ -16,7 +16,7 @@ use anyhow::{Context as _, bail};
 use ropey::Rope;
 
 /// Files bigger than this aren't opened (64 MiB).
-pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+pub const MAX_FILE_SIZE: u64 = 200 * 1024 * 1024;
 
 /// How many leading bytes are checked when deciding if a file is binary.
 const BINARY_CHECK_LENGTH: usize = 8192;

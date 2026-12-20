@@ -65,6 +65,8 @@ pub enum PickerKind {
     ProjectList,
     RecentFiles,
     RecentFilesEverywhere,
+    /// The notebook's pages, to add a note to (a new name makes a page).
+    NotesPages,
 }
 
 impl PickerKind {
@@ -83,6 +85,7 @@ impl PickerKind {
             PickerKind::ProjectList => "Projects (Enter switches; ✓ is the current one)",
             PickerKind::RecentFiles => "Recent files",
             PickerKind::RecentFilesEverywhere => "Recent files (all projects)",
+            PickerKind::NotesPages => "Add to which page? (type a new name to make one; Parent:Child for a sub-page)",
         }
     }
 
@@ -131,6 +134,8 @@ pub enum PickTarget {
     Project(PathBuf),
     /// Choose a folder with the system's chooser and make it the project.
     OpenFolder,
+    /// Add the waiting note to this notebook page (made if it's new).
+    NotesPage(String),
 }
 
 /// What the picker tells its owner.
@@ -555,7 +560,7 @@ impl Picker {
                         candidates.iter().map(|item| item.label.as_str()).collect();
                     let matches = fuzzy_filter(&query, &labels, MAX_RESULTS + 1, paths);
                     let truncated = matches.len() > MAX_RESULTS;
-                    let rows = matches
+                    let mut rows: Vec<Row> = matches
                         .into_iter()
                         .take(MAX_RESULTS)
                         .map(|found| Row {
@@ -563,6 +568,21 @@ impl Picker {
                             highlights: found.positions,
                         })
                         .collect();
+                    // Notes: a name no page has makes a new page.
+                    let name = query.trim();
+                    if kind == PickerKind::NotesPages
+                        && !name.is_empty()
+                        && !labels.iter().any(|label| label.eq_ignore_ascii_case(name))
+                    {
+                        rows.push(Row {
+                            item: PickerItem {
+                                label: name.to_string(),
+                                detail: "New page: ".to_string(),
+                                target: PickTarget::NotesPage(name.to_string()),
+                            },
+                            highlights: Vec::new(),
+                        });
+                    }
                     (rows, truncated)
                 })
             }

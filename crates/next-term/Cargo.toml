@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+regex = "1"
 nt-config.workspace = true
 nt-editor.workspace = true
 nt-project.workspace = true

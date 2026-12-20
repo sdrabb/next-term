@@ -17,7 +17,7 @@ use super::{PaneView, Workspace};
 use crate::actions::{
     FileHistory, ShowInvestments, ToggleInvestmentsTab, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, CopyTabFileName,
     BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink,
-    Cut, OpenOnRemote, SendToAgent,
+    Cut, OpenOnRemote, SendToAgent, AddToNotes,
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
     OpenFile, OpenFolder, OpenMenu, Paste, RecentFiles, RecentFilesEverywhere, Redo, ResetFontSize, ResetTerminal, ToggleLongLines,
     RevealInTree, SelectAll, SelectTheme, ShowInCode, SplitHorizontally, SplitVertically,
@@ -51,6 +51,7 @@ impl Workspace {
         vec![
             MenuEntry::item("Copy", "Ctrl+Shift+C", Copy),
             MenuEntry::item("Paste", "Ctrl+Shift+V", Paste),
+            MenuEntry::item("Add to notes", "", AddToNotes),
             MenuEntry::Separator,
             MenuEntry::item("Split right", "Ctrl+Shift+E", SplitVertically),
             MenuEntry::item("Split below", "Ctrl+Shift+O", SplitHorizontally),
@@ -107,6 +108,7 @@ impl Workspace {
             MenuEntry::item("Paste", key("Mod+V", "Ctrl+Shift+V"), Paste),
             MenuEntry::item("Select all", key("Mod+A", ""), SelectAll),
             MenuEntry::item("Give to the AI agent", "Ctrl+Shift+L", SendToAgent),
+            MenuEntry::item("Add to notes", "SPC n a", AddToNotes),
             MenuEntry::Separator,
             MenuEntry::item("Undo", key("Mod+Z", "u"), Undo),
             MenuEntry::item("Redo", key("Mod+Shift+Z", "Ctrl+R"), Redo),

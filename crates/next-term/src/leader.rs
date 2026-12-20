@@ -27,7 +27,7 @@ use crate::actions::{
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
     ProjectTree, Quit, ShowInvestments, ChooseInternetRoute, ShowChangedFiles, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, ToggleInvestmentsTab, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
-    SendToAgent, ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
+    SendToAgent, AddToNotes, ShowNotes, ExportNotes, InsertDateTime, ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A key that starts a leader sequence besides Space, from the
@@ -124,7 +124,9 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("f", "files"),
     ("fe", "emacs/settings"),
     ("g", "git"),
+    ("i", "insert"),
     ("l", "layouts (tabs)"),
+    ("n", "notes"),
     ("p", "project"),
     ("q", "quit"),
     ("s", "search"),
@@ -149,6 +151,10 @@ pub const BINDINGS: &[Binding] = &[
     bind("/", "search in project", || Box::new(SearchProject)),
     bind("'", "terminals / code", || Box::new(SwitchView)),
     bind("aa", "give the selected lines to the AI agent", || Box::new(SendToAgent)),
+    bind("id", "insert the date and time", || Box::new(InsertDateTime)),
+    bind("na", "add the selection to a notes page", || Box::new(AddToNotes)),
+    bind("nn", "notes: the Zim notebook", || Box::new(ShowNotes)),
+    bind("ne", "export the notes page as text", || Box::new(ExportNotes)),
     bind("bb", "open files", || Box::new(SwitchBuffer)),
     bind("\t", "previous file", || Box::new(AlternateFile)),
     bind("bd", "close file", || Box::new(ClosePane)),

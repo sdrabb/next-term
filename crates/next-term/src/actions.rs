@@ -159,6 +159,16 @@ actions!(
         // The selected lines, into the prompt of the AI agent running in a
         // terminal (handled by the workspace).
         SendToAgent,
+        // Notes (a Zim notebook, see workspace/notes.rs): add the selection
+        // to a page, show the notebook, export the open page.
+        AddToNotes,
+        // The date and time ("2026-12-18 15:50") at the cursor, as Zim's
+        // Ctrl+D (handled by the editor).
+        InsertDateTime,
+        // A notes page: shown as Zim shows it / its source (Ctrl+E).
+        ToggleNotesEdit,
+        ShowNotes,
+        ExportNotes,
         // VS Code-style editing commands (also in the right-click menu).
         Cut,
         Undo,
@@ -279,6 +289,11 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-a", ToggleAnalyze, editor),
         KeyBinding::new("ctrl-shift-c", Copy, editor),
         KeyBinding::new("ctrl-shift-l", SendToAgent, editor),
+        // In a notes page, Ctrl+D inserts the date and time, as in Zim.
+        KeyBinding::new("ctrl-d", InsertDateTime, Some("NotesPage > Editor")),
+        KeyBinding::new("ctrl-e", ToggleNotesEdit, Some("NotesPage")),
+        KeyBinding::new("ctrl-v", Paste, Some("NotesView")),
+        KeyBinding::new("ctrl-shift-v", Paste, Some("NotesView")),
         // The file's path, as VS Code: Alt+Shift+C full, with Ctrl relative
         // (in the file tree: the selected file's).
         KeyBinding::new("alt-shift-c", CopyFilePath, editor),

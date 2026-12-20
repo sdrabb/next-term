@@ -16,6 +16,7 @@
 //! shell = "/bin/zsh"
 //! scrollback_lines = 20000
 //! option_as_meta = false
+//! highlight_logs = true
 //! ```
 //!
 //! This crate only describes and loads settings; it never touches the UI.
@@ -52,6 +53,9 @@ pub struct Config {
     /// The Investments view (off unless turned on). See
     /// [`InvestmentsConfig`].
     pub investments: InvestmentsConfig,
+    /// The Zim notebook the Notes view shows, e.g. "~/Notebooks/Work".
+    /// Default: Zim's own, `~/Notebooks/Notes`.
+    pub notebook: Option<String>,
 }
 
 /// The Investments view: your ETFs' value and gains, from
@@ -149,6 +153,7 @@ impl Default for Config {
             agents: AgentConfig::defaults(),
             leader_key: "ctrl-space".to_string(),
             investments: InvestmentsConfig::default(),
+            notebook: None,
         }
     }
 }
@@ -211,6 +216,10 @@ pub struct TerminalConfig {
     /// expect for word movement. Off by default on macOS, because there
     /// Option types characters like `@`, `#` and `[` on many keyboards.
     pub option_as_meta: bool,
+    /// Colour log lines in the output (`journalctl`, `dmesg`, syslog, lines
+    /// that start with a time) as the editor does, where the program
+    /// printed them uncoloured.
+    pub highlight_logs: bool,
 }
 
 impl Default for TerminalConfig {
@@ -220,6 +229,7 @@ impl Default for TerminalConfig {
             shell_args: Vec::new(),
             scrollback_lines: 10_000,
             option_as_meta: !cfg!(target_os = "macos"),
+            highlight_logs: true,
         }
     }
 }

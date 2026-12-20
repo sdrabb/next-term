@@ -182,6 +182,18 @@ impl Workspace {
                 })),
         );
 
+        // The notebook (Zim).
+        views = views.child(
+            view_button("notes-view", Icon::Notes, "Notes", self.showing_notes, "Notes: your Zim notebook (SPC n n)".into())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.showing_notes {
+                        this.hide_changes(window, cx);
+                    } else {
+                        this.show_notes(window, cx);
+                    }
+                })),
+        );
+
         // The Investments view, if on: today's change (a percentage only,
         // never an amount) and price alerts.
         let Some(invest) = &self.invest else { return views };

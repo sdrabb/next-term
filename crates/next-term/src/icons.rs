@@ -11,6 +11,7 @@ pub enum Icon {
     Changes,
     History,
     Todo,
+    Notes,
     Invest,
     Sidebar,
     Wifi,
@@ -44,6 +45,7 @@ impl Icon {
             Icon::Todo => {
                 drawing!(r#"<path d="M2 4.5l1.5 1.5L6 3M2 11l1.5 1.5L6 9.5M8.5 4.5H14M8.5 11H14"/>"#)
             }
+            Icon::Notes => drawing!(r#"<path d="M3.5 2h6.5l2.5 2.5V14h-9zM6 7h4.5M6 9.5h4.5M6 12h2.5"/>"#),
             Icon::Invest => drawing!(r#"<path d="M2 12l4-4 2.5 2.5L14 5M10.5 5H14v3.5"/>"#),
             Icon::Sidebar => {
                 drawing!(r#"<rect x="2" y="3" width="12" height="10" rx="1"/><path d="M6 3v10"/>"#)

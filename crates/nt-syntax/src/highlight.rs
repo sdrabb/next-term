@@ -23,7 +23,7 @@ pub const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The same for logs, which are highlighted line by line with a few
 /// patterns, much faster than parsing: big logs are what they're read in.
-pub const MAX_LOG_HIGHLIGHT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_LOG_HIGHLIGHT_BYTES: usize = 200 * 1024 * 1024;
 
 /// The kinds of syntax the UI colours differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,6 +162,12 @@ impl SyntaxSet {
     /// Highlights `source` as `language`. Returns no spans if the file is
     /// too large or the language can't be set up.
     pub fn highlight(&self, language: &LanguageSpec, source: &str) -> Vec<HighlightSpan> {
+        if let Grammar::Zim = language.grammar {
+            if source.len() > MAX_HIGHLIGHT_BYTES {
+                return Vec::new();
+            }
+            return crate::zim::highlight(source);
+        }
         if let Grammar::Log = language.grammar {
             if source.len() > MAX_LOG_HIGHLIGHT_BYTES {
                 return Vec::new();

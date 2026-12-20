@@ -729,6 +729,68 @@ also `c` / `C`). Also `SPC f y` / `SPC f Y`, the editor's right-click
 menu and the command palette. For just the file's name, right-click it in
 the file tree, or its tab, and choose **Copy file name**.
 
+**Notes (a Zim notebook):** **Notes** in the bar (`SPC n n`) shows your
+notebook: its pages as a tree on the left, the open page on the right.
+Pages are plain text in [Zim](https://zim-wiki.org)'s own format, one file
+each in the notebook Zim opens (its default in Zim's notebook list, else
+`~/Notebooks/Notes`; set another with `notebook = "~/Notebooks/Work"`), so
+Zim and next-term share the same pages. Page
+`Projects:Next Term` is `Projects/Next_Term.txt`. Changes are saved by
+themselves as you type, as in Zim.
+
+- In the tree: sub-pages fold like Zim's (▸ / ▾, or `l` / `h`), and the
+  open page's parents are unfolded. Drag its right edge to make it wider
+  (double-click the edge: back to the default width; it's remembered).
+  Right-click a page: open, **New page here**, **New sub-page**,
+  **Duplicate** (a copy of the page beside it, `Page copy`), rename,
+  delete, copy its name or its `[[link]]`, open it in Zim; right-click
+  below the pages: new page. Keys: `N` new sub-page, `D` duplicate,
+  `n` (or **+ Page**) makes a page (`Parent:Child` makes a
+  sub-page), `r` renames one (its sub-pages move with it), `d` deletes one
+  (to the trash, after asking), Enter or a click opens one, Tab goes to the
+  page.
+- `/` (or the box at the top, or `SPC /` / Ctrl+Shift+F anywhere in the
+  notebook) searches every page, names and text; Enter or a click opens
+  the page at that line. Escape clears the search. `SPC s s` searches the
+  open page's lines (Vim's `/` and Ctrl+F work in it too).
+- **Ctrl+D** in a page puts the date and time (`2026-12-18 15:50`) at the
+  cursor, as in Zim; `SPC i d` does it in any file.
+- **Add to notes:** select text in a terminal or a file, right-click,
+  **Add to notes** (`SPC n a`), then pick the page (the open one is
+  first), or type a new name to make one. It goes at the end of the page,
+  under a heading with the time and where it came from (`path:lines`, or
+  the terminal and its folder), as Zim verbatim text. In a file with
+  nothing selected, the cursor's line is added.
+- Right-click in a page: **Export page…** (`SPC n e`) saves it as plain
+  text where you choose, and **Open in Zim** if Zim is installed.
+
+Pages are shown as Zim shows them: big headings, bullets and checkboxes,
+**bold**, //italic//, __marked__ and ~~struck~~ text, verbatim blocks, and
+pictures in place. `[[links]]` open the page (found as Zim finds it: beside
+this page, then beside its parents; `+Sub` under it, `:Top` from the top),
+web addresses open in the browser, a click on a picture opens it full size.
+**Ctrl+E** (or **View / Edit** above the page) switches to the page's
+source, highlighted, in the editor, and back; `e` or a double-click on a
+line edits it there. While viewing, `j` / `k` scroll, Space a page, `g` /
+`G` top / bottom, Escape goes to the tree.
+
+**Pictures:** paste one (a screenshot, Ctrl+V) and it's saved in the page's
+folder as `pasted_image.png` (then `pasted_image001.png`, …) and
+`{{./pasted_image.png}}` goes in the page, as Zim does: at the cursor while
+editing (the page's pictures are listed under it then), at the end while
+viewing.
+
+**Logs in terminals:** output lines that look like a log (`journalctl`,
+`dmesg`, syslog, anything starting with a time) get the same colours as
+logs in the editor: errors red, warnings yellow, times dimmed and so on.
+Other output, and text the program already coloured, is left as it is.
+Turn it off with `highlight_logs = false` under `[terminal]`.
+
+**Opening links:** Ctrl+click (Cmd+click on macOS) a web address to open
+it in your browser: in a terminal (also when it wraps onto the next row,
+and links that programs attach to their text), in the editor and in
+Analyze mode. A plain click still places the cursor or selects.
+
 **Dragging a file onto a terminal** pastes its full path, quoted if the
 shell needs it: from your desktop's file manager (several at once too), or
 from the file tree to a terminal in the Code view. It's also a quick way to
@@ -771,6 +833,10 @@ and device trees (`.dts`, `.dtsi`, `.dtso`, Zephyr `.overlay`: nodes,
 labels, properties, `&references`, values and the `#include` / `#define`
 preprocessor lines).
 
+Files up to 200 MiB open in the editor. Logs are highlighted at any of
+those sizes (a 200 MiB one takes a couple of seconds, in the background);
+other files up to 4 MiB, beyond which they're shown plain.
+
 Logs too: `journalctl` output, syslog, `dmesg`, serial console captures,
 BitBake task logs (`log.do_compile`, …) and any `.log` file (also rotated
 ones like `syslog.1`). A file whose lines start with timestamps is
@@ -786,6 +852,8 @@ stand out.
 Optional, in `~/.config/next-term/config.toml`:
 
 ```toml
+notebook = "~/Notebooks/Notes"  # the Notes view's Zim notebook (default: Zim's)
+
 [font]
 family = "Menlo"
 size = 13.0
@@ -795,6 +863,7 @@ line_height = 1.25
 shell = "/bin/zsh"        # default: $SHELL
 scrollback_lines = 10000
 option_as_meta = false    # true: Option/Alt sends ESC+key
+highlight_logs = true     # colour log lines (journalctl, dmesg) in the output
 
 [editor]
 render_whitespace = true  # show spaces as · and tabs as →

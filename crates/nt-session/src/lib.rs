@@ -43,6 +43,9 @@ pub struct Session {
     pub file_tree_visible: bool,
     /// The file tree's width in pixels, if it was resized.
     pub file_tree_width: Option<f32>,
+    /// The Notes view's page tree width in pixels, if it was resized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_tree_width: Option<f32>,
     /// The folder the file tree showed (it may have followed a terminal).
     pub tree_root: Option<PathBuf>,
     pub terminals: Option<TabsState>,
@@ -406,6 +409,7 @@ mod tests {
             active_view: ViewState::Code,
             file_tree_visible: true,
             file_tree_width: Some(320.0),
+            notes_tree_width: Some(360.0),
             tree_root: None,
             terminals: capture_tabs(&sample_tabs(), |_| {
                 Some(PaneState::Terminal {

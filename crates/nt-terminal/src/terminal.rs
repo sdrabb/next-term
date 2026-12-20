@@ -353,6 +353,19 @@ impl Terminal {
         }
     }
 
+    /// The link at `position`: one the program attached to the text (an
+    /// OSC 8 hyperlink, whatever the text says), else the address written
+    /// there (see [`Self::line_at`]); `find` finds it in the line.
+    pub fn link_at(&self, position: CellPosition, find: impl Fn(&str, usize) -> Option<String>) -> Option<String> {
+        let term = self.term.lock();
+        let (point, _) = grid_point(&term, position);
+        if let Some(link) = term.grid()[point].hyperlink() {
+            return Some(link.uri().to_string());
+        }
+        let (line, index) = logical_line(&term, point)?;
+        find(&line, index)
+    }
+
     /// Removes the selection.
     pub fn clear_selection(&self) {
         self.term.lock().selection = None;
@@ -522,6 +535,41 @@ impl EventListener for EventProxy {
 /// Converts a position on the visible screen into Alacritty's grid
 /// coordinates, which count lines from the bottom of the history: when the
 /// user has scrolled back, the top visible row has a negative line number.
+/// The text of the line `point` is on, with the rows it wraps onto
+/// joined (a long address spans several), and the byte of it at `point`.
+fn logical_line<T>(term: &Term<T>, point: Point) -> Option<(String, usize)> {
+    use alacritty_terminal::term::cell::Flags;
+    let grid = term.grid();
+    let last_column = Column(grid.columns().saturating_sub(1));
+    let wraps = |line: Line| grid[line][last_column].flags.contains(Flags::WRAPLINE);
+    let mut first = point.line;
+    while first > grid.topmost_line() && wraps(first - 1) {
+        first -= 1;
+    }
+    let mut last = point.line;
+    while last < grid.bottommost_line() && wraps(last) {
+        last += 1;
+    }
+    let mut text = String::new();
+    let mut index = None;
+    let mut line = first;
+    while line <= last {
+        for column in 0..grid.columns() {
+            let cell = &grid[line][Column(column)];
+            if line == point.line && column == point.column.0 {
+                index = Some(text.len());
+            }
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            text.push(cell.c);
+            text.extend(cell.zerowidth().into_iter().flatten());
+        }
+        line += 1;
+    }
+    Some((text, index?))
+}
+
 fn grid_point<T>(term: &Term<T>, position: CellPosition) -> (Point, Side) {
     let display_offset = term.grid().display_offset() as i32;
     let last_column = term.grid().columns().saturating_sub(1);
@@ -646,6 +694,24 @@ mod tests {
         assert!(wait_until(
             || terminal.working_directory() == Some(PathBuf::from("/"))
         ));
+    }
+
+    #[test]
+    fn links_are_found_across_wrapped_rows_and_osc8() {
+        // 40 columns: the address wraps onto the second row. Then a link
+        // the program attached to the word "docs" (OSC 8).
+        let url = "https://example.org/a/very/long/path/that/wraps";
+        let script = format!("printf 'x {url} y\\r\\n\\033]8;;https://docs.example.org\\033\\\\docs\\033]8;;\\033\\\\ z'; sleep 2");
+        let (terminal, _events) = spawn_script(&script);
+        assert!(wait_until(|| screen_rows(&terminal).get(2).is_some_and(|row| row.starts_with("docs"))));
+        // What the finder gets: the joined line and the clicked byte.
+        let find = |line: &str, index: usize| Some(format!("{}@{index}", line.trim_end()));
+        let at = |row, column| CellPosition { row, column, right_half: false };
+        let joined = format!("x {url} y");
+        assert_eq!(terminal.link_at(at(1, 3), find), Some(format!("{joined}@43")));
+        assert_eq!(terminal.link_at(at(0, 2), find), Some(format!("{joined}@2")));
+        assert_eq!(terminal.link_at(at(2, 1), find).as_deref(), Some("https://docs.example.org"));
+        assert_eq!(terminal.link_at(at(2, 6), find).as_deref(), Some("docs z@6"));
     }
 
     #[test]
