@@ -146,8 +146,11 @@ pub fn register(cx: &mut App) {
         // Not a Terminator shortcut: switches between the Terminals view
         // (agent sessions) and the Code view (file tree and editors).
         KeyBinding::new("f8", SwitchView, workspace),
-        // F8 is a media key on Mac keyboards (it needs Fn there), so also
-        // Ctrl+` as in VS Code's "toggle terminal".
+        // F8 is a media key on Mac keyboards (it needs Fn there), and many
+        // layouts have no backtick key for Ctrl+` (VS Code's "toggle
+        // terminal"), so Ctrl+Shift+Space works everywhere: every keyboard
+        // has a space bar, and terminals have no use for this combination.
+        KeyBinding::new("ctrl-shift-space", SwitchView, workspace),
         KeyBinding::new("ctrl-`", SwitchView, workspace),
         // File tree navigation (Vim keys and arrows).
         KeyBinding::new("j", SelectNext, file_tree),

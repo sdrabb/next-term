@@ -29,9 +29,10 @@ The window has two views, each with its own tabs and splits:
   Ctrl+Shift+T opens another session in a new tab.
 - **Code**: the project file tree and editors.
 
-**F8** or **Ctrl+`** switches between them (or click their names in the bar
-at the top; on macOS also Cmd+1 / Cmd+2). On Mac keyboards F8 is a media
-key: press Fn+F8, or use Ctrl+`.
+**Ctrl+Shift+Space** switches between them on any keyboard. Also: F8
+(Fn+F8 on Mac keyboards, where F8 is a media key), Ctrl+` (on layouts
+with a backtick key), Cmd+1 / Cmd+2 on macOS, `SPC '` in the editor or
+file tree, or a click on the view names in the bar at the top.
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
 
@@ -119,7 +120,7 @@ Terminator's defaults, on macOS and Linux alike.
 
 | Action | Shortcut |
 |---|---|
-| Switch Terminals / Code view | F8 (not a Terminator key) |
+| Switch Terminals / Code view | Ctrl+Shift+Space, F8, Ctrl+` (not Terminator keys) |
 | Split top/bottom | Ctrl+Shift+O |
 | Split left/right | Ctrl+Shift+E |
 | Close pane | Ctrl+Shift+W |

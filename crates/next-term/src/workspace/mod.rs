@@ -1073,7 +1073,10 @@ impl Workspace {
                     .items_center()
                     .px_3()
                     .text_color(chrome::hint_text())
-                    .child(format!("F8 → {}", self.views.active_kind().other().label())),
+                    .child(format!(
+                        "Ctrl+Shift+Space or F8 → {}",
+                        self.views.active_kind().other().label()
+                    )),
             )
             .into_any_element()
     }
