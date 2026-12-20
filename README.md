@@ -79,9 +79,15 @@ file to start fresh.
 ## Themes
 
 `SPC T s` lists the themes (moving through the list previews them),
-`SPC T n` goes to the next one. Built in: Catppuccin Mocha (default) and
-Latte (light), Dracula, Gruvbox Dark, Nord, One Dark, Solarized Dark and
-Light, Spacemacs Dark, Tokyo Night. Set one in the settings with
+`SPC T n` goes to the next one; type in the list to filter (e.g. "duo").
+Built in: Catppuccin Mocha (default) and Latte (light), Dracula, Gruvbox
+Dark, Nord, One Dark, Solarized Dark and Light, Spacemacs Dark, Tokyo Night,
+and all 40 [ef-themes](https://github.com/protesilaos/ef-themes) by
+Protesilaos Stavrou (ef-duo-dark, ef-duo-light, ef-dream, ef-winter,
+ef-summer, ef-elea-dark, ef-maris-light, colour-blind-safe
+ef-deuteranopia/ef-tritanopia variants, ...). Those palettes are imported
+with `crates/nt-theme/tools/import_ef_themes.py`, which can be re-run to
+pick up new ones. Set one in the settings with
 `theme = "dracula"`; a theme picked in the app wins and is remembered.
 
 The file tree colours file names by type (each language family, Yocto
