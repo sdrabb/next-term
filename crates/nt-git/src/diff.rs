@@ -5,6 +5,10 @@
 //! The raw text of the header and of each hunk is kept as is: a patch
 //! made of the header plus one hunk is exactly what `git apply` needs to
 //! stage (or unstage) that hunk alone.
+//!
+//! To stage only *some lines* of a hunk, [`FileDiff::patch_for_lines`]
+//! rewrites the hunk so the other lines change nothing (the technique of
+//! `git add -p`'s line editing and git-cola).
 
 use anyhow::bail;
 
@@ -116,6 +120,97 @@ impl FileDiff {
         Ok(format!("{}{}", self.header, hunk.raw))
     }
 
+    /// A patch holding only the chosen `lines` (indexes into hunk
+    /// `index`'s [`Hunk::lines`]) of hunk `index`.
+    ///
+    /// `reverse` says how the patch will be applied:
+    /// - `false` (staging: applied forwards onto the old side, the index):
+    ///   unchosen added lines are dropped, unchosen removed lines become
+    ///   context (they stay, as in the old side);
+    /// - `true` (unstaging or discarding: applied in reverse onto the new
+    ///   side): unchosen added lines become context (they stay, as in the
+    ///   new side), unchosen removed lines are dropped.
+    ///
+    /// Fails if none of the chosen lines is an added or removed line.
+    pub fn patch_for_lines(
+        &self,
+        index: usize,
+        lines: &[usize],
+        reverse: bool,
+    ) -> anyhow::Result<String> {
+        let Some(hunk) = self.hunks.get(index) else {
+            bail!("no hunk {index} in this diff");
+        };
+        if self.header.is_empty() {
+            bail!("this diff has no file header");
+        }
+        // The raw lines after the `@@` header, one per `hunk.lines` entry.
+        let raw_lines: Vec<&str> = hunk.raw.split_inclusive('\n').skip(1).collect();
+        let mut body = String::new();
+        let (mut old_count, mut new_count) = (0, 0);
+        let mut changes = 0;
+        // Whether the last line was kept (a "\ No newline" marker belongs
+        // to the line before it, and goes where that line goes).
+        let mut kept_previous = false;
+        for (position, (line, raw)) in hunk.lines.iter().zip(&raw_lines).enumerate() {
+            let chosen = lines.contains(&position);
+            let rest = raw.get(1..).unwrap_or("");
+            let rewritten = match (line.kind, chosen, reverse) {
+                (LineKind::Context, _, _) => Some(raw.to_string()),
+                (LineKind::NoNewline, _, _) => kept_previous.then(|| raw.to_string()),
+                // Chosen changes stay changes.
+                (LineKind::Added | LineKind::Removed, true, _) => {
+                    changes += 1;
+                    Some(raw.to_string())
+                }
+                // Unchosen lines that exist on the side the patch applies to
+                // become context; the others are left out.
+                (LineKind::Removed, false, false) | (LineKind::Added, false, true) => {
+                    Some(format!(" {rest}"))
+                }
+                (LineKind::Added, false, false) | (LineKind::Removed, false, true) => None,
+            };
+            if line.kind != LineKind::NoNewline {
+                kept_previous = rewritten.is_some();
+            }
+            let Some(text) = rewritten else { continue };
+            match text.chars().next() {
+                Some('+') => new_count += 1,
+                Some('-') => old_count += 1,
+                Some('\\') => {}
+                _ => {
+                    old_count += 1;
+                    new_count += 1;
+                }
+            }
+            body.push_str(&text);
+            if !text.ends_with('\n') {
+                body.push('\n');
+            }
+        }
+        if changes == 0 {
+            bail!("no added or removed line selected");
+        }
+        let (old_start, new_start) = hunk_starts(&hunk.header);
+        // An empty side starts one line earlier ("-0,0" for a new file).
+        let start = |start: usize, count: usize| {
+            if count == 0 {
+                start.saturating_sub(1)
+            } else {
+                start
+            }
+        };
+        Ok(format!(
+            "{}@@ -{},{} +{},{} @@\n{}",
+            self.header,
+            start(old_start, old_count),
+            old_count,
+            start(new_start, new_count),
+            new_count,
+            body
+        ))
+    }
+
     /// Whether there's nothing to show.
     pub fn is_empty(&self) -> bool {
         self.hunks.is_empty()
@@ -187,6 +282,32 @@ index 1234567..89abcde 100644
         assert!(!patch.contains("-two"));
         assert!(patch.ends_with("\\ No newline at end of file\n"));
         assert!(diff.patch_for(5).is_err());
+    }
+
+    #[test]
+    fn line_patches_keep_only_the_chosen_changes() {
+        let diff = FileDiff::parse(DIFF);
+        // Hunk 0: " one", "-two", "+TWO", " three". Stage only the removal:
+        // "TWO" isn't added, "two" goes.
+        let patch = diff.patch_for_lines(0, &[1], false).unwrap();
+        assert!(
+            patch.ends_with("@@ -1,3 +1,2 @@\n one\n-two\n three\n"),
+            "{patch}"
+        );
+        // Stage only the addition: "two" stays (as context), "TWO" is added.
+        let patch = diff.patch_for_lines(0, &[2], false).unwrap();
+        assert!(
+            patch.ends_with("@@ -1,3 +1,4 @@\n one\n two\n+TWO\n three\n"),
+            "{patch}"
+        );
+        // Unstaging the addition (reverse): "two" isn't on the new side.
+        let patch = diff.patch_for_lines(0, &[2], true).unwrap();
+        assert!(
+            patch.ends_with("@@ -1,2 +1,3 @@\n one\n+TWO\n three\n"),
+            "{patch}"
+        );
+        // Only context chosen: nothing to do.
+        assert!(diff.patch_for_lines(0, &[0, 3], false).is_err());
     }
 
     #[test]

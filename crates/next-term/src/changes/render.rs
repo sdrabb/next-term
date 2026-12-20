@@ -3,12 +3,12 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, uniform_list,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, uniform_list,
 };
 use nt_git::{ChangeKind, FileDiff, FileEntry, LineKind};
 
-use super::{ChangesView, Focus, Selection};
+use super::{ChangesView, DiffAction, Focus, Remote, Selection};
 use crate::{chrome, syntax_theme};
 
 /// Width of the file lists column.
@@ -18,8 +18,9 @@ const COMMIT_HEIGHT: f32 = 130.0;
 /// Height of one diff row.
 const DIFF_ROW_HEIGHT: f32 = 20.0;
 
-/// The diff row where hunk `index`'s header is (rows: each hunk's header,
-/// then its lines).
+// ----- Diff rows: each hunk's header, then its lines ----------------------------------
+
+/// The diff row where hunk `index`'s header is.
 pub(super) fn hunk_row(diff: &FileDiff, index: usize) -> Option<usize> {
     (index < diff.hunks.len()).then(|| {
         diff.hunks[..index]
@@ -31,7 +32,7 @@ pub(super) fn hunk_row(diff: &FileDiff, index: usize) -> Option<usize> {
 
 /// What diff row `row` is: (hunk, None) for a hunk's header, (hunk,
 /// Some(line)) for one of its lines.
-fn row_at(diff: &FileDiff, mut row: usize) -> Option<(usize, Option<usize>)> {
+pub(super) fn row_at(diff: &FileDiff, mut row: usize) -> Option<(usize, Option<usize>)> {
     for (index, hunk) in diff.hunks.iter().enumerate() {
         if row == 0 {
             return Some((index, None));
@@ -45,9 +46,11 @@ fn row_at(diff: &FileDiff, mut row: usize) -> Option<(usize, Option<usize>)> {
 }
 
 /// Number of diff rows.
-fn diff_row_count(diff: &FileDiff) -> usize {
+pub(super) fn diff_row_count(diff: &FileDiff) -> usize {
     diff.hunks.iter().map(|hunk| hunk.lines.len() + 1).sum()
 }
+
+// ----- Small pieces ------------------------------------------------------------------
 
 /// The colour of a change letter.
 fn kind_color(kind: ChangeKind) -> gpui::Rgba {
@@ -73,12 +76,26 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> gpui::Sta
         .child(label.into())
 }
 
+/// "1 line" / "3 lines".
+fn plural(count: usize, word: &str) -> String {
+    format!("{count} {word}{}", if count == 1 { "" } else { "s" })
+}
+
 impl ChangesView {
-    /// The line at the top: branch and buttons.
+    /// The line at the top: branch, ahead / behind, remote buttons.
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let title = match &self.repo {
             Some(_) => format!("Changes on {}", self.branch),
             None => "Changes".to_string(),
+        };
+        // ↑ commits to push, ↓ commits to pull (as of the last fetch).
+        let tracking = match self.ahead_behind {
+            Some((ahead, behind)) => format!("↑{ahead} ↓{behind}"),
+            None if self.repo.is_some() => "no upstream".to_string(),
+            None => String::new(),
+        };
+        let remote_button = |id: &'static str, label: &'static str, remote: Remote| {
+            button(id, label).on_click(cx.listener(move |this, _, _, cx| this.remote(remote, cx)))
         };
         div()
             .flex()
@@ -91,17 +108,56 @@ impl ChangesView {
             .bg(chrome::bar_background())
             .text_color(chrome::bar_text())
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .child(div().text_color(chrome::hint_text()).child(tracking))
             .child(div().flex_1())
-            .child(
-                div().text_color(chrome::hint_text()).child(
-                    "s stage/unstage · Tab hunks · c message · o open · r refresh · q leave",
-                ),
-            )
+            .child(div().text_color(chrome::hint_text()).child(
+                "s stage · d discard · Tab diff · v lines · c message · f/F/P fetch/pull/push · q leave",
+            ))
+            .when(self.repo.is_some(), |header| {
+                header
+                    .child(remote_button("changes-fetch", "Fetch", Remote::Fetch))
+                    .child(remote_button("changes-pull", "Pull", Remote::Pull))
+                    .child(remote_button("changes-push", "Push", Remote::Push))
+            })
             .child(
                 button("changes-refresh", "Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
             .into_any_element()
+    }
+
+    /// The question waiting for a yes, with its buttons.
+    fn render_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let question = self.question.as_ref()?;
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .bg(syntax_theme::removed_background())
+                .border_b_1()
+                .border_color(syntax_theme::removed())
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(syntax_theme::text())
+                        .child(question.text.clone()),
+                )
+                .child(
+                    button("question-yes", "Yes (y)")
+                        .text_color(syntax_theme::removed())
+                        .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx))),
+                )
+                .child(
+                    button("question-no", "No (Esc)")
+                        .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// One of the two file lists, with its header.
@@ -223,6 +279,71 @@ impl ChangesView {
             .into_any_element()
     }
 
+    /// The buttons above the diff, for the shown file and its lines.
+    fn render_diff_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let shown = self.shown.as_ref()?;
+        let staged = shown.selection.staged;
+        // What `s` and `d` would act on: the selected lines, or the hunk.
+        let target = match self.selected_lines() {
+            Some(lines) => plural(lines.iter().map(|(_, lines)| lines.len()).sum(), "line"),
+            None => "hunk".to_string(),
+        };
+        let toggle_label = match (shown.untracked, staged) {
+            (true, _) => "Stage file (s)".to_string(),
+            (false, false) => format!("Stage {target} (s)"),
+            (false, true) => format!("Unstage {target} (s)"),
+        };
+        let file_label = match (shown.untracked, staged) {
+            (true, _) => "Delete file",
+            (false, false) => "Discard file",
+            (false, true) => "Reset file to HEAD",
+        };
+        let can_discard_lines = !staged && !shown.untracked && !shown.diff.is_empty();
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(chrome::divider())
+                .bg(chrome::bar_background())
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(chrome::bar_text())
+                        .child(shown.selection.path.clone()),
+                )
+                .child(
+                    div()
+                        .text_color(chrome::hint_text())
+                        .child("v select lines · ] [ hunks"),
+                )
+                .when(!shown.diff.is_empty(), |bar| {
+                    bar.child(button("diff-toggle", toggle_label).on_click(
+                        cx.listener(|this, _, _, cx| this.act_on_diff(DiffAction::Toggle, cx)),
+                    ))
+                })
+                .when(can_discard_lines, |bar| {
+                    bar.child(
+                        button("diff-discard", format!("Discard {target} (d)")).on_click(
+                            cx.listener(|this, _, _, cx| this.act_on_diff(DiffAction::Discard, cx)),
+                        ),
+                    )
+                })
+                .child(
+                    button("diff-file", file_label)
+                        .text_color(syntax_theme::removed())
+                        .on_click(cx.listener(|this, _, _, cx| this.discard_selected_file(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The diff of the selected file, or a note when there's none.
     fn render_diff(&self, diff_focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let note = |text: String| {
@@ -241,28 +362,37 @@ impl ChangesView {
                 "Select a file to see its changes.".to_string()
             });
         };
-        if shown.diff.binary {
-            return note("Binary file: no text diff to show.".into());
-        }
-        if shown.diff.is_empty() {
-            return note("No differences to show.".into());
-        }
-        let rows = diff_row_count(&shown.diff);
-        uniform_list(
-            "changes-diff",
-            rows,
-            cx.processor(
-                move |this: &mut Self, range: std::ops::Range<usize>, _, cx| {
-                    this.render_diff_rows(range, diff_focused, cx)
-                },
-            ),
-        )
-        .track_scroll(&self.diff_scroll)
-        .size_full()
-        .into_any_element()
+        let body = if shown.diff.binary {
+            note("Binary file: no text diff to show.".into())
+        } else if shown.diff.is_empty() {
+            note("No differences to show.".into())
+        } else {
+            let rows = diff_row_count(&shown.diff);
+            uniform_list(
+                "changes-diff",
+                rows,
+                cx.processor(
+                    move |this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+                        this.render_diff_rows(range, diff_focused, cx)
+                    },
+                ),
+            )
+            .track_scroll(&self.diff_scroll)
+            .flex_1()
+            .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .children(self.render_diff_toolbar(cx))
+            .child(body)
+            .into_any_element()
     }
 
-    /// Diff rows `range`: hunk headers (with their button) and lines.
+    /// Diff rows `range`: hunk headers (with their button) and lines. The
+    /// cursor row and the selected rows are highlighted; the mouse moves the
+    /// cursor (click), and selects (Shift+click, drag).
     fn render_diff_rows(
         &mut self,
         range: std::ops::Range<usize>,
@@ -275,19 +405,47 @@ impl ChangesView {
         let staged = shown.selection.staged;
         let untracked = shown.untracked;
         let row_height = px(DIFF_ROW_HEIGHT);
+        let selected = self.selected_rows();
+        let cursor_hunk = self.cursor_hunk();
         range
             .filter_map(|row| Some((row, row_at(&shown.diff, row)?)))
             .map(|(row, (hunk_index, line))| {
                 let hunk = &shown.diff.hunks[hunk_index];
+                let is_cursor = diff_focused && row == self.cursor;
+                let is_selected = selected.as_ref().is_some_and(|rows| rows.contains(&row));
+                // Mouse: click moves the cursor, Shift+click or a drag
+                // selects lines.
+                let mouse = |element: gpui::Div| {
+                    element
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.focus = Focus::Diff;
+                                this.move_cursor(row, event.modifiers.shift);
+                                this.dragging = true;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                            if this.dragging
+                                && event.pressed_button == Some(MouseButton::Left)
+                                && row != this.cursor
+                            {
+                                this.move_cursor(row, true);
+                                cx.notify();
+                            }
+                        }))
+                };
                 let Some(line) = line.and_then(|line| hunk.lines.get(line)) else {
                     // The hunk's header, with its stage / unstage button.
-                    let picked = diff_focused && hunk_index == self.hunk;
+                    let picked = diff_focused && cursor_hunk == Some(hunk_index);
                     let label = match (untracked, staged) {
                         (true, _) => "Stage file",
                         (false, false) => "Stage hunk",
                         (false, true) => "Unstage hunk",
                     };
-                    return div()
+                    return mouse(div())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -309,12 +467,14 @@ impl ChangesView {
                             move |this, _, window, cx| {
                                 window.focus(&this.focus_handle, cx);
                                 this.focus = Focus::Diff;
-                                this.toggle_hunk(hunk_index, cx);
+                                // The whole hunk: cursor on it, nothing selected.
+                                this.move_cursor(row, false);
+                                this.act_on_diff(DiffAction::Toggle, cx);
                             },
                         )))
                         .into_any_element();
                 };
-                let (sign, background, sign_color) = match line.kind {
+                let (sign, change_background, sign_color) = match line.kind {
                     LineKind::Added => (
                         "+",
                         Some(syntax_theme::added_background()),
@@ -329,14 +489,28 @@ impl ChangesView {
                         (" ", None, syntax_theme::line_number())
                     }
                 };
+                let background = if is_selected {
+                    Some(syntax_theme::selection())
+                } else if is_cursor {
+                    Some(syntax_theme::current_line())
+                } else {
+                    change_background
+                };
                 let number =
                     |n: Option<usize>| n.map_or("     ".to_string(), |n| format!("{n:>5}"));
-                div()
+                mouse(div())
                     .flex()
                     .flex_row()
                     .h(row_height)
                     .whitespace_nowrap()
                     .when_some(background, |row, color| row.bg(color))
+                    // The cursor: a bar on the left edge.
+                    .border_l_2()
+                    .border_color(if is_cursor {
+                        chrome::accent()
+                    } else {
+                        gpui::transparent_black().into()
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -399,7 +573,7 @@ impl ChangesView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .w(px(260.0))
+                    .w(px(300.0))
                     .child(
                         div()
                             .id("amend")
@@ -420,10 +594,7 @@ impl ChangesView {
                             } else if self.amend {
                                 "Amend commit".to_string()
                             } else {
-                                format!(
-                                    "Commit {staged} file{}",
-                                    if staged == 1 { "" } else { "s" }
-                                )
+                                format!("Commit {}", plural(staged, "file"))
                             },
                         )
                         .py_1()
@@ -449,6 +620,11 @@ impl Render for ChangesView {
             .key_context("ChangesList")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            // A drag selecting diff lines ends wherever the button is let go.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.dragging = false),
+            )
             .flex()
             .flex_row()
             .flex_1()
@@ -481,6 +657,7 @@ impl Render for ChangesView {
             .font_family(self.font.family.clone())
             .text_size(self.font.size)
             .child(self.render_header(cx))
+            .children(self.render_question(cx))
             .child(main)
             .child(self.render_commit_area(cx))
     }

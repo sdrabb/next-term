@@ -77,22 +77,38 @@ and themes.
 Changes view; F9 or `q` goes back.
 
 - Left: the **Unstaged** files (including new ones) and the **Staged**
-  ones. Right: the diff of the selected file, hunk by hunk.
-- `j` / `k` (or arrows) select a file; `s` or Enter stages it (in the
-  staged list: unstages it); double-click does the same. `S` stages
-  everything, `U` unstages everything; or the buttons in the list headers.
-- Tab (or `l`) moves into the diff: `j` / `k` pick a hunk, `s` or Enter
-  stages it (unstages it, in a staged file's diff). Each hunk also has a
-  Stage / Unstage button. Tab, `h` or Escape go back to the lists.
-- `c` (or a click) goes to the commit message; Ctrl+Enter (Cmd+Enter)
-  commits. `a` or the Amend box amends the last commit (its message is
-  loaded to edit). The Commit button shows how many files are staged.
-- `o` opens the file in the editor, `r` or F5 refreshes (it also
+  ones. Right: the diff of the selected file. The header shows the branch
+  and how many commits are to push (↑) and to pull (↓).
+- **Files:** `j` / `k` (or arrows) select a file; `s` or Enter stages it
+  (in the staged list: unstages it); double-click does the same. `S`
+  stages everything, `U` unstages everything.
+- **Hunks and lines:** Tab (or `l`) moves into the diff, where a cursor
+  line moves with `j` / `k`, and `]` / `[` (or `n` / `p`) jump between
+  hunks. `s` stages the hunk under the cursor. To stage *some lines*,
+  select them first: `v` then `j` / `k`, or Shift+arrows, `J` / `K`,
+  Shift+click, or drag with the mouse; then `s`. In a staged file's diff,
+  `s` unstages instead. Tab, `h` or Escape go back to the lists.
+- **Throwing changes away** (always asks first; `y` or Enter = yes):
+  - `d` in the diff discards the selected lines (or the hunk) from the
+    working tree;
+  - `d` on a file in the Unstaged list discards its unstaged changes, and
+    keeps the staged ones (a new, untracked file is deleted);
+  - `d` on a file in the Staged list resets it to the last commit, losing
+    both staged and unstaged changes.
+
+  The buttons above the diff do the same.
+- **Remote:** `f` fetch, `F` pull, `P` push (magit's keys), or the Fetch,
+  Pull and Push buttons. A branch with no upstream is pushed to `origin`
+  and tracks it. There's no terminal to type a password into, so use an
+  SSH agent (`ssh-add`) or a git credential helper.
+- **Commit:** `c` (or a click) goes to the commit message, and Ctrl+Enter
+  (Cmd+Enter) commits. `a` or the Amend box amends the last commit (its
+  message is loaded to edit).
+- `o` opens the file in the editor; `r` or F5 refreshes (it also
   refreshes on its own every few seconds).
 
 Git runs as the `git` command, so your settings, hooks and commit signing
-apply. Not there yet: staging single lines, discarding changes, push /
-pull, branches, stash and history (planned next).
+apply. Not there yet: branches, stash and history.
 
 ## Sessions
 
@@ -129,6 +145,8 @@ file to start fresh.
 `SPC T n` goes to the next one; type in the list to filter (e.g. "duo").
 Built in: Catppuccin Mocha (default) and Latte (light), Dracula, Gruvbox
 Dark, Nord, One Dark, Solarized Dark and Light, Spacemacs Dark, Tokyo Night,
+Zenburn, Spacegray, Base16 Eighties (with Solarized Light and Spacemacs
+Dark, the themes of [makohoek's Spacemacs setup](https://github.com/makohoek/dotfiles/tree/master/spacemacs)),
 and all 40 [ef-themes](https://github.com/protesilaos/ef-themes) by
 Protesilaos Stavrou (ef-duo-dark, ef-duo-light, ef-dream, ef-winter,
 ef-summer, ef-elea-dark, ef-maris-light, colour-blind-safe

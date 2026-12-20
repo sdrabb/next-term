@@ -10,7 +10,13 @@
 //!   unstaged one at a time.
 //!
 //! Staging a hunk sends a patch holding just that hunk to
-//! `git apply --cached` (unstaging: the same, reversed).
+//! `git apply --cached` (unstaging: the same, reversed); staging some
+//! lines sends a hunk rewritten to hold only those changes. Discarding
+//! applies the reversed patch to the working tree instead of the index.
+//!
+//! Push, pull and fetch run git's own commands too. They never prompt:
+//! credentials must come from an SSH agent or a credential helper (with no
+//! terminal to type a password into, git would otherwise wait forever).
 //!
 //! No UI code lives in this crate.
 
@@ -118,6 +124,112 @@ impl Repository {
         self.apply_to_index(&diff.patch_for(hunk)?, true)
     }
 
+    /// Stages the chosen `lines` of hunk `hunk` of `diff` (an unstaged
+    /// diff); see [`FileDiff::patch_for_lines`].
+    pub fn stage_lines(&self, diff: &FileDiff, hunk: usize, lines: &[usize]) -> anyhow::Result<()> {
+        self.apply_to_index(&diff.patch_for_lines(hunk, lines, false)?, false)
+    }
+
+    /// Unstages the chosen `lines` of hunk `hunk` of `diff` (a staged diff).
+    pub fn unstage_lines(
+        &self,
+        diff: &FileDiff,
+        hunk: usize,
+        lines: &[usize],
+    ) -> anyhow::Result<()> {
+        self.apply_to_index(&diff.patch_for_lines(hunk, lines, true)?, true)
+    }
+
+    /// Throws away hunk `hunk` of `diff` (an unstaged diff) from the
+    /// working tree: the file goes back to its staged content there.
+    pub fn discard_hunk(&self, diff: &FileDiff, hunk: usize) -> anyhow::Result<()> {
+        self.apply_to_worktree_reversed(&diff.patch_for(hunk)?)
+    }
+
+    /// Throws away the chosen `lines` of hunk `hunk` of `diff` (an
+    /// unstaged diff) from the working tree.
+    pub fn discard_lines(
+        &self,
+        diff: &FileDiff,
+        hunk: usize,
+        lines: &[usize],
+    ) -> anyhow::Result<()> {
+        self.apply_to_worktree_reversed(&diff.patch_for_lines(hunk, lines, true)?)
+    }
+
+    /// Throws away the unstaged changes of `entry`: the working tree file
+    /// goes back to its staged content. An untracked file is deleted.
+    pub fn discard_unstaged(&self, entry: &FileEntry) -> anyhow::Result<()> {
+        if entry.kind == ChangeKind::Untracked {
+            self.git(&["clean", "-f", "-q", "--", &entry.path])
+                .map(drop)
+        } else {
+            self.git(&["checkout", "-q", "--", &entry.path]).map(drop)
+        }
+    }
+
+    /// Resets `entry` (a staged change) to the last commit: staged and
+    /// unstaged changes are both thrown away. A file added since the last
+    /// commit is deleted; a renamed file gets its old name back.
+    pub fn reset_to_head(&self, entry: &FileEntry) -> anyhow::Result<()> {
+        let mut paths = vec![entry.path.as_str()];
+        paths.extend(entry.old_path.as_deref());
+        for path in paths {
+            // First the index, then the working tree, back to HEAD.
+            self.unstage_file(path)?;
+            let in_head = self
+                .git(&["cat-file", "-e", &format!("HEAD:{path}")])
+                .is_ok();
+            if in_head {
+                self.git(&["checkout", "-q", "--", path])?;
+            } else if self.root.join(path).exists() {
+                // Not in the last commit: now untracked, so delete it.
+                self.git(&["clean", "-f", "-q", "--", path])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many commits the branch is ahead of / behind its upstream, or
+    /// `None` if it has no upstream (as of the last fetch).
+    pub fn ahead_behind(&self) -> Option<(usize, usize)> {
+        let text = self
+            .git(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+            .ok()?;
+        let mut numbers = text.split_whitespace().map(str::parse);
+        Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+    }
+
+    /// Pushes the branch. A branch with no upstream yet is pushed to the
+    /// first remote ("origin" if there is one) and tracks it from then on.
+    /// Returns what git said.
+    pub fn push(&self) -> anyhow::Result<String> {
+        let has_upstream = self
+            .git(&["rev-parse", "--abbrev-ref", "@{upstream}"])
+            .is_ok();
+        if has_upstream {
+            return self.network(&["push"]);
+        }
+        let remotes = self.git(&["remote"])?;
+        let remote = remotes
+            .lines()
+            .find(|name| *name == "origin")
+            .or_else(|| remotes.lines().next())
+            .context("this repository has no remote to push to")?
+            .to_string();
+        self.network(&["push", "--set-upstream", &remote, "HEAD"])
+    }
+
+    /// Pulls the branch's upstream (merging, without opening an editor).
+    pub fn pull(&self) -> anyhow::Result<String> {
+        self.network(&["pull", "--no-edit"])
+    }
+
+    /// Fetches every remote (to see how far behind the branch is).
+    pub fn fetch(&self) -> anyhow::Result<String> {
+        self.network(&["fetch", "--all", "--prune"])
+    }
+
     /// The last commit's message (to edit when amending).
     pub fn last_commit_message(&self) -> Option<String> {
         self.git(&["log", "-1", "--format=%B"])
@@ -149,6 +261,41 @@ impl Repository {
         }
         args.push("-");
         self.git_with_input(&args, patch.as_bytes()).map(drop)
+    }
+
+    /// Applies `patch` reversed to the working tree (discarding changes).
+    fn apply_to_worktree_reversed(&self, patch: &str) -> anyhow::Result<()> {
+        let args = ["apply", "--reverse", "--whitespace=nowarn", "-"];
+        self.git_with_input(&args, patch.as_bytes()).map(drop)
+    }
+
+    /// Runs a command that talks to a remote. Returns the last lines git
+    /// printed (it reports progress on its error output).
+    ///
+    /// SSH runs in batch mode unless the user set up their own SSH command:
+    /// with no terminal to answer a passphrase or host key question, ssh
+    /// would wait forever; an SSH agent still works.
+    fn network(&self, args: &[&str]) -> anyhow::Result<String> {
+        let mut command = self.command(args);
+        let custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+            || std::env::var_os("GIT_SSH").is_some()
+            || self.git(&["config", "core.sshCommand"]).is_ok();
+        if !custom_ssh {
+            command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+        let output = command
+            .output()
+            .context("couldn't run git (is it installed?)")?;
+        if !output.status.success() {
+            bail!("{}", error_text(&output));
+        }
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        Ok(lines[lines.len().saturating_sub(2)..].join("  "))
     }
 
     /// A git command in the repository, set up for reading its output:
@@ -330,5 +477,116 @@ mod tests {
             Some("Add new.txt (amended)")
         );
         assert!(!repo.branch().is_empty());
+    }
+
+    #[test]
+    fn stage_one_line_then_discard_the_rest() {
+        let Some((folder, repo)) = repository("a\nb\nc\n") else {
+            return;
+        };
+        // One hunk: "-b", "+B", "+B2".
+        std::fs::write(folder.path().join("file.txt"), "a\nB\nB2\nc\n").unwrap();
+        let entry = repo.status().unwrap().unstaged[0].clone();
+        let diff = repo.diff(&entry, false).unwrap();
+        let hunk = &diff.hunks[0];
+        let position = |text: &str| hunk.lines.iter().position(|l| l.text == text).unwrap();
+
+        // Stage only "+B2": the index gets a, b, B2, c.
+        repo.stage_lines(&diff, 0, &[position("B2")]).unwrap();
+        let index = repo.git(&["show", ":file.txt"]).unwrap();
+        assert_eq!(index, "a\nb\nB2\nc\n");
+
+        // Unstage it again.
+        let staged = repo.diff(&entry, true).unwrap();
+        let line = staged.hunks[0]
+            .lines
+            .iter()
+            .position(|l| l.text == "B2")
+            .unwrap();
+        repo.unstage_lines(&staged, 0, &[line]).unwrap();
+        assert_eq!(repo.git(&["show", ":file.txt"]).unwrap(), "a\nb\nc\n");
+
+        // Discard only "+B" from the working tree: a, b... stays removed.
+        let diff = repo.diff(&entry, false).unwrap();
+        let line = diff.hunks[0]
+            .lines
+            .iter()
+            .position(|l| l.text == "B")
+            .unwrap();
+        repo.discard_lines(&diff, 0, &[line]).unwrap();
+        let worktree = std::fs::read_to_string(folder.path().join("file.txt")).unwrap();
+        assert_eq!(worktree, "a\nB2\nc\n");
+
+        // Discard the rest: back to the committed file.
+        let diff = repo.diff(&entry, false).unwrap();
+        repo.discard_hunk(&diff, 0).unwrap();
+        assert!(repo.status().unwrap().is_clean());
+    }
+
+    #[test]
+    fn discard_and_reset_files() {
+        let Some((folder, repo)) = repository("a\n") else {
+            return;
+        };
+        let path = |name: &str| folder.path().join(name);
+        std::fs::write(path("file.txt"), "changed\n").unwrap();
+        std::fs::write(path("new.txt"), "new\n").unwrap();
+        let status = repo.status().unwrap();
+        for entry in &status.unstaged {
+            repo.discard_unstaged(entry).unwrap();
+        }
+        assert!(repo.status().unwrap().is_clean());
+        assert!(!path("new.txt").exists(), "an untracked file is deleted");
+
+        // Staged and unstaged changes, plus a newly added file: reset all.
+        std::fs::write(path("file.txt"), "staged\n").unwrap();
+        std::fs::write(path("added.txt"), "added\n").unwrap();
+        repo.stage_file("file.txt").unwrap();
+        repo.stage_file("added.txt").unwrap();
+        std::fs::write(path("file.txt"), "staged and more\n").unwrap();
+        for entry in &repo.status().unwrap().staged {
+            repo.reset_to_head(entry).unwrap();
+        }
+        assert!(repo.status().unwrap().is_clean());
+        assert_eq!(std::fs::read_to_string(path("file.txt")).unwrap(), "a\n");
+        assert!(!path("added.txt").exists());
+    }
+
+    #[test]
+    fn push_and_pull_with_a_local_remote() {
+        let Some((folder, repo)) = repository("a\n") else {
+            return;
+        };
+        let remote = tempfile::tempdir().unwrap();
+        let bare = remote.path().join("remote.git");
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", error_text(&output));
+        };
+        git(remote.path(), &["init", "-q", "--bare", "remote.git"]);
+        git(
+            folder.path(),
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
+
+        // No upstream yet: the first push sets it.
+        assert_eq!(repo.ahead_behind(), None);
+        repo.push().unwrap();
+        assert_eq!(repo.ahead_behind(), Some((0, 0)));
+
+        std::fs::write(folder.path().join("file.txt"), "b\n").unwrap();
+        repo.stage_file("file.txt").unwrap();
+        repo.commit("second", false).unwrap();
+        assert_eq!(repo.ahead_behind(), Some((1, 0)));
+        repo.push().unwrap();
+        assert_eq!(repo.ahead_behind(), Some((0, 0)));
+
+        repo.fetch().unwrap();
+        assert!(repo.pull().is_ok());
     }
 }

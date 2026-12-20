@@ -1,27 +1,33 @@
 //! The Changes view: review, stage and commit, like git-cola.
 //!
 //! ```text
-//! ┌ Unstaged ────────┬ Diff of the selected file ────────────────┐
-//! │ M src/main.rs    │ @@ -10,6 +10,8 @@          [Stage hunk]   │
-//! │ ? notes.md       │ - old line                                 │
-//! ├ Staged ──────────┤ + new line                                 │
-//! │ A crates/new.rs  │                                            │
-//! ├──────────────────┴────────────────────────────────────────────┤
-//! │ Commit message…                      [ ] Amend   [Commit]      │
-//! └───────────────────────────────────────────────────────────────┘
+//! ┌ Changes on main ↑1 ↓0                  [Fetch] [Pull] [Push] [Refresh] ┐
+//! ├ Unstaged ────────┬ src/main.rs   [Stage hunk] [Discard hunk]           │
+//! │ M src/main.rs    │ @@ -10,6 +10,8 @@                [Stage hunk]       │
+//! │ ? notes.md       │ - old line                                          │
+//! ├ Staged ──────────┤ + new line                                          │
+//! │ A crates/new.rs  │                                                     │
+//! ├──────────────────┴─────────────────────────────────────────────────────┤
+//! │ Commit message…                               [ ] Amend   [Commit]      │
+//! └────────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! Keys, in the file lists (git-cola's, plus Vim's):
+//! Keys, in the file lists (git-cola's, plus Vim's and magit's):
 //! - `j` / `k` or arrows: select a file (its diff shows on the right);
 //! - `s` or Enter: stage the file (unstage, in the staged list);
 //!   `S` stages every file, `U` unstages every file;
-//! - Tab or `l`: into the diff, where `j` / `k` pick a hunk and `s` or
-//!   Enter stages (unstages) it; Tab, `h` or Escape go back;
+//! - `d`: discard the file's unstaged changes (delete it, if new); in the
+//!   staged list: reset it to the last commit. Always asks first;
+//! - Tab or `l`: into the diff (see below); Tab, `h` or Escape come back;
 //! - `o`: open the file in the editor; `c`: write the commit message
-//!   (Ctrl/Cmd+Enter commits); `r` or F5: refresh; Escape or `q`: leave.
+//!   (Ctrl/Cmd+Enter commits); `a`: amend; `r` or F5: refresh;
+//! - `f` fetch, `F` pull, `P` push; Escape or `q`: leave.
 //!
-//! The mouse works too: click a file, double-click to stage / unstage it,
-//! the buttons on hunks and section headers, the Amend box and Commit.
+//! In the diff, a cursor line moves with `j` / `k`; `]` / `[` (or `n` /
+//! `p`) jump between hunks. `v` starts selecting lines (or Shift+arrows,
+//! `J` / `K`, Shift+click, dragging). `s` stages the selected lines, or the
+//! cursor's hunk when nothing is selected (unstages, in a staged diff); `d`
+//! discards them from the working tree, after asking.
 //!
 //! Git runs on background threads (`nt_git`), so the view never waits for
 //! it; while shown, it refreshes every few seconds to see outside changes
@@ -36,7 +42,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
     ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window,
 };
-use nt_git::{FileDiff, FileEntry, Repository, Status};
+use nt_git::{ChangeKind, FileEntry, LineKind, Repository, Status};
 
 use crate::font::FontSettings;
 use crate::text_area::{TextArea, TextAreaEvent};
@@ -72,7 +78,33 @@ struct ShownDiff {
     selection: Selection,
     /// Untracked files can only be staged whole.
     untracked: bool,
-    diff: FileDiff,
+    diff: nt_git::FileDiff,
+}
+
+/// A git command that runs in the background (see [`ChangesView::run_git`]).
+type GitCommand = Box<dyn FnOnce(&Repository) -> anyhow::Result<String> + Send>;
+
+/// A command that throws work away, waiting for a yes.
+struct Question {
+    text: String,
+    command: GitCommand,
+}
+
+/// What to do with diff lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffAction {
+    /// Stage them (unstage, in a staged diff).
+    Toggle,
+    /// Throw them away from the working tree.
+    Discard,
+}
+
+/// Talking to the remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remote {
+    Fetch,
+    Pull,
+    Push,
 }
 
 /// The Changes view.
@@ -82,14 +114,23 @@ pub struct ChangesView {
     /// The repository, if `folder` is in one.
     repo: Option<Repository>,
     branch: String,
+    /// Commits ahead of / behind the upstream branch, if it has one.
+    ahead_behind: Option<(usize, usize)>,
     status: Status,
     selection: Option<Selection>,
     shown: Option<ShownDiff>,
-    /// The hunk picked in the diff (for keys).
-    hunk: usize,
+    /// The diff's cursor row (see `render::row_at` for what rows are).
+    cursor: usize,
+    /// Where a line selection started, if one is being made: the selected
+    /// rows go from here to `cursor`.
+    anchor: Option<usize>,
+    /// The mouse is selecting diff lines (button held since a click).
+    dragging: bool,
     focus: Focus,
     /// The last result or error, for the bottom line: (text, is_error).
     message: Option<(String, bool)>,
+    /// A question waiting for an answer before throwing work away.
+    question: Option<Question>,
     /// Commit with `--amend`.
     amend: bool,
     commit_box: Entity<TextArea>,
@@ -136,12 +177,16 @@ impl ChangesView {
             folder: folder.to_path_buf(),
             repo: None,
             branch: String::new(),
+            ahead_behind: None,
             status: Status::default(),
             selection: None,
             shown: None,
-            hunk: 0,
+            cursor: 0,
+            anchor: None,
+            dragging: false,
             focus: Focus::Files,
             message: None,
+            question: None,
             amend: false,
             commit_box,
             font,
@@ -202,7 +247,8 @@ impl ChangesView {
             let repo = Repository::discover(&folder)?;
             let status = repo.status();
             let branch = repo.branch();
-            Some((repo, status, branch))
+            let ahead_behind = repo.ahead_behind();
+            Some((repo, status, branch, ahead_behind))
         });
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -213,10 +259,12 @@ impl ChangesView {
                         this.repo = None;
                         this.status = Status::default();
                         this.shown = None;
+                        this.ahead_behind = None;
                     }
-                    Some((repo, status, branch)) => {
+                    Some((repo, status, branch, ahead_behind)) => {
                         this.repo = Some(repo);
                         this.branch = branch;
+                        this.ahead_behind = ahead_behind;
                         match status {
                             Ok(status) => this.apply_status(status, cx),
                             Err(error) => this.show_error(format!("{error:#}")),
@@ -274,14 +322,23 @@ impl ChangesView {
                             .shown
                             .as_ref()
                             .is_some_and(|shown| shown.selection == selection);
-                        if !same_file {
-                            this.hunk = 0;
+                        if same_file && this.shown.as_ref().map(|shown| &shown.diff) == Some(&diff)
+                        {
+                            return; // Nothing changed: keep the cursor and selection.
+                        }
+                        let rows = render::diff_row_count(&diff);
+                        if same_file {
+                            // The diff changed (staged lines, an edit): stay
+                            // near the same place, without a selection.
+                            this.cursor = this.cursor.min(rows.saturating_sub(1));
+                        } else {
+                            this.cursor = 0;
                             this.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
-                        this.hunk = this.hunk.min(diff.hunks.len().saturating_sub(1));
+                        this.anchor = None;
                         this.shown = Some(ShownDiff {
                             selection,
-                            untracked: entry.kind == nt_git::ChangeKind::Untracked,
+                            untracked: entry.kind == ChangeKind::Untracked,
                             diff,
                         });
                     }
@@ -350,6 +407,81 @@ impl ChangesView {
         }
     }
 
+    // ----- The diff's cursor and line selection --------------------------------------
+
+    /// The hunk the diff cursor is in.
+    fn cursor_hunk(&self) -> Option<usize> {
+        let shown = self.shown.as_ref()?;
+        render::row_at(&shown.diff, self.cursor).map(|(hunk, _)| hunk)
+    }
+
+    /// The selected rows, if a line selection is being made.
+    fn selected_rows(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let anchor = self.anchor?;
+        Some(anchor.min(self.cursor)..=anchor.max(self.cursor))
+    }
+
+    /// The selected added / removed lines, by hunk: (hunk, line indexes),
+    /// or `None` when no lines are selected. Context lines and hunk headers
+    /// in the selection are left out (they change nothing).
+    fn selected_lines(&self) -> Option<Vec<(usize, Vec<usize>)>> {
+        let rows = self.selected_rows()?;
+        let diff = &self.shown.as_ref()?.diff;
+        let mut by_hunk: Vec<(usize, Vec<usize>)> = Vec::new();
+        for row in rows {
+            let Some((hunk, Some(line))) = render::row_at(diff, row) else {
+                continue;
+            };
+            let kind = diff.hunks[hunk].lines[line].kind;
+            if !matches!(kind, LineKind::Added | LineKind::Removed) {
+                continue;
+            }
+            match by_hunk.last_mut() {
+                Some((last, lines)) if *last == hunk => lines.push(line),
+                _ => by_hunk.push((hunk, vec![line])),
+            }
+        }
+        Some(by_hunk)
+    }
+
+    /// Moves the diff cursor to `row` (`extend`: growing the selection).
+    fn move_cursor(&mut self, row: usize, extend: bool) {
+        let rows = self
+            .shown
+            .as_ref()
+            .map_or(0, |shown| render::diff_row_count(&shown.diff));
+        if rows == 0 {
+            return;
+        }
+        if extend {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = row.min(rows - 1);
+        self.diff_scroll
+            .scroll_to_item(self.cursor, ScrollStrategy::Top);
+    }
+
+    /// Moves the diff cursor to the header of the next (`forward`) or
+    /// previous hunk.
+    fn jump_hunk(&mut self, forward: bool) {
+        let (Some(shown), Some(current)) = (&self.shown, self.cursor_hunk()) else {
+            return;
+        };
+        let on_header = render::hunk_row(&shown.diff, current) == Some(self.cursor);
+        let target = if forward {
+            current + 1
+        } else if on_header {
+            current.saturating_sub(1)
+        } else {
+            current // From inside a hunk, back to its own header first.
+        };
+        if let Some(row) = render::hunk_row(&shown.diff, target) {
+            self.move_cursor(row, false);
+        }
+    }
+
     // ----- Git commands ----------------------------------------------------------------
 
     /// Runs `command` on a background thread, then refreshes. Its `Ok`
@@ -387,6 +519,30 @@ impl ChangesView {
         self.message = Some((error, true));
     }
 
+    /// Asks `text` before running `command` (which throws work away).
+    fn ask(
+        &mut self,
+        text: String,
+        command: impl FnOnce(&Repository) -> anyhow::Result<String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.question = Some(Question {
+            text,
+            command: Box::new(command),
+        });
+        cx.notify();
+    }
+
+    /// Answers the question: runs its command on yes, drops it on no.
+    fn answer(&mut self, yes: bool, cx: &mut Context<Self>) {
+        if let Some(question) = self.question.take()
+            && yes
+        {
+            self.run_git(cx, question.command);
+        }
+        cx.notify();
+    }
+
     /// Stages the selected file, or unstages it if it's in the staged list.
     fn toggle_selected_file(&mut self, cx: &mut Context<Self>) {
         let Some(selection) = self.selection.clone() else {
@@ -422,26 +578,136 @@ impl ChangesView {
         });
     }
 
-    /// Stages (or, in a staged diff, unstages) hunk `index` of the diff.
-    fn toggle_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Throws away the selected file's changes, after asking: in the
+    /// unstaged list its unstaged changes (a new file is deleted); in the
+    /// staged list, everything since the last commit.
+    fn discard_selected_file(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.clone() else {
+            return;
+        };
+        let Some(entry) = self.entry(&selection).cloned() else {
+            return;
+        };
+        let path = entry.path.clone();
+        let text = if selection.staged {
+            format!(
+                "Reset {path} to the last commit? Its staged and unstaged changes will be lost."
+            )
+        } else if entry.kind == ChangeKind::Untracked {
+            format!("Delete the new file {path}? It isn't in git, so it can't be brought back.")
+        } else {
+            format!("Discard the unstaged changes to {path}? (Its staged changes are kept.)")
+        };
+        self.ask(
+            text,
+            move |repo| {
+                if selection.staged {
+                    repo.reset_to_head(&entry)?;
+                } else {
+                    repo.discard_unstaged(&entry)?;
+                }
+                Ok(format!("{path}: changes discarded"))
+            },
+            cx,
+        );
+    }
+
+    /// Stages, unstages or discards (see [`DiffAction`]) the selected diff
+    /// lines, or, with none selected, the hunk the cursor is in.
+    fn act_on_diff(&mut self, action: DiffAction, cx: &mut Context<Self>) {
         let Some(shown) = &self.shown else {
             return;
         };
+        let staged = shown.selection.staged;
         if shown.untracked {
-            // A new file has no index entry to patch: stage it whole.
-            return self.toggle_selected_file(cx);
+            // A new file has no index entry to patch: it goes whole.
+            return match action {
+                DiffAction::Toggle => self.toggle_selected_file(cx),
+                DiffAction::Discard => self.discard_selected_file(cx),
+            };
+        }
+        if action == DiffAction::Discard && staged {
+            self.show_error(
+                "Staged changes can't be discarded: unstage them first, \
+                 or reset the file (d in the staged list)"
+                    .into(),
+            );
+            return cx.notify();
         }
         let diff = shown.diff.clone();
-        let staged = shown.selection.staged;
-        self.hunk = index;
-        self.run_git(cx, move |repo| {
-            if staged {
-                repo.unstage_hunk(&diff, index)?;
-            } else {
-                repo.stage_hunk(&diff, index)?;
+        let (lines, what) = match self.selected_lines() {
+            Some(lines) if lines.is_empty() => {
+                self.show_error("Select added (+) or removed (-) lines".into());
+                return cx.notify();
+            }
+            Some(lines) => {
+                let count: usize = lines.iter().map(|(_, lines)| lines.len()).sum();
+                let what = format!("{count} line{}", if count == 1 { "" } else { "s" });
+                (Some(lines), what)
+            }
+            None => (None, "this hunk".to_string()),
+        };
+        let Some(hunk) = self.cursor_hunk() else {
+            return;
+        };
+        self.anchor = None;
+        let command = move |repo: &Repository| -> anyhow::Result<String> {
+            match lines {
+                None => match (action, staged) {
+                    (DiffAction::Discard, _) => repo.discard_hunk(&diff, hunk)?,
+                    (DiffAction::Toggle, false) => repo.stage_hunk(&diff, hunk)?,
+                    (DiffAction::Toggle, true) => repo.unstage_hunk(&diff, hunk)?,
+                },
+                // Last hunk first: patching it doesn't move the lines the
+                // earlier hunks' patches refer to.
+                Some(lines) => {
+                    for (hunk, lines) in lines.iter().rev() {
+                        match (action, staged) {
+                            (DiffAction::Discard, _) => repo.discard_lines(&diff, *hunk, lines)?,
+                            (DiffAction::Toggle, false) => repo.stage_lines(&diff, *hunk, lines)?,
+                            (DiffAction::Toggle, true) => {
+                                repo.unstage_lines(&diff, *hunk, lines)?
+                            }
+                        }
+                    }
+                }
             }
             Ok(String::new())
+        };
+        match action {
+            DiffAction::Toggle => self.run_git(cx, command),
+            DiffAction::Discard => self.ask(
+                format!("Discard {what} from the working tree? This can't be undone."),
+                command,
+                cx,
+            ),
+        }
+    }
+
+    /// Fetches, pulls or pushes.
+    fn remote(&mut self, remote: Remote, cx: &mut Context<Self>) {
+        if self.repo.is_none() || self.git_task.is_some() {
+            return;
+        }
+        let (doing, done) = match remote {
+            Remote::Fetch => ("Fetching…", "Fetched"),
+            Remote::Pull => ("Pulling…", "Pulled"),
+            Remote::Push => ("Pushing…", "Pushed"),
+        };
+        self.message = Some((doing.to_string(), false));
+        self.run_git(cx, move |repo| {
+            let said = match remote {
+                Remote::Fetch => repo.fetch()?,
+                Remote::Pull => repo.pull()?,
+                Remote::Push => repo.push()?,
+            };
+            Ok(if said.is_empty() {
+                done.to_string()
+            } else {
+                format!("{done}: {said}")
+            })
         });
+        cx.notify();
     }
 
     /// Commits the staged changes with the commit box's message.
@@ -457,6 +723,9 @@ impl ChangesView {
         let Some(repo) = self.repo.clone() else {
             return;
         };
+        if self.git_task.is_some() {
+            return;
+        }
         let work = cx
             .background_executor()
             .spawn(async move { repo.commit(&message, amend) });
@@ -519,10 +788,16 @@ impl ChangesView {
                 .as_deref()
                 .unwrap_or(keystroke.key.as_str())
         };
-        let hunks = self
+        // A question waits for an answer: y or Enter is yes, anything else no.
+        if self.question.is_some() {
+            self.answer(matches!(key, "y" | "enter"), cx);
+            return cx.stop_propagation();
+        }
+        let has_diff = self
             .shown
             .as_ref()
-            .map_or(0, |shown| shown.diff.hunks.len());
+            .is_some_and(|shown| !shown.diff.is_empty());
+        let shift = modifiers.shift;
         match (self.focus, key) {
             // Anywhere in the lists and diff.
             (_, "r") | (_, "f5") => self.refresh(cx),
@@ -531,6 +806,9 @@ impl ChangesView {
             (_, "S") => self.all_files(true, cx),
             (_, "U") => self.all_files(false, cx),
             (_, "a") => self.toggle_amend(cx),
+            (_, "f") => self.remote(Remote::Fetch, cx),
+            (_, "F") => self.remote(Remote::Pull, cx),
+            (_, "P") => self.remote(Remote::Push, cx),
             (Focus::Files, "escape") | (_, "q") => cx.emit(ChangesEvent::Close),
 
             // The file lists.
@@ -545,39 +823,40 @@ impl ChangesView {
                 self.select_row(previous, cx);
             }
             (Focus::Files, "s") | (Focus::Files, "enter") => self.toggle_selected_file(cx),
-            (Focus::Files, "tab") | (Focus::Files, "l") | (Focus::Files, "right") if hunks > 0 => {
+            (Focus::Files, "d") => self.discard_selected_file(cx),
+            (Focus::Files, "tab") | (Focus::Files, "l") | (Focus::Files, "right") if has_diff => {
                 self.focus = Focus::Diff;
-                self.scroll_to_hunk(self.hunk);
+                self.move_cursor(self.cursor, false);
             }
 
-            // The diff's hunks.
-            (Focus::Diff, "j") | (Focus::Diff, "down") => {
-                self.hunk = (self.hunk + 1).min(hunks.saturating_sub(1));
-                self.scroll_to_hunk(self.hunk);
-            }
+            // The diff: a cursor line, and a selection of lines.
+            (Focus::Diff, "j") | (Focus::Diff, "down") => self.move_cursor(self.cursor + 1, shift),
             (Focus::Diff, "k") | (Focus::Diff, "up") => {
-                self.hunk = self.hunk.saturating_sub(1);
-                self.scroll_to_hunk(self.hunk);
+                self.move_cursor(self.cursor.saturating_sub(1), shift)
             }
-            (Focus::Diff, "s") | (Focus::Diff, "enter") => self.toggle_hunk(self.hunk, cx),
+            (Focus::Diff, "J") => self.move_cursor(self.cursor + 1, true),
+            (Focus::Diff, "K") => self.move_cursor(self.cursor.saturating_sub(1), true),
+            (Focus::Diff, "]") | (Focus::Diff, "n") => self.jump_hunk(true),
+            (Focus::Diff, "[") | (Focus::Diff, "p") => self.jump_hunk(false),
+            (Focus::Diff, "v") => {
+                self.anchor = match self.anchor {
+                    Some(_) => None,
+                    None => Some(self.cursor),
+                }
+            }
+            (Focus::Diff, "s") | (Focus::Diff, "enter") => self.act_on_diff(DiffAction::Toggle, cx),
+            (Focus::Diff, "d") => self.act_on_diff(DiffAction::Discard, cx),
+            (Focus::Diff, "escape") if self.anchor.is_some() => self.anchor = None,
             (Focus::Diff, "tab")
             | (Focus::Diff, "h")
             | (Focus::Diff, "left")
-            | (Focus::Diff, "escape") => self.focus = Focus::Files,
+            | (Focus::Diff, "escape") => {
+                self.focus = Focus::Files;
+                self.anchor = None;
+            }
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
-    }
-
-    /// Scrolls the diff so hunk `index` is at the top.
-    fn scroll_to_hunk(&self, index: usize) {
-        if let Some(row) = self
-            .shown
-            .as_ref()
-            .and_then(|shown| render::hunk_row(&shown.diff, index))
-        {
-            self.diff_scroll.scroll_to_item(row, ScrollStrategy::Top);
-        }
     }
 }

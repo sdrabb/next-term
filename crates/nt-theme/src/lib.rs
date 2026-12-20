@@ -154,7 +154,7 @@ pub static THEMES: LazyLock<Vec<Theme>> =
     LazyLock::new(|| OURS.iter().chain(ef::EF_THEMES).copied().collect());
 
 /// The themes defined in this file.
-const OURS: [Theme; 10] = [
+const OURS: [Theme; 13] = [
     CATPPUCCIN_MOCHA,
     CATPPUCCIN_LATTE,
     DRACULA,
@@ -165,6 +165,9 @@ const OURS: [Theme; 10] = [
     SOLARIZED_LIGHT,
     SPACEMACS_DARK,
     TOKYO_NIGHT,
+    ZENBURN,
+    SPACEGRAY,
+    BASE16_EIGHTIES,
 ];
 
 const CATPPUCCIN_MOCHA: Theme = Theme {
@@ -542,6 +545,127 @@ const TOKYO_NIGHT: Theme = Theme {
     ],
 };
 
+// The next three are the themes of a Spacemacs setup (makohoek/dotfiles),
+// with the colours of their Emacs packages: zenburn-theme, spacegray-theme
+// and base16-theme's "eighties".
+
+const ZENBURN: Theme = Theme {
+    name: "zenburn",
+    label: "Zenburn",
+    dark: true,
+    ui: Ui {
+        background: 0x3f3f3f,
+        surface: 0x2b2b2b,
+        overlay: 0x5f5f5f,
+        text: 0xdcdccc,
+        subtext: 0xc0c0b0,
+        muted: 0x8f8f7f,
+        accent: 0x8cd0d3,
+        accent_alt: 0xf0dfaf,
+        cursor: 0xffffef,
+        current_line: 0x383838,
+    },
+    syntax: Syntax {
+        keyword: 0xf0dfaf,
+        function: 0x93e0e3,
+        type_: 0x7cb8bb,
+        string: 0xcc9393,
+        constant: 0xbfebbf,
+        comment: 0x7f9f7f,
+        special: 0xdc8cc3,
+        operator: 0xdfaf8f,
+        variable: 0xdfaf8f,
+        punctuation: 0xbcbcac,
+    },
+    status: Status {
+        added: 0x9fc59f,
+        modified: 0x8cd0d3,
+        removed: 0xcc9393,
+    },
+    ansi: [
+        0x4f4f4f, 0xcc9393, 0x7f9f7f, 0xf0dfaf, 0x8cd0d3, 0xdc8cc3, 0x93e0e3, 0xdcdccc, //
+        0x709080, 0xdca3a3, 0xbfebbf, 0xe0cf9f, 0x94bff3, 0xec93d3, 0x93e0e3, 0xffffef,
+    ],
+};
+
+const SPACEGRAY: Theme = Theme {
+    name: "spacegray",
+    label: "Spacegray",
+    dark: true,
+    ui: Ui {
+        background: 0x2b303b,
+        surface: 0x232830,
+        overlay: 0x4f5b66,
+        text: 0xc0c5ce,
+        subtext: 0xa7adba,
+        muted: 0x65737e,
+        accent: 0x8fa1b3,
+        accent_alt: 0xb48ead,
+        cursor: 0xc0c5ce,
+        current_line: 0x343d46,
+    },
+    syntax: Syntax {
+        keyword: 0xb48ead,
+        function: 0x8fa1b3,
+        type_: 0xebcb8b,
+        string: 0xa3be8c,
+        constant: 0xd08770,
+        comment: 0x65737e,
+        special: 0x96b5b4,
+        operator: 0xc0c5ce,
+        variable: 0xbf616a,
+        punctuation: 0xa7adba,
+    },
+    status: Status {
+        added: 0xa3be8c,
+        modified: 0x8fa1b3,
+        removed: 0xbf616a,
+    },
+    ansi: [
+        0x343d46, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x8fa1b3, 0xb48ead, 0x96b5b4, 0xc0c5ce, //
+        0x65737e, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x8fa1b3, 0xb48ead, 0x96b5b4, 0xeff1f5,
+    ],
+};
+
+const BASE16_EIGHTIES: Theme = Theme {
+    name: "base16-eighties",
+    label: "Base16 Eighties",
+    dark: true,
+    ui: Ui {
+        background: 0x2d2d2d,
+        surface: 0x393939,
+        overlay: 0x515151,
+        text: 0xd3d0c8,
+        subtext: 0xa09f93,
+        muted: 0x747369,
+        accent: 0x6699cc,
+        accent_alt: 0xcc99cc,
+        cursor: 0xd3d0c8,
+        current_line: 0x393939,
+    },
+    syntax: Syntax {
+        keyword: 0xcc99cc,
+        function: 0x6699cc,
+        type_: 0xffcc66,
+        string: 0x99cc99,
+        constant: 0xf99157,
+        comment: 0x747369,
+        special: 0x66cccc,
+        operator: 0xd3d0c8,
+        variable: 0xf2777a,
+        punctuation: 0xa09f93,
+    },
+    status: Status {
+        added: 0x99cc99,
+        modified: 0x6699cc,
+        removed: 0xf2777a,
+    },
+    ansi: [
+        0x2d2d2d, 0xf2777a, 0x99cc99, 0xffcc66, 0x6699cc, 0xcc99cc, 0x66cccc, 0xd3d0c8, //
+        0x747369, 0xf2777a, 0x99cc99, 0xffcc66, 0x6699cc, 0xcc99cc, 0x66cccc, 0xf2f0ec,
+    ],
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,7 +718,8 @@ mod tests {
         assert!(duo.dark);
         assert_eq!(duo.ui.background, 0x070019);
         assert!(!find("ef-duo-light").unwrap().dark);
-        assert_eq!(THEMES.len(), 10 + ef::EF_THEMES.len());
+        assert_eq!(THEMES.len(), OURS.len() + ef::EF_THEMES.len());
+        assert!(find("zenburn").is_some() && find("base16-eighties").is_some());
     }
 
     #[test]
