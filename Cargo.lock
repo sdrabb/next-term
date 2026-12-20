@@ -3352,6 +3352,7 @@ version = "0.2.1"
 dependencies = [
  "cc",
  "log",
+ "regex",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",

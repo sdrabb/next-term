@@ -93,6 +93,8 @@ pub fn color(kind: HighlightKind) -> Rgba {
         HighlightKind::Label | HighlightKind::Link | HighlightKind::Operator => syntax.operator,
         HighlightKind::Punctuation => syntax.punctuation,
         HighlightKind::DiffAdded => theme().status.added,
-        HighlightKind::DiffRemoved => theme().status.removed,
+        HighlightKind::DiffRemoved | HighlightKind::LogError => theme().status.removed,
+        HighlightKind::LogWarning => theme().status.modified,
+        HighlightKind::LogSuccess => theme().status.added,
     })
 }

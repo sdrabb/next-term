@@ -419,6 +419,13 @@ impl EditorView {
             let _ = this.update(cx, |view, cx| {
                 match buffer {
                     Ok(buffer) => {
+                        // No language from the name: a log, by its content?
+                        if view.language.is_none() {
+                            let start: String = (0..buffer.line_count().min(20))
+                                .map(|line| buffer.line(line) + "\n")
+                                .collect();
+                            view.language = nt_syntax::detect_with_text(&view.path, &start);
+                        }
                         let mut editor = Editor::new(buffer);
                         editor.set_keymap(view.keymap);
                         view.editor = Some(editor);

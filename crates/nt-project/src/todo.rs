@@ -9,9 +9,11 @@
 //! **TODO.md**: Markdown task lines, the rest of the file is kept as is:
 //!
 //! ```text
-//! - [ ] flash the new image  due:2026-12-19  #yocto
-//! - [x] answer the review    done:2026-12-16
+//! - [ ] flash the new image #yocto  due:2026-12-19  created:2026-12-16
+//! - [x] answer the review  created:2026-12-10  done:2026-12-16
 //! ```
+//!
+//! `created:` is written when a task is added from the TODO view.
 //!
 //! Dates are typed as `2026-12-20`, `today`, `tomorrow`, a weekday (`fri`,
 //! the next one), or `+3d` / `+2w` / `+1m`; they're stored as
@@ -134,6 +136,15 @@ pub fn countdown(date: Date, today: Date) -> String {
         -1 => "1 day late".into(),
         d if d < 0 => format!("{} days late", -d),
         d => format!("in {d} days"),
+    }
+}
+
+/// "today", "yesterday", "3 days ago": how long ago `date` was.
+pub fn days_ago(date: Date, today: Date) -> String {
+    match (today - date).get_days() {
+        ..=0 => "today".into(),
+        1 => "yesterday".into(),
+        days => age(days as i64 * 86_400),
     }
 }
 
@@ -330,6 +341,8 @@ pub struct Task {
     /// The text without the date fields (tags kept).
     pub text: String,
     pub due: Option<Date>,
+    /// When it was added.
+    pub created: Option<Date>,
     pub done_on: Option<Date>,
     pub tags: Vec<String>,
 }
@@ -352,12 +365,15 @@ pub fn parse_tasks(text: &str, today: Date) -> Vec<Task> {
                 "x" | "X" => true,
                 _ => return None,
             };
-            let mut done_on = None;
+            let (mut done_on, mut created) = (None, None);
             let mut words = Vec::new();
             for word in rest.split_whitespace() {
-                match word.strip_prefix("done:").and_then(|value| parse_date(value, today)) {
-                    Some(date) => done_on = Some(date),
-                    None => words.push(word),
+                if let Some(date) = word.strip_prefix("done:").and_then(|value| parse_date(value, today)) {
+                    done_on = Some(date);
+                } else if let Some(date) = word.strip_prefix("created:").and_then(|value| value.parse().ok()) {
+                    created = Some(date);
+                } else {
+                    words.push(word);
                 }
             }
             let (due, text) = take_due(&words.join(" "), today);
@@ -367,16 +383,19 @@ pub fn parse_tasks(text: &str, today: Date) -> Vec<Task> {
                 .filter(|tag| !tag.is_empty())
                 .map(str::to_string)
                 .collect();
-            Some(Task { line, done, text, due, done_on, tags })
+            Some(Task { line, done, text, due, created, done_on, tags })
         })
         .collect()
 }
 
 /// A task as a `TODO.md` line.
-fn task_line(done: bool, text: &str, due: Option<Date>, done_on: Option<Date>) -> String {
+fn task_line(done: bool, text: &str, due: Option<Date>, created: Option<Date>, done_on: Option<Date>) -> String {
     let mut line = format!("- [{}] {}", if done { "x" } else { " " }, text.trim());
     if let Some(due) = due {
         line.push_str(&format!("  due:{due}"));
+    }
+    if let Some(created) = created {
+        line.push_str(&format!("  created:{created}"));
     }
     if let Some(done_on) = done_on {
         line.push_str(&format!("  done:{done_on}"));
@@ -417,7 +436,7 @@ pub fn add_task(root: &Path, text: &str, today: Date) -> anyhow::Result<()> {
         }
         // After the last task, or at the end.
         let at = parse_tasks(&lines.join("\n"), today).last().map_or(lines.len(), |task| task.line + 1);
-        lines.insert(at, task_line(false, &text, due, None));
+        lines.insert(at, task_line(false, &text, due, Some(today), None));
     })
 }
 
@@ -426,7 +445,7 @@ pub fn toggle_task(root: &Path, line: usize, today: Date) -> anyhow::Result<()> 
     let (_, tasks) = read_tasks(root, today);
     let task = tasks.into_iter().find(|task| task.line == line).ok_or_else(|| anyhow::anyhow!("the task moved: refresh"))?;
     let done = !task.done;
-    let new_line = task_line(done, &task.text, task.due, done.then_some(today));
+    let new_line = task_line(done, &task.text, task.due, task.created, done.then_some(today));
     rewrite(root, |lines| replace_keeping_indent(lines, line, new_line))
 }
 
@@ -435,7 +454,7 @@ pub fn edit_task(root: &Path, line: usize, text: &str, today: Date) -> anyhow::R
     let (_, tasks) = read_tasks(root, today);
     let task = tasks.into_iter().find(|task| task.line == line).ok_or_else(|| anyhow::anyhow!("the task moved: refresh"))?;
     let (due, text) = take_due(text, today);
-    let new_line = task_line(task.done, &text, due, task.done_on);
+    let new_line = task_line(task.done, &text, due, task.created, task.done_on);
     rewrite(root, |lines| replace_keeping_indent(lines, line, new_line))
 }
 
@@ -520,16 +539,21 @@ mod tests {
         add_task(root, "flash the board due:fri #yocto", today).unwrap();
         add_task(root, "answer review", today).unwrap();
         let text = std::fs::read_to_string(tasks_path(root)).unwrap();
-        assert_eq!(text, "# TODO\n\n- [ ] flash the board #yocto  due:2026-12-18\n- [ ] answer review\n");
+        assert_eq!(
+            text,
+            "# TODO\n\n- [ ] flash the board #yocto  due:2026-12-18  created:2026-12-16\n\
+             - [ ] answer review  created:2026-12-16\n"
+        );
         let (_, tasks) = read_tasks(root, today);
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].due, Some(day("2026-12-18")));
         assert_eq!(tasks[0].tags, ["yocto"]);
+        assert_eq!(tasks[0].created, Some(today), "the date it was added");
         assert_eq!(tasks[0].text, "flash the board #yocto");
 
         toggle_task(root, tasks[1].line, today).unwrap();
         let (text, tasks) = read_tasks(root, today);
-        assert!(text.contains("- [x] answer review  done:2026-12-16"), "{text}");
+        assert!(text.contains("- [x] answer review  created:2026-12-16  done:2026-12-16"), "{text}");
         assert!(tasks[1].done);
         toggle_task(root, tasks[1].line, today).unwrap();
         assert!(!read_tasks(root, today).1[1].done);
@@ -538,6 +562,8 @@ mod tests {
         let (_, tasks) = read_tasks(root, today);
         assert_eq!(tasks[0].text, "flash both boards");
         assert_eq!(tasks[0].due, Some(day("2026-12-24")));
+        assert_eq!(tasks[0].created, Some(today), "kept when editing");
+        assert_eq!(days_ago(day("2026-12-13"), today), "3 days ago");
         assert_eq!(editable(&tasks[0]), "flash both boards  due:2026-12-24");
 
         delete_task(root, tasks[0].line).unwrap();

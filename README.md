@@ -10,7 +10,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for goals, architecture and milestones.
 - **M0:** window running your shell.
 - **M1:** Terminator-style splits, tabs, broadcast, selection and copy.
 - **Editing** (most of M3): file tree sidebar and a Vim-style editor with
-  syntax highlighting (including Yocto/BitBake and device trees) and git
+  syntax highlighting (including Yocto/BitBake, device trees and logs) and git
   diff markers.
 
 ## Install a release
@@ -131,14 +131,15 @@ bar shows how many are overdue, in red). Two tabs, Tab switches:
   to share the list), by due date: Overdue, Today, This week, Later, No
   date, Done. `a` adds a task: write `due:fri`, `due:tomorrow`,
   `due:+3d`, `due:2w` or `due:2026-12-20` in it for a date, `#tags` for
-  tags. `x` (or Space, or a click on its box) marks it done (with the
+  tags. Each task records the day it was added (`created:`) and shows
+  "added 3 days ago". `x` (or Space, or a click on its box) marks it done (with the
   date), `e` edits it, `d` deletes it (asks first), Enter opens
   `TODO.md` at that line. It's plain Markdown, so editing it by hand
   works too:
 
   ```text
-  - [ ] flash the new image  due:2026-12-19  #yocto
-  - [x] answer the review    done:2026-12-16
+  - [ ] flash the new image #yocto  due:2026-12-19  created:2026-12-16
+  - [x] answer the review  created:2026-12-10  done:2026-12-16
   ```
 
 - **In the code**: every `TODO`, `FIXME`, `HACK`, `XXX` and `BUG` comment,
@@ -549,6 +550,16 @@ BitBake (`.bb`, `.bbappend`, `.bbclass`, `.inc`, and `.conf` under `conf/`),
 and device trees (`.dts`, `.dtsi`, `.dtso`, Zephyr `.overlay`: nodes,
 labels, properties, `&references`, values and the `#include` / `#define`
 preprocessor lines).
+
+Logs too: `journalctl` output, syslog, `dmesg`, serial console captures,
+BitBake task logs (`log.do_compile`, …) and any `.log` file (also rotated
+ones like `syslog.1`). A file whose lines start with timestamps is
+recognised as a log whatever its name (a `journalctl > boot.txt` dump).
+Times are dimmed, the host and `unit[pid]` coloured, lines with an
+error, `failed` or `FATAL` are red, warnings yellow, debug lines dimmed,
+and systemd's "Started …" / "Reached target …" green; `-- Boot … --`
+separators, quoted strings, `key=` names, numbers, IP addresses and URLs
+stand out.
 
 ## Settings
 

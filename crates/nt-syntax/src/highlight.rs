@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
-use crate::languages::{LANGUAGES, LanguageSpec, by_name};
+use crate::languages::{Grammar, LANGUAGES, LanguageSpec, by_name};
 
 /// Files larger than this are shown without highlighting, to keep editing
 /// responsive (highlighting re-reads the whole file).
@@ -47,6 +47,10 @@ pub enum HighlightKind {
     Link,
     DiffAdded,
     DiffRemoved,
+    /// Log lines: errors, warnings, and good news ("Started ...").
+    LogError,
+    LogWarning,
+    LogSuccess,
 }
 
 /// Capture names we recognise, and the kind each maps to. A capture like
@@ -157,6 +161,9 @@ impl SyntaxSet {
         if source.len() > MAX_HIGHLIGHT_BYTES {
             return Vec::new();
         }
+        if let Grammar::Log = language.grammar {
+            return crate::log::highlight(source);
+        }
         let Some(config) = self.config(language) else {
             return Vec::new();
         };
@@ -209,9 +216,12 @@ impl SyntaxSet {
 
 /// Builds a language's highlighting setup from its grammar and queries.
 fn build_config(language: &LanguageSpec) -> Result<HighlightConfiguration, String> {
+    let Grammar::TreeSitter(grammar) = language.grammar else {
+        return Err("not a tree-sitter language".into());
+    };
     let highlights = language.highlights.join("\n");
     let mut config = HighlightConfiguration::new(
-        language.grammar.into(),
+        grammar.into(),
         language.name,
         &highlights,
         language.injections,
@@ -289,7 +299,8 @@ mod tests {
     #[test]
     fn every_language_builds() {
         let syntax = SyntaxSet::new();
-        for language in LANGUAGES {
+        // (Logs have no tree-sitter grammar.)
+        for language in LANGUAGES.iter().filter(|language| matches!(language.grammar, Grammar::TreeSitter(_))) {
             assert!(
                 syntax.config(language).is_some(),
                 "{} failed to build",

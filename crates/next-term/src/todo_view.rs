@@ -734,6 +734,16 @@ impl TodoView {
                         .when_some(task.done_on.filter(|_| task.done), |row, on| {
                             row.child(div().text_color(chrome::hint_text()).child(format!("done {on}")))
                         })
+                        .when_some(task.created, |row, created| {
+                            row.child(
+                                div()
+                                    .w(px(150.0))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .text_color(chrome::hint_text())
+                                    .child(format!("added {}", todo::days_ago(created, self.today))),
+                            )
+                        })
                         .into_any_element()
                     }
                     Row::Code(i) => {

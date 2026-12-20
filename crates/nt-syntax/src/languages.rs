@@ -19,12 +19,20 @@ pub struct LanguageSpec {
     /// Short name, e.g. "rust". Also used to resolve injections.
     pub name: &'static str,
     /// The grammar.
-    pub(crate) grammar: LanguageFn,
+    pub(crate) grammar: Grammar,
     /// Highlight queries, joined in order (some languages build on others,
     /// e.g. C++ on C).
     pub(crate) highlights: &'static [&'static str],
     /// Injection query: where other languages are embedded.
     pub(crate) injections: &'static str,
+}
+
+/// How a language is parsed.
+pub(crate) enum Grammar {
+    /// A tree-sitter grammar, with the spec's queries.
+    TreeSitter(LanguageFn),
+    /// Logs: line by line, with patterns (see `log.rs`).
+    Log,
 }
 
 impl std::fmt::Debug for LanguageSpec {
@@ -56,13 +64,13 @@ const DEVICETREE_HIGHLIGHTS: &str = include_str!("../queries/devicetree-highligh
 pub static LANGUAGES: &[LanguageSpec] = &[
     LanguageSpec {
         name: "bash",
-        grammar: tree_sitter_bash::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_bash::LANGUAGE),
         highlights: &[tree_sitter_bash::HIGHLIGHT_QUERY],
         injections: "",
     },
     LanguageSpec {
         name: "bitbake",
-        grammar: BITBAKE,
+        grammar: Grammar::TreeSitter(BITBAKE),
         highlights: &[include_str!(
             "../vendor/tree-sitter-bitbake/queries/highlights.scm"
         )],
@@ -70,19 +78,19 @@ pub static LANGUAGES: &[LanguageSpec] = &[
     },
     LanguageSpec {
         name: "c",
-        grammar: tree_sitter_c::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_c::LANGUAGE),
         highlights: &[tree_sitter_c::HIGHLIGHT_QUERY],
         injections: "",
     },
     LanguageSpec {
         name: "cmake",
-        grammar: tree_sitter_cmake::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_cmake::LANGUAGE),
         highlights: &[tree_sitter_cmake::HIGHLIGHTS_QUERY],
         injections: "",
     },
     LanguageSpec {
         name: "cpp",
-        grammar: tree_sitter_cpp::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_cpp::LANGUAGE),
         // C++ rules first, then the C rules it builds on.
         highlights: &[
             tree_sitter_cpp::HIGHLIGHT_QUERY,
@@ -92,38 +100,38 @@ pub static LANGUAGES: &[LanguageSpec] = &[
     },
     LanguageSpec {
         name: "css",
-        grammar: tree_sitter_css::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_css::LANGUAGE),
         highlights: &[tree_sitter_css::HIGHLIGHTS_QUERY],
         injections: "",
     },
     LanguageSpec {
         // Linux / Zephyr / U-Boot device trees: .dts, .dtsi, .overlay.
         name: "devicetree",
-        grammar: tree_sitter_devicetree::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_devicetree::LANGUAGE),
         highlights: &[DEVICETREE_HIGHLIGHTS],
         injections: "",
     },
     LanguageSpec {
         name: "diff",
-        grammar: tree_sitter_diff::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_diff::LANGUAGE),
         highlights: &[DIFF_HIGHLIGHTS],
         injections: "",
     },
     LanguageSpec {
         name: "go",
-        grammar: tree_sitter_go::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_go::LANGUAGE),
         highlights: &[tree_sitter_go::HIGHLIGHTS_QUERY],
         injections: "",
     },
     LanguageSpec {
         name: "html",
-        grammar: tree_sitter_html::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_html::LANGUAGE),
         highlights: &[tree_sitter_html::HIGHLIGHTS_QUERY],
         injections: tree_sitter_html::INJECTIONS_QUERY,
     },
     LanguageSpec {
         name: "javascript",
-        grammar: tree_sitter_javascript::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_javascript::LANGUAGE),
         highlights: &[
             tree_sitter_javascript::HIGHLIGHT_QUERY,
             tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
@@ -132,43 +140,50 @@ pub static LANGUAGES: &[LanguageSpec] = &[
     },
     LanguageSpec {
         name: "json",
-        grammar: tree_sitter_json::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_json::LANGUAGE),
         highlights: &[tree_sitter_json::HIGHLIGHTS_QUERY],
         injections: "",
     },
     LanguageSpec {
+        // journalctl output, syslog, dmesg, BitBake and other logs.
+        name: "log",
+        grammar: Grammar::Log,
+        highlights: &[],
+        injections: "",
+    },
+    LanguageSpec {
         name: "make",
-        grammar: tree_sitter_make::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_make::LANGUAGE),
         highlights: &[tree_sitter_make::HIGHLIGHTS_QUERY],
         injections: "",
     },
     LanguageSpec {
         name: "markdown",
-        grammar: tree_sitter_md::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_md::LANGUAGE),
         highlights: &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
         injections: "",
     },
     LanguageSpec {
         name: "python",
-        grammar: tree_sitter_python::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_python::LANGUAGE),
         highlights: &[tree_sitter_python::HIGHLIGHTS_QUERY],
         injections: "",
     },
     LanguageSpec {
         name: "rust",
-        grammar: tree_sitter_rust::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_rust::LANGUAGE),
         highlights: &[tree_sitter_rust::HIGHLIGHTS_QUERY],
         injections: tree_sitter_rust::INJECTIONS_QUERY,
     },
     LanguageSpec {
         name: "toml",
-        grammar: tree_sitter_toml_ng::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_toml_ng::LANGUAGE),
         highlights: &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
         injections: "",
     },
     LanguageSpec {
         name: "typescript",
-        grammar: tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        grammar: Grammar::TreeSitter(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
         // TypeScript builds on JavaScript.
         highlights: &[
             tree_sitter_typescript::HIGHLIGHTS_QUERY,
@@ -178,7 +193,7 @@ pub static LANGUAGES: &[LanguageSpec] = &[
     },
     LanguageSpec {
         name: "tsx",
-        grammar: tree_sitter_typescript::LANGUAGE_TSX,
+        grammar: Grammar::TreeSitter(tree_sitter_typescript::LANGUAGE_TSX),
         highlights: &[
             tree_sitter_typescript::HIGHLIGHTS_QUERY,
             tree_sitter_javascript::HIGHLIGHT_QUERY,
@@ -188,7 +203,7 @@ pub static LANGUAGES: &[LanguageSpec] = &[
     },
     LanguageSpec {
         name: "yaml",
-        grammar: tree_sitter_yaml::LANGUAGE,
+        grammar: Grammar::TreeSitter(tree_sitter_yaml::LANGUAGE),
         highlights: &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
         injections: "",
     },
@@ -208,6 +223,7 @@ pub fn by_name(name: &str) -> Option<&'static LanguageSpec> {
         "makefile" => "make",
         "bb" => "bitbake",
         "dts" | "dtsi" | "dt" => "devicetree",
+        "journal" | "journalctl" | "syslog" => "log",
         other => return LANGUAGES.iter().find(|language| language.name == other),
     };
     LANGUAGES.iter().find(|language| language.name == canonical)
@@ -223,6 +239,11 @@ pub fn detect(path: &Path) -> Option<&'static LanguageSpec> {
         "CMakeLists.txt" => Some("cmake"),
         "Cargo.lock" => Some("toml"),
         ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile" => Some("bash"),
+        // System logs (/var/log), and BitBake's task logs (log.do_compile).
+        "syslog" | "messages" | "dmesg" | "kern.log" | "auth.log" | "boot.log" => Some("log"),
+        _ if file_name.starts_with("log.do_") || file_name.starts_with("log.task_") => Some("log"),
+        // Rotated logs: app.log.1, syslog.2.
+        _ if is_rotated_log(file_name) => Some("log"),
         _ => None,
     };
     if let Some(name) = by_file_name {
@@ -249,6 +270,7 @@ pub fn detect(path: &Path) -> Option<&'static LanguageSpec> {
         "cmake" => "cmake",
         "mk" => "make",
         "diff" | "patch" => "diff",
+        "log" => "log",
         // Device trees (Linux, U-Boot, Zephyr): sources, includes, Zephyr
         // board overlays, and compiled-then-decompiled `.dts` alike.
         "dts" | "dtsi" | "dtso" | "overlay" => "devicetree",
@@ -260,6 +282,21 @@ pub fn detect(path: &Path) -> Option<&'static LanguageSpec> {
         _ => return None,
     };
     by_name(name)
+}
+
+/// Picks the language from the file's name, else from its start (`text`):
+/// a file whose lines start with times is a log (journalctl output saved
+/// as `.txt`, a serial console capture, ...).
+pub fn detect_with_text(path: &Path, text: &str) -> Option<&'static LanguageSpec> {
+    detect(path).or_else(|| crate::log::looks_like_log(text).then(|| by_name("log")).flatten())
+}
+
+/// `app.log.1`, `syslog.2`: a rotated log (not compressed).
+fn is_rotated_log(file_name: &str) -> bool {
+    let Some((stem, number)) = file_name.rsplit_once('.') else { return false };
+    !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit())
+        && (stem.ends_with(".log") || matches!(stem, "syslog" | "messages" | "dmesg"))
 }
 
 /// True if any folder in `path` is called `conf`, as in Yocto layers and
@@ -290,6 +327,15 @@ mod tests {
         assert_eq!(detected("soc.dtsi"), Some("devicetree"));
         assert_eq!(detected("boards/nrf52840dk.overlay"), Some("devicetree"));
         assert_eq!(detected("notes.txt"), None);
+        assert_eq!(detected("build/tmp/work/x/temp/log.do_compile"), Some("log"));
+        assert_eq!(detected("/var/log/syslog"), Some("log"));
+        assert_eq!(detected("/var/log/syslog.1"), Some("log"));
+        assert_eq!(detected("app.log.3"), Some("log"));
+        assert_eq!(detected("console.log"), Some("log"));
+        assert_eq!(detected("version.1"), None);
+        let journal = "Dec 16 10:23:45 box a: x\nDec 16 10:23:46 box a: y\nDec 16 10:23:47 box b: z\n";
+        assert_eq!(detect_with_text(Path::new("boot.txt"), journal).map(|l| l.name), Some("log"));
+        assert_eq!(detect_with_text(Path::new("notes.txt"), "just\nsome\nnotes\n").map(|l| l.name), None);
     }
 
     #[test]
