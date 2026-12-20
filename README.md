@@ -150,6 +150,97 @@ bar shows how many are overdue, in red). Two tabs, Tab switches:
 In both, `/` filters, `h` hides done tasks, `r` re-reads, `q` or Escape
 leaves.
 
+Typing a task, an edit or a filter works like a normal text field: ←/→,
+Home/End, Ctrl+←/→ by word, Delete, Ctrl+Backspace, Ctrl+A/E/U/W as in
+the shell, Ctrl+V to paste and Ctrl+C to copy (Cmd on macOS).
+
+**Investments view** (optional, off by default: no view and no network
+requests until you add this to `~/.config/next-term/config.toml`):
+
+```toml
+[investments]
+enabled = true
+# refresh_minutes = 15   # during market hours (Mon–Fri 8–18)
+# hide_amounts = true    # start with amounts hidden
+```
+
+Then Alt+5 (Cmd+5), `SPC t i`, or "Invest" in the bar, which shows
+today's change as a percentage (never an amount) and `⚠ N` for price
+alerts. What you hold lives in `~/.config/next-term/portfolio.toml`, outside
+every project, so it can't be committed by accident; only tickers, ISINs and fund names
+are sent to Yahoo Finance, to get prices (no account or key needed):
+
+```toml
+base_currency = "EUR"
+
+[[buy]]
+symbol = "VWCE.DE"     # .DE Xetra, .MI Milan
+date = "2025-03-10"
+quantity = 12
+price = 118.40
+fees = 2.95
+
+[[sell]]               # and [[dividend]] symbol, date, amount
+symbol = "VWCE.DE"
+date = "2026-06-01"
+quantity = 2
+price = 150.10
+
+[[cash]]
+name = "Savings"
+amount = 5000
+
+[[alert]]
+symbol = "VWCE.DE"
+below = 140            # and/or above = 180
+```
+
+The view shows the totals (value, today, gain on holdings, realised gains
+from sells and dividends, invested, cash), the holdings' value over
+1W/1M/3M/6M/1Y (`1`–`5`), how the portfolio is split, and a row per ETF:
+quantity, average cost (fees included), price, day, value, gain, weight
+and its last 30 days. Amounts start hidden as `••••` for screen sharing;
+`H` shows them (percentages always show). `a` adds a buy (`VWCE.DE 12
+118.40 2025-03-10 fees 2.95`; the date defaults to today), `s` a sell,
+`d` a dividend, `e` opens the file, `r` fetches prices, Enter opens the
+ETF on Yahoo Finance. Prices are cached in `~/.cache/next-term`, so the
+view opens offline and says how old they are.
+Each row says where and when its price is from ("XETRA 15:27"). US
+shares (Nasdaq, NYSE) use the pre-market (from 10:00 Italian time) and
+after-hours (until 02:00) prices when newer, as brokers like Trade
+Republic trade them in euros nearly all day; a broker's own euro price can
+still differ a little (its exchange, spread and exchange rate).
+
+**Trade Republic** (or any broker): instead of every buy, a position can
+be written as the broker shows it, with `[[holding]]`:
+
+```toml
+[[holding]]
+isin = "IE00BK5BQT80"     # the ticker is looked up: Xetra first, then Milan
+quantity = 25.5
+average_price = 112.35    # optional: the app's average buy price, for gains
+price = 162.16            # optional: used when there's no live price
+account = "Trade Republic"
+```
+
+`i` in the view imports Trade Republic's **transactions export** (the
+CSV, `transactions_<from>_<to>.csv`): every buy and sell becomes a
+`[[buy]]` / `[[sell]]` with its date, price and fees (keyed by ISIN), so
+gains and the chart are right; interest on cash becomes `[[interest]]`
+(after tax, counted as realised); the cash balance is the sum of the
+file's movements, so export from the account's opening. Names, IBANs and
+card payments aren't copied.
+
+Or `i` with a **net worth statement** (the PDF
+from the app's documents; the newest one in Downloads is proposed): every
+position becomes a `[[holding]]` and the cash a `[[cash]]`, between two
+marker lines in `portfolio.toml`. Importing a newer export (CSV or PDF)
+replaces them, and a statement import keeps the `average_price` (and `symbol`) lines you added. The
+statement has no buy prices, so gains show once you add `average_price`
+from the app. Positions without a market price use the statement's.
+Entries with an `account` are added up by account. It needs `pdftotext`
+(poppler-utils, part of Ubuntu's desktop).
+
 **Open the lines on the website:** select some lines (or just put the
 cursor on one) and choose **Open on the website** in the right-click menu
 (`SPC g o`, or "open the lines on the website" in Ctrl+Shift+P): the

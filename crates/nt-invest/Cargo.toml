@@ -1,0 +1,20 @@
+# Investments: the portfolio file (~/.config/next-term/portfolio.toml),
+# prices from Yahoo Finance (through curl, cached), and gains. No UI code.
+[package]
+name = "nt-invest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+log.workspace = true
+serde.workspace = true
+toml.workspace = true
+serde_json = "1"
+jiff = "0.2"
+regex = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -49,6 +49,39 @@ pub struct Config {
     /// (where Space must type a space), e.g. "ctrl-space". Pressing it twice
     /// sends it to the program. Empty to turn it off.
     pub leader_key: String,
+    /// The Investments view (off unless turned on). See
+    /// [`InvestmentsConfig`].
+    pub investments: InvestmentsConfig,
+}
+
+/// The Investments view: your ETFs' value and gains, from
+/// `~/.config/next-term/portfolio.toml`.
+///
+/// ```toml
+/// [investments]
+/// enabled = true
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InvestmentsConfig {
+    /// Off by default: no view, no network requests.
+    pub enabled: bool,
+    /// How often prices are fetched again, in minutes, while markets are
+    /// open (Monday to Friday, 8:00 to 18:00 local time).
+    pub refresh_minutes: u64,
+    /// Start with amounts hidden (`••••`; percentages stay), for screen
+    /// sharing. `H` in the view shows them.
+    pub hide_amounts: bool,
+}
+
+impl Default for InvestmentsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            refresh_minutes: 15,
+            hide_amounts: true,
+        }
+    }
 }
 
 /// An AI agent CLI that sessions know how to resume.
@@ -115,6 +148,7 @@ impl Default for Config {
             theme: None,
             agents: AgentConfig::defaults(),
             leader_key: "ctrl-space".to_string(),
+            investments: InvestmentsConfig::default(),
         }
     }
 }
@@ -298,6 +332,16 @@ mod tests {
     fn whitespace_rendering_can_be_turned_off() {
         let config = Config::parse("[editor]\nrender_whitespace = false\n").unwrap();
         assert!(!config.editor.render_whitespace);
+    }
+
+    #[test]
+    fn investments_are_off_unless_turned_on() {
+        let config = Config::parse("").unwrap();
+        assert!(!config.investments.enabled);
+        assert!(config.investments.hide_amounts);
+        let config = Config::parse("[investments]\nenabled = true\nrefresh_minutes = 5\n").unwrap();
+        assert!(config.investments.enabled);
+        assert_eq!(config.investments.refresh_minutes, 5);
     }
 
     #[test]

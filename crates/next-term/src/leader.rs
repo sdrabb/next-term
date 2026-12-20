@@ -25,7 +25,7 @@ use crate::actions::{
     FindFolder, FocusDown, FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3,
     FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
-    ProjectTree, Quit, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
+    ProjectTree, Quit, ShowInvestments, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
     ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
@@ -193,6 +193,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("tv", "VS Code / Vim keys", || Box::new(ToggleKeymap)),
     bind("ta", "analyze mode (grep the file)", || Box::new(ToggleAnalyze)),
     bind("tt", "TODO: tasks and code TODOs", || Box::new(ShowTodo)),
+    bind("ti", "investments (if on in the settings)", || Box::new(ShowInvestments)),
     bind("ln", "next tab", || Box::new(NextTab)),
     bind("lp", "previous tab", || Box::new(PreviousTab)),
     bind("lc", "new tab", || Box::new(NewTab)),

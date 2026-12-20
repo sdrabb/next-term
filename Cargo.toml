@@ -23,6 +23,7 @@ nt-session = { path = "crates/nt-session" }
 nt-git = { path = "crates/nt-git" }
 nt-terminal = { path = "crates/nt-terminal" }
 nt-workspace = { path = "crates/nt-workspace" }
+nt-invest = { path = "crates/nt-invest" }
 
 # UI: Zed's GPU UI framework, plus the crate that picks the platform backend
 # (Metal on macOS, Vulkan/Wayland/X11 on Linux).

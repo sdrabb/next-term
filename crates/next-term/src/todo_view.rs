@@ -30,6 +30,8 @@ use gpui::{
 use jiff::civil::Date;
 use nt_project::todo::{self, CodeTodo, Due, Task as TodoTask};
 
+use crate::actions::{Copy, Paste};
+use crate::line_input::{LineInput, LineKey};
 use crate::{chrome, syntax_theme};
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -85,7 +87,7 @@ pub struct TodoView {
     filter: String,
     mine_only: bool,
     hide_done: bool,
-    input: Option<(InputFor, String)>,
+    input: Option<(InputFor, LineInput)>,
     /// A task to delete, waiting for a yes (its line).
     confirm_delete: Option<usize>,
     message: Option<(String, bool)>,
@@ -398,7 +400,8 @@ impl TodoView {
     }
 
     fn submit_input(&mut self, cx: &mut Context<Self>) {
-        let Some((purpose, text)) = self.input.take() else { return };
+        let Some((purpose, input)) = self.input.take() else { return };
+        let text = input.text().to_string();
         match purpose {
             InputFor::Filter => {
                 self.filter = text;
@@ -422,9 +425,50 @@ impl TodoView {
 
     // ----- Keys ----------------------------------------------------------------------
 
+    /// The filter applies as it's typed.
+    fn input_changed(&mut self) {
+        if let Some((InputFor::Filter, input)) = &self.input {
+            self.filter = input.text().to_string();
+            self.rebuild_rows();
+        }
+    }
+
+    /// Ctrl+V (Cmd+V) while typing.
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, input)) = &mut self.input
+            && input.paste(cx)
+        {
+            self.input_changed();
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+C (Cmd+C) while typing: copies what's typed.
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, input)) = &self.input {
+            input.copy(cx);
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        if let Some((purpose, input)) = &mut self.input {
+            match input.key(keystroke) {
+                LineKey::Ignored => return,
+                LineKey::Submit => self.submit_input(cx),
+                LineKey::Cancel => {
+                    if *purpose == InputFor::Filter {
+                        self.filter.clear();
+                        self.rebuild_rows();
+                    }
+                    self.input = None;
+                }
+                LineKey::Changed => self.input_changed(),
+            }
+            cx.stop_propagation();
+            return cx.notify();
+        }
         if modifiers.control || modifiers.platform || modifiers.alt {
             return;
         }
@@ -435,35 +479,6 @@ impl TodoView {
         };
         cx.stop_propagation();
 
-        if let Some((purpose, text)) = &mut self.input {
-            match key {
-                "escape" => {
-                    if *purpose == InputFor::Filter {
-                        self.filter.clear();
-                        self.rebuild_rows();
-                    }
-                    self.input = None;
-                }
-                "enter" => self.submit_input(cx),
-                "backspace" => {
-                    text.pop();
-                }
-                "space" => text.push(' '),
-                _ => {
-                    if let Some(typed) = &keystroke.key_char
-                        && !typed.chars().any(char::is_control)
-                    {
-                        text.push_str(typed);
-                    }
-                }
-            }
-            // The filter applies as it's typed.
-            if let Some((InputFor::Filter, text)) = &self.input {
-                self.filter = text.clone();
-                self.rebuild_rows();
-            }
-            return cx.notify();
-        }
         if let Some(line) = self.confirm_delete.take() {
             if matches!(key, "y" | "enter") {
                 self.change_tasks(cx, |root, _| todo::delete_task(root, line));
@@ -489,11 +504,11 @@ impl TodoView {
                 if self.tab != TabKind::Tasks {
                     self.switch_tab(TabKind::Tasks, cx);
                 }
-                self.input = Some((InputFor::Add, String::new()));
+                self.input = Some((InputFor::Add, LineInput::default()));
             }
             "e" => {
                 if let Some(task) = self.selected_task() {
-                    self.input = Some((InputFor::Edit(task.line), todo::editable(task)));
+                    self.input = Some((InputFor::Edit(task.line), LineInput::new(todo::editable(task))));
                 }
             }
             "x" | "space" => self.toggle_task(cx),
@@ -502,7 +517,7 @@ impl TodoView {
                     self.confirm_delete = Some(task.line);
                 }
             }
-            "/" => self.input = Some((InputFor::Filter, self.filter.clone())),
+            "/" => self.input = Some((InputFor::Filter, LineInput::new(self.filter.clone()))),
             "m" => {
                 self.mine_only = !self.mine_only;
                 self.rebuild_rows();
@@ -610,7 +625,7 @@ impl TodoView {
                         .text_color(chrome::text_on_accent())
                         .on_click(cx.listener(|this, _, window, cx| {
                             window.focus(&this.focus_handle, cx);
-                            this.input = Some((InputFor::Add, String::new()));
+                            this.input = Some((InputFor::Add, LineInput::default()));
                             cx.notify();
                         })),
                 )
@@ -626,14 +641,15 @@ impl TodoView {
 
     /// The input line, the delete question, the last message, or the keys.
     fn render_status(&self) -> AnyElement {
-        let (text, color) = if let Some((purpose, text)) = &self.input {
+        if let Some((purpose, input)) = &self.input {
             let label = match purpose {
-                InputFor::Add => "New task (due:fri, due:+3d, due:2026-12-20, #tag)",
-                InputFor::Edit(_) => "Edit task",
-                InputFor::Filter => "Filter",
+                InputFor::Add => "New task (due:fri, due:+3d, due:2026-12-20, #tag):",
+                InputFor::Edit(_) => "Edit task:",
+                InputFor::Filter => "Filter:",
             };
-            (format!("{label}: {text}▏   Enter / Esc"), chrome::view_active())
-        } else if let Some(line) = self.confirm_delete {
+            return input_line(label, input);
+        }
+        let (text, color) = if let Some(line) = self.confirm_delete {
             let text = self.tasks.iter().find(|task| task.line == line).map_or("", |task| task.text.as_str());
             (format!("Delete \"{text}\"?  y / Enter: yes"), chrome::error_text())
         } else if let Some((text, is_error)) = &self.message {
@@ -794,9 +810,11 @@ impl Render for TodoView {
             None
         };
         div()
-            .key_context(if self.input.is_some() { "TodoInput" } else { "TodoList" })
+            .key_context(crate::line_input::key_context(if self.input.is_some() { Some("TodoInput") } else { None }, "TodoList"))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::copy))
             .flex()
             .flex_col()
             .size_full()
@@ -811,6 +829,23 @@ impl Render for TodoView {
                     .flex_1(),
             )
     }
+}
+
+/// The status line while typing: the label, the input, the keys.
+fn input_line(label: &str, input: &LineInput) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .border_b_1()
+        .border_color(chrome::divider())
+        .child(div().flex_shrink_0().text_color(chrome::view_active()).child(label.to_string()))
+        .child(div().flex_1().min_w_0().overflow_hidden().child(input.render(syntax_theme::text())))
+        .child(div().flex_shrink_0().text_color(chrome::hint_text()).child("Enter / Esc · Ctrl+V paste"))
+        .into_any_element()
 }
 
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {

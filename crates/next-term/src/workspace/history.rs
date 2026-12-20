@@ -62,6 +62,7 @@ impl Workspace {
                 .update(cx, |changes, cx| changes.set_visible(false, cx));
         }
         self.leave_todo(cx);
+        self.leave_investments();
         let root = match file.as_ref().and_then(|file| file.parent()) {
             Some(folder) => nt_project::project_root_of(folder),
             None => self.working_repository(cx),

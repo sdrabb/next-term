@@ -3243,6 +3243,7 @@ dependencies = [
  "nt-config",
  "nt-editor",
  "nt-git",
+ "nt-invest",
  "nt-project",
  "nt-session",
  "nt-syntax",
@@ -3318,6 +3319,21 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "tempfile",
+]
+
+[[package]]
+name = "nt-invest"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "jiff 0.2.46",
+ "log",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]

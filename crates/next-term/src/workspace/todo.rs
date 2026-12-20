@@ -24,7 +24,7 @@ impl Workspace {
     /// Shows the TODO view, for the repository you're working in (or the
     /// project folder).
     pub(super) fn show_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.showing_changes || self.showing_history {
+        if self.in_full_view() {
             self.hide_changes(window, cx);
         }
         let root = self.working_repository(cx);

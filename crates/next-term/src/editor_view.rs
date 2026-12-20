@@ -1703,7 +1703,7 @@ impl EditorView {
 }
 
 /// Opens `url` in the default browser.
-fn open_in_browser(url: &str) {
+pub(crate) fn open_in_browser(url: &str) {
     let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     match std::process::Command::new(program)
         .arg(url)

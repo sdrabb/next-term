@@ -35,6 +35,7 @@ impl Workspace {
     pub(super) fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_history(cx);
         self.leave_todo(cx);
+        self.leave_investments();
         self.showing_changes = true;
         let candidates = self.repository_candidates(cx);
         let root = self.working_repository(cx);
@@ -105,6 +106,7 @@ impl Workspace {
         }
         self.leave_history(cx);
         self.leave_todo(cx);
+        self.leave_investments();
         if self.showing_changes {
             self.showing_changes = false;
             self.changes

@@ -45,6 +45,8 @@ mod sysmon;
 mod system_monitor;
 mod terminal_paint;
 mod terminal_view;
+mod line_input;
+mod invest_view;
 mod todo_view;
 mod text_area;
 mod theme;

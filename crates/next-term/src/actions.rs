@@ -94,6 +94,7 @@ actions!(
         ShowHistory,  // the History view: commits, like gitk (F10, SPC g l)
         FileHistory,  // the History view of the focused file (SPC g f)
         ShowTodo,     // the TODO view: tasks and code TODOs (F12, SPC t t)
+        ShowInvestments, // the Investments view, if on (Alt+5, SPC t i)
         OpenMenu,     // the "Open" menu of the bar (Ctrl+Alt+O)
         OpenFile,     // open any file with the system's file chooser (SPC f o)
         OpenFolder,   // open any folder as the project (SPC p o)
@@ -228,6 +229,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-v", Paste, text_area),
         KeyBinding::new("ctrl-v", Paste, text_area),
         KeyBinding::new("ctrl-shift-c", Copy, text_area),
+        KeyBinding::new("ctrl-c", Copy, text_area),
         // File tree navigation (Vim keys and arrows).
         KeyBinding::new("j", SelectNext, file_tree),
         KeyBinding::new("down", SelectNext, file_tree),
@@ -261,6 +263,7 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("alt-2", ShowCode, workspace),
             KeyBinding::new("alt-3", ShowChanges, workspace),
             KeyBinding::new("alt-4", ShowTodo, workspace),
+            KeyBinding::new("alt-5", ShowInvestments, workspace),
         ]);
     }
 
@@ -281,6 +284,7 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("cmd-2", ShowCode, workspace),
             KeyBinding::new("cmd-3", ShowChanges, workspace),
             KeyBinding::new("cmd-4", ShowTodo, workspace),
+            KeyBinding::new("cmd-5", ShowInvestments, workspace),
             KeyBinding::new("cmd-o", OpenMenu, workspace),
             KeyBinding::new("cmd-v", Paste, text_area),
             KeyBinding::new("cmd-c", Copy, text_area),
@@ -339,6 +343,10 @@ fn bind_vscode_keys(cx: &mut App) {
         KeyBinding::new(primary!("shift-g"), ShowChanges, vscode),
         // These keys are the editor's in VS Code (move or copy lines,
         // select by word): switch off the window's pane focus / resize.
+        // In one-line inputs (TODO, Investments) and the commit box,
+        // Alt+←/→ move by word, not between panes.
+        KeyBinding::new("alt-left", NoAction {}, Some("TextArea")),
+        KeyBinding::new("alt-right", NoAction {}, Some("TextArea")),
         KeyBinding::new("alt-up", NoAction {}, vscode),
         KeyBinding::new("alt-down", NoAction {}, vscode),
         KeyBinding::new("alt-left", NoAction {}, vscode),

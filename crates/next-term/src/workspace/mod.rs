@@ -47,6 +47,7 @@ mod changes;
 mod history;
 mod menus;
 mod todo;
+mod invest;
 mod project;
 mod session;
 
@@ -75,11 +76,12 @@ use crate::actions::{
     NextTab, OpenSettings, PreviousTab, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
     RevealInTree, SearchBuffer, SearchProject, ShowCode, ShowInCode, ShowTerminals,
     SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen,
-    ToggleKeymap, ToggleMaximize, OpenMenu,
+    ToggleKeymap, ToggleMaximize, OpenMenu, ShowInvestments,
 };
 use crate::changes::ChangesView;
 use crate::history::HistoryView;
 use crate::todo_view::TodoView;
+use crate::invest_view::InvestView;
 use crate::chrome;
 use crate::context_menu::ContextMenu;
 use crate::editor_view::{EditorView, EditorViewEvent};
@@ -225,6 +227,10 @@ pub struct Workspace {
     todo: Entity<TodoView>,
     showing_todo: bool,
     _todo_subscription: Subscription,
+    /// The Investments view, if turned on in the settings.
+    invest: Option<Entity<InvestView>>,
+    showing_invest: bool,
+    _invest_subscription: Option<Subscription>,
     _history_subscription: Subscription,
 }
 
@@ -249,6 +255,12 @@ impl Workspace {
         let history_subscription = cx.subscribe_in(&history, window, Self::on_history_event);
         let todo = cx.new(|cx| TodoView::new(&nt_project::project_root_of(&project_root), cx));
         let todo_subscription = cx.subscribe_in(&todo, window, Self::on_todo_event);
+        let invest = config
+            .investments
+            .enabled
+            .then(|| cx.new(|cx| InvestView::new(&config.investments, cx)));
+        let invest_subscription =
+            invest.as_ref().map(|invest| cx.subscribe_in(invest, window, Self::on_invest_event));
 
         // Sees every keystroke before key bindings do, for the leader.
         let this = cx.entity().downgrade();
@@ -296,6 +308,9 @@ impl Workspace {
             todo,
             showing_todo: false,
             _todo_subscription: todo_subscription,
+            invest,
+            showing_invest: false,
+            _invest_subscription: invest_subscription,
             _history_subscription: history_subscription,
             keymap: Keymap::parse(&config.editor.keymap).unwrap_or(Keymap::VsCode),
             recent: nt_session::Recent::path()
@@ -696,7 +711,7 @@ impl Workspace {
     /// Whether a view filling the window is shown (Changes, History, TODO)
     /// instead of the Terminals or Code view.
     fn in_full_view(&self) -> bool {
-        self.showing_changes || self.showing_history || self.showing_todo
+        self.showing_changes || self.showing_history || self.showing_todo || self.showing_invest
     }
 
     /// Gives keyboard focus to the shown view's focused pane, and updates
@@ -713,6 +728,12 @@ impl Workspace {
         }
         if self.showing_todo {
             window.focus(&self.todo.focus_handle(cx), cx);
+            return cx.notify();
+        }
+        if self.showing_invest
+            && let Some(invest) = &self.invest
+        {
+            window.focus(&invest.focus_handle(cx), cx);
             return cx.notify();
         }
         if let Some(id) = self.views.focused_pane() {
@@ -1546,6 +1567,49 @@ impl Workspace {
                     }
                 })),
         );
+        // The Investments view, if on: today's change (a percentage only,
+        // never an amount) and price alerts.
+        if let Some(invest) = &self.invest {
+            let (day_change, alerts) = invest.read(cx).bar_status();
+            bar = bar.child(
+                div()
+                    .id("invest-view")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .when(self.showing_invest, |pill| {
+                        pill.bg(chrome::view_active())
+                            .text_color(chrome::text_on_accent())
+                    })
+                    .child("Invest")
+                    .when_some(day_change, |pill, change| {
+                        let color = if change >= 0.0 {
+                            crate::syntax_theme::added()
+                        } else {
+                            crate::syntax_theme::removed()
+                        };
+                        pill.child(
+                            div()
+                                .when(!self.showing_invest, |text| text.text_color(color))
+                                .child(nt_invest::format_percent(change)),
+                        )
+                    })
+                    .when(alerts > 0, |pill| {
+                        pill.child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(crate::syntax_theme::modified())
+                                .text_color(chrome::text_on_accent())
+                                .child(format!("⚠ {alerts}")),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_investments(&ShowInvestments, window, cx);
+                    })),
+            );
+        }
 
         if self.views.active_kind() == ViewKind::Code
             && !self.in_full_view()
@@ -1671,6 +1735,8 @@ impl Workspace {
                             format!("F10 or q → {}", self.views.active_kind().label())
                         } else if self.showing_todo {
                             format!("F12 or q → {}", self.views.active_kind().label())
+                        } else if self.showing_invest {
+                            format!("q → {}", self.views.active_kind().label())
                         } else {
                             format!(
                                 "Ctrl+Shift+Space → {}",
@@ -2033,6 +2099,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::toggle_history))
             .on_action(cx.listener(Self::toggle_todo))
+            .on_action(cx.listener(Self::toggle_investments))
             .on_action(cx.listener(Self::file_history))
             .on_action(cx.listener(Self::reveal_in_tree_action))
             .on_action(cx.listener(Self::switch_project))
@@ -2077,6 +2144,12 @@ impl Render for Workspace {
         }
         if self.showing_todo {
             body = body.child(div().size_full().child(self.todo.clone()));
+            return self.render_overlays(root.relative().child(body), cx);
+        }
+        if self.showing_invest
+            && let Some(invest) = &self.invest
+        {
+            body = body.child(div().size_full().child(invest.clone()));
             return self.render_overlays(root.relative().child(body), cx);
         }
         let tabs = self.views.active_tabs();
