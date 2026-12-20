@@ -6,13 +6,14 @@
 //! broadcast) by updating that layout and re-rendering.
 //!
 //! On the left is the project's file tree (toggled with Ctrl+Shift+B).
-//! Opening a file shows it in a viewer pane beside the focused pane, reusing
-//! the tab's existing viewer if it has one.
+//! Opening a file shows it in an editor pane beside the focused pane. The
+//! tab's existing editor is reused if it has no unsaved changes, and a file
+//! that's already open is simply focused.
 //!
 //! Who does what:
 //! - `nt_workspace` decides *where* panes go (pure logic, unit-tested);
 //! - this file maps pane ids to views and draws the result;
-//! - each pane view (`TerminalView`, `FileView`) handles its own keys,
+//! - each pane view (`TerminalView`, `EditorView`) handles its own keys,
 //!   mouse and drawing.
 //!
 //! Like Terminator, each pane has a small title bar: highlighted when the
@@ -20,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
@@ -27,6 +29,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use nt_config::Config;
+use nt_syntax::SyntaxSet;
 use nt_workspace::{Axis, Direction, Node, PaneId, Tabs};
 
 use crate::actions::{
@@ -35,8 +38,8 @@ use crate::actions::{
     ResizeUp, SplitHorizontally, SplitVertically, ToggleFileTree, ToggleFullScreen, ToggleMaximize,
 };
 use crate::chrome;
+use crate::editor_view::{EditorView, EditorViewEvent};
 use crate::file_tree_view::{FileTreeEvent, FileTreeView};
-use crate::file_view::{FileView, FileViewEvent};
 use crate::font::FontSettings;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 
@@ -50,7 +53,7 @@ const SIDEBAR_WIDTH: f32 = 260.0;
 #[derive(Clone)]
 enum PaneView {
     Terminal(Entity<TerminalView>),
-    File(Entity<FileView>),
+    Editor(Entity<EditorView>),
 }
 
 impl PaneView {
@@ -58,7 +61,7 @@ impl PaneView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self {
             PaneView::Terminal(view) => view.focus_handle(cx),
-            PaneView::File(view) => view.focus_handle(cx),
+            PaneView::Editor(view) => view.focus_handle(cx),
         }
     }
 
@@ -66,7 +69,7 @@ impl PaneView {
     fn title(&self, cx: &App) -> String {
         match self {
             PaneView::Terminal(view) => view.read(cx).title().unwrap_or(DEFAULT_TITLE).to_string(),
-            PaneView::File(view) => view.read(cx).title().to_string(),
+            PaneView::Editor(view) => view.read(cx).title(),
         }
     }
 
@@ -74,7 +77,7 @@ impl PaneView {
     fn element(&self) -> AnyElement {
         match self {
             PaneView::Terminal(view) => view.clone().into_any_element(),
-            PaneView::File(view) => view.clone().into_any_element(),
+            PaneView::Editor(view) => view.clone().into_any_element(),
         }
     }
 }
@@ -109,6 +112,9 @@ pub struct Workspace {
     error: Option<String>,
     /// Keeps our subscription to the file tree's events alive.
     _file_tree_subscription: Subscription,
+    /// Syntax highlighting setup, shared by all editors (built lazily per
+    /// language, so sharing avoids rebuilding it for every file).
+    syntax: Arc<SyntaxSet>,
 }
 
 impl Workspace {
@@ -132,6 +138,7 @@ impl Workspace {
             broadcasting: false,
             file_tree,
             file_tree_visible: true,
+            syntax: Arc::new(SyntaxSet::new()),
             error: None,
             _file_tree_subscription: file_tree_subscription,
         };
@@ -180,8 +187,8 @@ impl Workspace {
         Some(id)
     }
 
-    /// Creates a viewer for `path` and registers it.
-    fn spawn_file_view(
+    /// Creates an editor for `path` and registers it.
+    fn spawn_editor(
         &mut self,
         path: PathBuf,
         window: &mut Window,
@@ -189,21 +196,25 @@ impl Workspace {
     ) -> PaneId {
         let title = self.display_path(&path);
         let font = FontSettings::from_config(&self.config);
-        let view = cx.new(|cx| FileView::new(path, title, font, cx));
+        let syntax = self.syntax.clone();
+        let view = cx.new(|cx| EditorView::new(path, title, font, syntax, cx));
         let id = self.allocate_pane_id();
 
         let subscription =
             cx.subscribe_in(
                 &view,
                 window,
-                move |this, _, event, _window, cx| match event {
-                    FileViewEvent::Focused => this.on_pane_clicked(id, cx),
+                move |this, _, event, window, cx| match event {
+                    EditorViewEvent::Focused => this.on_pane_clicked(id, cx),
+                    EditorViewEvent::TitleChanged => cx.notify(),
+                    EditorViewEvent::Close => this.close_pane(id, window, cx),
+                    EditorViewEvent::ToggleFileTree => this.toggle_file_tree_visibility(window, cx),
                 },
             );
         self.panes.insert(
             id,
             Pane {
-                view: PaneView::File(view),
+                view: PaneView::Editor(view),
                 _subscription: subscription,
             },
         );
@@ -267,35 +278,57 @@ impl Workspace {
         }
     }
 
-    /// Shows `path` in the active tab: in its file viewer if it has one,
-    /// otherwise in a new viewer to the right of the focused pane.
+    /// Shows `path` in the active tab:
+    /// - if an editor in the tab already shows it, focus that editor;
+    /// - else, if the tab has an editor without unsaved changes, replace
+    ///   its file;
+    /// - else, open a new editor to the right of the focused pane.
     fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tabs) = &self.tabs else { return };
-        let existing_viewer = tabs.active().tree.panes().into_iter().find_map(|id| {
-            match self.panes.get(&id).map(|pane| &pane.view) {
-                Some(PaneView::File(view)) => Some((id, view.clone())),
+        let editors: Vec<(PaneId, Entity<EditorView>)> = tabs
+            .active()
+            .tree
+            .panes()
+            .into_iter()
+            .filter_map(|id| match self.panes.get(&id).map(|pane| &pane.view) {
+                Some(PaneView::Editor(view)) => Some((id, view.clone())),
                 _ => None,
-            }
-        });
+            })
+            .collect();
 
-        let viewer_id = match existing_viewer {
-            Some((id, view)) => {
-                let title = self.display_path(&path);
-                view.update(cx, |view, cx| view.open(path, title, cx));
+        let already_open = editors
+            .iter()
+            .find(|(_, view)| view.read(cx).path() == path);
+        let reusable = editors
+            .iter()
+            .find(|(_, view)| !view.read(cx).is_modified());
+
+        let target = match (already_open, reusable) {
+            (Some((id, _)), _) => *id,
+            (None, Some((old_id, _))) => {
+                // Replace the unmodified editor with a new one for `path`.
+                let old_id = *old_id;
+                let new_id = self.spawn_editor(path, window, cx);
                 if let Some(tabs) = &mut self.tabs {
-                    tabs.active_mut().focus(id);
+                    let tab = tabs.active_mut();
+                    tab.focus(old_id);
+                    tab.split_focused(Axis::Horizontal, new_id);
+                    tab.remove(old_id);
                 }
-                id
+                self.panes.remove(&old_id);
+                new_id
             }
-            None => {
-                let id = self.spawn_file_view(path, window, cx);
+            (None, None) => {
+                let id = self.spawn_editor(path, window, cx);
                 if let Some(tabs) = &mut self.tabs {
                     tabs.active_mut().split_focused(Axis::Horizontal, id);
                 }
                 id
             }
         };
-        log::debug!("showing file in pane {viewer_id:?}");
+        if let Some(tabs) = &mut self.tabs {
+            tabs.active_mut().focus(target);
+        }
         self.focus_active_pane(window, cx);
     }
 
@@ -306,7 +339,7 @@ impl Workspace {
             .filter(|(pane_id, _)| **pane_id != id)
             .filter_map(|(_, pane)| match &pane.view {
                 PaneView::Terminal(view) => Some(view.clone()),
-                PaneView::File(_) => None,
+                PaneView::Editor(_) => None,
             })
             .collect()
     }
@@ -377,10 +410,16 @@ impl Workspace {
     }
 
     fn close_focused_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tabs) = &self.tabs {
-            let focused = tabs.active().focused();
-            self.close_pane(focused, window, cx);
+        let Some(tabs) = &self.tabs else { return };
+        let focused = tabs.active().focused();
+        // An editor with unsaved changes asks for confirmation first.
+        if let Some(PaneView::Editor(view)) = self.panes.get(&focused).map(|pane| &pane.view) {
+            let view = view.clone();
+            if !view.update(cx, |view, cx| view.request_close(cx)) {
+                return;
+            }
         }
+        self.close_pane(focused, window, cx);
     }
 
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -503,6 +542,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_file_tree_visibility(window, cx);
+    }
+
+    /// See [`Self::toggle_file_tree`]; also used by the editor's `SPC f t`.
+    fn toggle_file_tree_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tree_focus = self.file_tree.focus_handle(cx);
         if self.file_tree_visible && tree_focus.is_focused(window) {
             self.file_tree_visible = false;

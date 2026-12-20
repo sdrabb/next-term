@@ -9,8 +9,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for goals, architecture and milestones.
 
 - **M0:** window running your shell.
 - **M1:** Terminator-style splits, tabs, broadcast, selection and copy.
-- **Browsing source** (first part of M3): file tree sidebar and a read-only
-  file viewer.
+- **Editing** (most of M3): file tree sidebar and a Vim-style editor with
+  syntax highlighting (including Yocto/BitBake) and git diff markers.
 
 ## Build and run
 
@@ -47,8 +47,29 @@ Terminator's defaults, on macOS and Linux alike.
 `j`/`k` or arrows move, `l`/`h` expand/collapse, Enter opens, Escape returns
 to the panes.
 
-**File viewer:** `j`/`k` lines, Ctrl+D/Ctrl+U half page, Ctrl+F/Ctrl+B page,
-`gg`/`G` top/bottom.
+**Editor** (opens when you pick a file in the tree). Vim keys, starting in
+Normal mode:
+
+| | Keys |
+|---|---|
+| Move | `h j k l` / arrows, `w b e`, `0 ^ $`, `gg G`, Ctrl+D/U, Ctrl+F/B, counts (`5j`) |
+| Insert | `i a I A o O`, Esc back to Normal |
+| Edit | `x`, `dd`, `dw`, `d$`, `cw`, `cc`, `yy`, `p P`, `J`, `r<char>`, `D C Y` |
+| Visual | `v` / `V`, then `d y c` |
+| Undo / redo | `u` / Ctrl+R |
+| Search | `/text` Enter, then `n N` |
+| Commands | `:w`, `:q`, `:q!`, `:wq`, `:x`, `:<line>` |
+| Save | Ctrl+S (Cmd+S on macOS), `SPC f s` |
+| Diff against the last commit | Ctrl+Shift+D or `SPC g d` (Esc closes) |
+| Other leader keys | `SPC f t` file tree, `SPC w d` close pane |
+
+The gutter marks lines changed since the last git commit: green for added,
+blue for modified, red where lines were deleted. Closing an editor with
+unsaved changes warns first; close again to discard them.
+
+Highlighted languages: Rust, C, C++, Python, Go, JavaScript, TypeScript/TSX,
+Bash, JSON, TOML, YAML, Markdown, HTML, CSS, Make, CMake, diff/patch, and
+BitBake (`.bb`, `.bbappend`, `.bbclass`, `.inc`, and `.conf` under `conf/`).
 
 ## Settings
 
@@ -73,5 +94,7 @@ option_as_meta = false    # true: Option/Alt sends ESC+key
 | `crates/next-term` | The app: window, views, input wiring |
 | `crates/nt-terminal` | Runs a program in a PTY, keeps its screen; no UI code |
 | `crates/nt-workspace` | Split and tab layout logic; no UI code |
-| `crates/nt-project` | File tree and file reading; no UI code |
+| `crates/nt-project` | File tree; no UI code |
+| `crates/nt-editor` | Text buffer, Vim editing, git diff; no UI code |
+| `crates/nt-syntax` | Language detection and tree-sitter highlighting; no UI code |
 | `crates/nt-config` | Loads settings |

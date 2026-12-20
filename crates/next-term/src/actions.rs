@@ -9,8 +9,10 @@
 //! - `None`: everywhere;
 //! - `"Workspace"`: anywhere in a window (handled by `Workspace`);
 //! - `"Terminal"`: only while a terminal pane is focused;
-//! - `"FileTree"` / `"FileView"`: while the sidebar / a file viewer is
-//!   focused. Plain letters (j, k, ...) are safe there, unlike in a terminal.
+//! - `"FileTree"`: while the sidebar is focused. Plain letters (j, k, ...)
+//!   are safe there, unlike in a terminal;
+//! - `"Editor"`: while an editor is focused. Its Vim keys are handled by
+//!   the editor itself; only app-style shortcuts (save, copy, ...) are here.
 //!
 //! The shortcuts follow Terminator's defaults on both macOS and Linux, so
 //! muscle memory carries over. Ctrl+Shift+<letter> combinations are safe
@@ -62,20 +64,9 @@ actions!(
     ]
 );
 
-// Commands in the file viewer.
-actions!(
-    file_view,
-    [
-        LineDown,
-        LineUp,
-        HalfPageDown,
-        HalfPageUp,
-        PageDown,
-        PageUp,
-        GoToTop,
-        GoToBottom
-    ]
-);
+// Commands in the editor. (Most editing is Vim keys, handled by the
+// editor itself; these are the shortcuts that also work outside Vim.)
+actions!(editor, [Save, ToggleDiff]);
 
 // Commands handled by the focused terminal pane.
 actions!(
@@ -98,7 +89,7 @@ pub fn register(cx: &mut App) {
     let workspace = Some("Workspace");
     let terminal = Some("Terminal");
     let file_tree = Some("FileTree");
-    let file_view = Some("FileView");
+    let editor = Some("Editor");
 
     cx.bind_keys([
         // Quit and full screen.
@@ -151,21 +142,11 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("h", Collapse, file_tree),
         KeyBinding::new("left", Collapse, file_tree),
         KeyBinding::new("escape", Dismiss, file_tree),
-        // File viewer navigation (Vim keys and the usual keys).
-        KeyBinding::new("j", LineDown, file_view),
-        KeyBinding::new("down", LineDown, file_view),
-        KeyBinding::new("k", LineUp, file_view),
-        KeyBinding::new("up", LineUp, file_view),
-        KeyBinding::new("ctrl-d", HalfPageDown, file_view),
-        KeyBinding::new("ctrl-u", HalfPageUp, file_view),
-        KeyBinding::new("ctrl-f", PageDown, file_view),
-        KeyBinding::new("pagedown", PageDown, file_view),
-        KeyBinding::new("ctrl-b", PageUp, file_view),
-        KeyBinding::new("pageup", PageUp, file_view),
-        KeyBinding::new("g g", GoToTop, file_view),
-        KeyBinding::new("home", GoToTop, file_view),
-        KeyBinding::new("shift-g", GoToBottom, file_view),
-        KeyBinding::new("end", GoToBottom, file_view),
+        // Editor: save, diff against git, and the clipboard.
+        KeyBinding::new("ctrl-s", Save, editor),
+        KeyBinding::new("ctrl-shift-d", ToggleDiff, editor),
+        KeyBinding::new("ctrl-shift-c", Copy, editor),
+        KeyBinding::new("ctrl-shift-v", Paste, editor),
     ]);
 
     // The usual macOS shortcuts, alongside Terminator's.
@@ -179,6 +160,9 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("cmd-0", ResetFontSize, terminal),
             KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, workspace),
             KeyBinding::new("cmd-b", ToggleFileTree, workspace),
+            KeyBinding::new("cmd-s", Save, editor),
+            KeyBinding::new("cmd-c", Copy, editor),
+            KeyBinding::new("cmd-v", Paste, editor),
         ]);
     }
 }

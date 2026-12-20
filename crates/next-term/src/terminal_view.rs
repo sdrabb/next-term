@@ -38,8 +38,8 @@ use nt_terminal::{
 use crate::actions::{
     Copy, DecreaseFontSize, IncreaseFontSize, Paste, ResetFontSize, ScrollPageDown, ScrollPageUp,
 };
-use crate::font::FontSettings;
-use crate::terminal_paint::{self, CellMetrics};
+use crate::font::{CellMetrics, FontSettings};
+use crate::terminal_paint;
 
 /// Smallest font size the zoom shortcuts go down to.
 const MIN_FONT_SIZE: f32 = 6.0;

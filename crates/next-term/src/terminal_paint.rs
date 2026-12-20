@@ -14,12 +14,12 @@
 //! advance of exactly one cell width per character.
 
 use gpui::{
-    App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, Size, StrikethroughStyle,
-    TextAlign, TextRun, UnderlineStyle, Window, fill, font, outline, point, px, rgb, size,
+    App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, StrikethroughStyle, TextAlign,
+    TextRun, UnderlineStyle, Window, fill, font, outline, point, px, rgb, size,
 };
-use nt_terminal::{CellSnapshot, CellStyle, CursorShape, Rgb, Snapshot, TerminalSize};
+use nt_terminal::{CellSnapshot, CellStyle, CursorShape, Rgb, Snapshot};
 
-use crate::font::FontSettings;
+use crate::font::{CellMetrics, FontSettings};
 
 /// Thickness of the bar and underline cursors and of text decorations.
 const LINE_THICKNESS: Pixels = px(2.0);
@@ -34,43 +34,6 @@ fn font_for(font_settings: &FontSettings, style: CellStyle) -> Font {
         result.style = FontStyle::Italic;
     }
     result
-}
-
-/// The size of one character cell in pixels.
-#[derive(Debug, Clone, Copy)]
-pub struct CellMetrics {
-    pub width: Pixels,
-    pub height: Pixels,
-}
-
-impl CellMetrics {
-    /// Measures the cell size for a font: as wide as the font's characters
-    /// (monospace fonts have one width for all), as tall as a row.
-    pub fn measure(font_settings: &FontSettings, window: &Window) -> Self {
-        let text_system = window.text_system();
-        let font_id = text_system.resolve_font(&font(font_settings.family.clone()));
-        let width = text_system
-            .advance(font_id, font_settings.size, 'm')
-            .map(|advance| advance.width)
-            // Typical monospace proportions, if the font can't be measured.
-            .unwrap_or(font_settings.size * 0.6);
-        Self {
-            width,
-            height: font_settings.size * font_settings.line_height,
-        }
-    }
-
-    /// How many whole cells fit in an area of the given size.
-    pub fn grid_size(&self, area: Size<Pixels>) -> TerminalSize {
-        let columns = (f32::from(area.width) / f32::from(self.width)).floor();
-        let rows = (f32::from(area.height) / f32::from(self.height)).floor();
-        TerminalSize {
-            columns: columns.clamp(1.0, u16::MAX as f32) as u16,
-            rows: rows.clamp(1.0, u16::MAX as f32) as u16,
-            cell_width: f32::from(self.width).round() as u16,
-            cell_height: f32::from(self.height).round() as u16,
-        }
-    }
 }
 
 /// Converts a terminal colour into GPUI's colour type.

@@ -15,7 +15,9 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Our own crates.
 nt-config = { path = "crates/nt-config" }
+nt-editor = { path = "crates/nt-editor" }
 nt-project = { path = "crates/nt-project" }
+nt-syntax = { path = "crates/nt-syntax" }
 nt-terminal = { path = "crates/nt-terminal" }
 nt-workspace = { path = "crates/nt-workspace" }
 

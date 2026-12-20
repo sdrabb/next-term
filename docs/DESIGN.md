@@ -74,6 +74,7 @@ chord goes to the PTY.
 2. **M1 tiling** — splits, tabs, broadcast groups, saved layouts.
 3. **M2 agents** — profiles, waiting-for-input alerts, send-to-agent.
 4. **M3 editor core** — rope buffer, vim mode + `SPC` leader, tree-sitter,
-   file tree, fuzzy finder.
+   file tree, fuzzy finder. *Done except the fuzzy finder; git gutter and
+   diff view (from M4) came early.*
 5. **M4 dev tools** — LSP, project search, git, diff view.
 6. **M5 release** — macOS/Linux packages, large-repo performance tests.

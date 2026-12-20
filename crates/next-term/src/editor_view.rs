@@ -1,0 +1,889 @@
+//! A pane for editing a file: Vim-style editing, syntax highlighting, git
+//! change markers and an inline diff view.
+//!
+//! This view is the glue between `nt_editor` (editing rules), `nt_syntax`
+//! (highlighting) and the screen:
+//! - **Loading**: the file and its last committed version (`git show
+//!   HEAD:<file>`) are read on a background thread.
+//! - **Keys** are translated into `nt_editor::KeyPress`es; the editor does
+//!   the rest. `Space` in Normal mode starts a Spacemacs-style *leader*
+//!   sequence (see [`LEADER_BINDINGS`]).
+//! - **Highlighting** and **git markers** are recomputed on a background
+//!   thread after each change, so typing never waits for them.
+//! - **Drawing** builds only the visible lines (`uniform_list`), so huge
+//!   files stay smooth.
+//! - **Diff view** (`SPC g d` or Ctrl+Shift+D): the whole file as a unified
+//!   diff against the last commit, removed lines in red, added in green.
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Pixels, Point, Render, Rgba, ScrollStrategy, Styled as _, StyledText, Task,
+    UniformListScrollHandle, Window, canvas, div, point, px, uniform_list,
+};
+use nt_editor::{
+    Buffer, DiffRow, DiffRowKind, Editor, EditorEvent, Key, KeyPress, LineChanges, LineStatus,
+    Mode, Position, diff_rows, git_head_text,
+};
+use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
+
+use crate::actions::{Copy, Paste, Save, ToggleDiff};
+use crate::chrome;
+use crate::editor_line::{DisplayLine, layout_line};
+use crate::font::{CellMetrics, FontSettings};
+use crate::syntax_theme;
+
+/// Spacemacs-style commands after `Space` in Normal mode: (keys, description).
+/// Shown as hints in the status line while a sequence is being typed.
+const LEADER_BINDINGS: &[(&str, &str)] = &[
+    ("fs", "save file"),
+    ("ft", "toggle file tree"),
+    ("gd", "toggle diff against HEAD"),
+    ("wd", "close this pane"),
+];
+
+/// What an editor pane asks its owner (the workspace) to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorViewEvent {
+    /// The user clicked into this pane.
+    Focused,
+    /// The title changed (e.g. the "modified" mark appeared).
+    TitleChanged,
+    /// Close this pane (`:q`, `SPC w d`, ...).
+    Close,
+    /// Show/hide the file tree (`SPC f t`).
+    ToggleFileTree,
+}
+
+/// An editor pane.
+pub struct EditorView {
+    /// The file shown.
+    path: PathBuf,
+    /// Path relative to the project, for titles.
+    display_path: String,
+    /// The editor, once the file is loaded.
+    editor: Option<Editor>,
+    /// Why the file couldn't be opened, if it couldn't.
+    load_error: Option<String>,
+    /// The file's language, if recognised.
+    language: Option<&'static LanguageSpec>,
+    /// Shared highlighting setup.
+    syntax: Arc<SyntaxSet>,
+
+    /// Highlight spans for each line, possibly a little behind the text.
+    highlights: Vec<Vec<LineSpan>>,
+    /// Buffer version `highlights` was computed for.
+    highlighted_version: Option<u64>,
+    /// Background highlighting in progress.
+    highlight_task: Option<Task<()>>,
+
+    /// The file as of the last commit, if it's in git.
+    git_base: Option<Arc<String>>,
+    /// Per-line git changes, for the gutter.
+    line_changes: LineChanges,
+    /// Buffer version `line_changes` was computed for.
+    changes_version: Option<u64>,
+    /// Background diffing in progress.
+    changes_task: Option<Task<()>>,
+
+    /// The diff view's rows while it's shown.
+    diff_view: Option<Vec<DiffRow>>,
+    /// Keys typed after `Space`, while a leader sequence is in progress.
+    leader: Option<String>,
+    /// A message from this view (not the editor) for the status line,
+    /// cleared by the next key.
+    transient_message: Option<String>,
+    /// Set after a first close request with unsaved changes.
+    close_warned: bool,
+    /// Whether the buffer was modified at the last check (to notice changes).
+    was_modified: bool,
+
+    focus_handle: FocusHandle,
+    scroll: UniformListScrollHandle,
+    font: FontSettings,
+    /// Top-left corner of the text area in window coordinates (written
+    /// while painting, read to turn clicks into positions).
+    origin: Rc<Cell<Point<Pixels>>>,
+    _load_task: Task<()>,
+}
+
+impl EventEmitter<EditorViewEvent> for EditorView {}
+
+impl Focusable for EditorView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EditorView {
+    /// An editor for `path`, which starts loading it right away.
+    pub fn new(
+        path: PathBuf,
+        display_path: String,
+        font: FontSettings,
+        syntax: Arc<SyntaxSet>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            _load_task: Self::load(path.clone(), cx),
+            language: nt_syntax::detect(&path),
+            path,
+            display_path,
+            editor: None,
+            load_error: None,
+            syntax,
+            highlights: Vec::new(),
+            highlighted_version: None,
+            highlight_task: None,
+            git_base: None,
+            line_changes: LineChanges::default(),
+            changes_version: None,
+            changes_task: None,
+            diff_view: None,
+            leader: None,
+            transient_message: None,
+            close_warned: false,
+            was_modified: false,
+            focus_handle: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            font,
+            origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
+        }
+    }
+
+    /// The file shown.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Title for the pane's title bar: the path, plus `●` if unsaved.
+    pub fn title(&self) -> String {
+        if self.is_modified() {
+            format!("{} ●", self.display_path)
+        } else {
+            self.display_path.clone()
+        }
+    }
+
+    /// True if there are unsaved changes.
+    pub fn is_modified(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.buffer().is_modified())
+    }
+
+    /// Asks to close the pane. With unsaved changes the first request only
+    /// shows a warning; asking again confirms. Returns whether to close.
+    pub fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_modified() || self.close_warned {
+            return true;
+        }
+        self.close_warned = true;
+        self.set_message(
+            "Unsaved changes: close again to discard them, or :w to save".into(),
+            cx,
+        );
+        false
+    }
+
+    // ----- Loading and background work ----------------------------------------
+
+    /// Reads the file and its git version on a background thread.
+    fn load(path: PathBuf, cx: &mut Context<Self>) -> Task<()> {
+        let read = cx.background_executor().spawn(async move {
+            let buffer = Buffer::open(&path);
+            let base = git_head_text(&path);
+            (buffer, base)
+        });
+        cx.spawn(async move |this, cx| {
+            let (buffer, base) = read.await;
+            let _ = this.update(cx, |view, cx| {
+                match buffer {
+                    Ok(buffer) => view.editor = Some(Editor::new(buffer)),
+                    Err(error) => view.load_error = Some(format!("{error:#}")),
+                }
+                view.git_base = base.map(Arc::new);
+                view.refresh_background_work(cx);
+                cx.notify();
+            });
+        })
+    }
+
+    /// Starts re-highlighting and re-diffing if the text changed since the
+    /// last run (and no run is in progress).
+    fn refresh_background_work(&mut self, cx: &mut Context<Self>) {
+        self.refresh_highlights(cx);
+        self.refresh_line_changes(cx);
+    }
+
+    fn refresh_highlights(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else { return };
+        let version = editor.buffer().version();
+        if self.highlighted_version == Some(version) || self.highlight_task.is_some() {
+            return;
+        }
+        let Some(language) = self.language else {
+            self.highlighted_version = Some(version);
+            return;
+        };
+        let text = editor.buffer().to_text();
+        let syntax = self.syntax.clone();
+        let work = cx.background_executor().spawn(async move {
+            let spans = syntax.highlight(language, &text);
+            spans_by_line(&text, &spans)
+        });
+        self.highlight_task = Some(cx.spawn(async move |this, cx| {
+            let lines = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.highlights = lines;
+                view.highlighted_version = Some(version);
+                view.highlight_task = None;
+                // The text may have changed meanwhile: go again if so.
+                view.refresh_highlights(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn refresh_line_changes(&mut self, cx: &mut Context<Self>) {
+        let (Some(editor), Some(base)) = (&self.editor, &self.git_base) else {
+            return;
+        };
+        let version = editor.buffer().version();
+        if self.changes_version == Some(version) || self.changes_task.is_some() {
+            return;
+        }
+        let text = editor.buffer().to_text();
+        let base = base.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { LineChanges::compute(&base, &text) });
+        self.changes_task = Some(cx.spawn(async move |this, cx| {
+            let changes = work.await;
+            let _ = this.update(cx, |view, cx| {
+                view.line_changes = changes;
+                view.changes_version = Some(version);
+                view.changes_task = None;
+                view.refresh_line_changes(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    // ----- Input ----------------------------------------------------------------
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        // Cmd (macOS) / Super (Linux) combinations are app shortcuts.
+        if keystroke.modifiers.platform {
+            return;
+        }
+        let Some(press) = to_key_press(keystroke) else {
+            return;
+        };
+        self.transient_message = None;
+
+        if self.diff_view.is_some() {
+            // The diff view is read-only: Escape or q closes it.
+            if matches!(press.key, Key::Escape | Key::Char('q')) {
+                self.diff_view = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.handle_leader(press, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let row_height = f32::from(self.font.row_height());
+        let visible = (f32::from(window.viewport_size().height) / row_height) as usize;
+        editor.set_viewport_lines(visible.saturating_sub(3));
+
+        if editor.handle_key(press) {
+            cx.stop_propagation();
+            self.after_edit(cx);
+        }
+    }
+
+    /// Handles `Space` sequences in Normal mode. Returns true if the key
+    /// was part of one.
+    fn handle_leader(&mut self, press: KeyPress, cx: &mut Context<Self>) -> bool {
+        let in_normal_mode = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.mode() == Mode::Normal);
+
+        let Some(sequence) = &mut self.leader else {
+            if in_normal_mode && press == KeyPress::plain(Key::Char(' ')) {
+                self.leader = Some(String::new());
+                cx.notify();
+                return true;
+            }
+            return false;
+        };
+
+        let Key::Char(ch) = press.key else {
+            // Escape (or any special key) cancels the sequence.
+            self.leader = None;
+            cx.notify();
+            return true;
+        };
+        sequence.push(ch);
+        let sequence = sequence.clone();
+
+        if LEADER_BINDINGS.iter().any(|(keys, _)| *keys == sequence) {
+            self.leader = None;
+            self.run_leader(&sequence, cx);
+        } else if !LEADER_BINDINGS
+            .iter()
+            .any(|(keys, _)| keys.starts_with(&sequence))
+        {
+            self.leader = None;
+            self.set_message(format!("SPC {} is not bound", spaced(&sequence)), cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Runs a complete leader sequence.
+    fn run_leader(&mut self, sequence: &str, cx: &mut Context<Self>) {
+        match sequence {
+            "fs" => self.save_file(cx),
+            "ft" => cx.emit(EditorViewEvent::ToggleFileTree),
+            "gd" => self.toggle_diff_view(cx),
+            // Close, unless there are unsaved changes (then just warn).
+            "wd" if self.request_close(cx) => cx.emit(EditorViewEvent::Close),
+            _ => {}
+        }
+    }
+
+    /// After the editor handled a key: forward its requests, keep the
+    /// cursor visible, refresh highlighting and the title.
+    fn after_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        for event in editor.take_events() {
+            match event {
+                EditorEvent::CopyToClipboard(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                EditorEvent::Close => cx.emit(EditorViewEvent::Close),
+            }
+        }
+        let cursor_line = editor.cursor().line;
+        self.scroll
+            .scroll_to_item(cursor_line, ScrollStrategy::Nearest);
+
+        let modified = self.is_modified();
+        if modified != self.was_modified {
+            self.was_modified = modified;
+            self.close_warned = false;
+            cx.emit(EditorViewEvent::TitleChanged);
+        }
+        self.refresh_background_work(cx);
+        cx.notify();
+    }
+
+    /// Shows `message` in the status line until the next key.
+    fn set_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.transient_message = Some(message);
+        cx.notify();
+    }
+
+    fn save_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.editor {
+            editor.save();
+        }
+        self.after_edit(cx);
+    }
+
+    fn toggle_diff_view(&mut self, cx: &mut Context<Self>) {
+        if self.diff_view.take().is_some() {
+            cx.notify();
+            return;
+        }
+        // Re-read the committed version: there may have been a commit since.
+        self.git_base = git_head_text(&self.path).map(Arc::new);
+        self.changes_version = None;
+        match (&self.editor, &self.git_base) {
+            (Some(editor), Some(base)) => {
+                self.diff_view = Some(diff_rows(base, &editor.buffer().to_text()));
+            }
+            _ => self.set_message(
+                "No diff: the file isn't committed in a git repository".into(),
+                cx,
+            ),
+        }
+        self.refresh_line_changes(cx);
+        cx.notify();
+    }
+
+    /// Any click in the pane focuses it.
+    fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        cx.emit(EditorViewEvent::Focused);
+    }
+
+    /// A click on text line `line`: moves the cursor there.
+    fn click_line(&mut self, line: usize, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let metrics = CellMetrics::measure(&self.font, window);
+        let gutter = self.gutter_width(metrics);
+        let text_x = f32::from(x - self.origin.get().x - gutter).max(0.0);
+        let display_column = (text_x / f32::from(metrics.width)) as usize;
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let layout = layout_line(&editor.buffer().line(line), &[], None, None);
+        editor.set_cursor(Position::new(line, layout.index_at(display_column)));
+        self.leader = None;
+        cx.notify();
+    }
+
+    // ----- Actions --------------------------------------------------------------
+
+    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_file(cx);
+    }
+
+    fn toggle_diff(&mut self, _: &ToggleDiff, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_diff_view(cx);
+    }
+
+    /// Copy: in Visual mode, yanks the selection (which also goes to the
+    /// system clipboard).
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.editor
+            && matches!(editor.mode(), Mode::Visual | Mode::VisualLine)
+        {
+            editor.handle_key(KeyPress::plain(Key::Char('y')));
+            self.after_edit(cx);
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if let Some(editor) = &mut self.editor {
+            editor.paste_text(&text);
+            self.after_edit(cx);
+        }
+    }
+
+    // ----- Rendering ------------------------------------------------------------
+
+    /// Width of the gutter: change marker plus line numbers.
+    fn gutter_width(&self, metrics: CellMetrics) -> Pixels {
+        let lines = self
+            .editor
+            .as_ref()
+            .map_or(1, |editor| editor.buffer().line_count());
+        let digits = lines.to_string().len().max(3);
+        MARKER_WIDTH + metrics.width * (digits + 2) as f32
+    }
+
+    /// Builds the editor lines in `range` (only visible ones are asked for).
+    fn render_lines(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(editor) = &self.editor else {
+            return Vec::new();
+        };
+        let metrics = CellMetrics::measure(&self.font, window);
+        let gutter = self.gutter_width(metrics);
+        let is_focused = self.focus_handle.is_focused(window);
+        let buffer = editor.buffer();
+        let cursor = editor.cursor();
+        let selection = editor.selection();
+        let insert_mode = editor.mode() == Mode::Insert;
+        let digits = buffer.line_count().to_string().len().max(3);
+
+        range
+            .map(|line| {
+                let raw = buffer.line(line);
+                let spans = self.highlights.get(line).map(Vec::as_slice).unwrap_or(&[]);
+
+                // Selected chars on this line, if any.
+                let selected = selection.and_then(|selection| {
+                    if line < selection.start.line || line > selection.end.line {
+                        return None;
+                    }
+                    if selection.linewise {
+                        return Some(0..usize::MAX);
+                    }
+                    let from = if line == selection.start.line {
+                        selection.start.column
+                    } else {
+                        0
+                    };
+                    let to = if line == selection.end.line {
+                        selection.end.column + 1
+                    } else {
+                        usize::MAX
+                    };
+                    Some(from..to)
+                });
+                let is_cursor_line = line == cursor.line;
+                let block_cursor =
+                    (is_cursor_line && is_focused && !insert_mode).then_some(cursor.column);
+                let layout = layout_line(&raw, spans, selected, block_cursor);
+
+                // Gutter: git change marker, then the line number.
+                let marker = match self.line_changes.status(line) {
+                    LineStatus::Added => Some(syntax_theme::added()),
+                    LineStatus::Modified => Some(syntax_theme::modified()),
+                    LineStatus::Unchanged if self.line_changes.has_deletion_before(line) => {
+                        Some(syntax_theme::removed())
+                    }
+                    LineStatus::Unchanged => None,
+                };
+                let number_color = if is_cursor_line {
+                    syntax_theme::current_line_number()
+                } else {
+                    syntax_theme::line_number()
+                };
+                let gutter_element = div()
+                    .flex()
+                    .flex_shrink_0()
+                    .w(gutter)
+                    .h_full()
+                    .child(
+                        div()
+                            .w(MARKER_WIDTH)
+                            .h_full()
+                            .when_some(marker, |d, color| d.bg(color)),
+                    )
+                    .child(
+                        div()
+                            .text_color(number_color)
+                            .child(format!(" {:>digits$} ", line + 1)),
+                    );
+
+                // Text, with the cursor drawn underneath it.
+                let mut text_area = div().relative().flex_1().h_full();
+                if is_cursor_line && is_focused {
+                    let x = metrics.width * layout.column_of(cursor.column) as f32;
+                    let width = if insert_mode { px(2.0) } else { metrics.width };
+                    text_area = text_area.child(
+                        div()
+                            .absolute()
+                            .left(x)
+                            .top_0()
+                            .w(width)
+                            .h_full()
+                            .bg(syntax_theme::cursor()),
+                    );
+                }
+                text_area = text_area.child(styled_text(&layout));
+
+                let mut row = div()
+                    .flex()
+                    .h(metrics.height)
+                    .whitespace_nowrap()
+                    .child(gutter_element)
+                    .child(text_area)
+                    // Clicking a line puts the cursor where you clicked.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.click_line(line, event.position.x, window, cx);
+                        }),
+                    );
+                if is_cursor_line && is_focused {
+                    row = row.bg(syntax_theme::current_line());
+                }
+                row.into_any_element()
+            })
+            .collect()
+    }
+
+    /// Builds the diff view rows in `range`.
+    fn render_diff_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(rows) = &self.diff_view else {
+            return Vec::new();
+        };
+        let metrics = CellMetrics::measure(&self.font, window);
+        let digits = rows.len().to_string().len().max(3);
+        let number = |n: Option<usize>| n.map_or(" ".repeat(digits), |n| format!("{n:>digits$}"));
+
+        range
+            .filter_map(|index| rows.get(index))
+            .map(|row| {
+                let (sign, background, sign_color) = match row.kind {
+                    DiffRowKind::Unchanged => (" ", None, syntax_theme::line_number()),
+                    DiffRowKind::Added => (
+                        "+",
+                        Some(syntax_theme::added_background()),
+                        syntax_theme::added(),
+                    ),
+                    DiffRowKind::Removed => (
+                        "-",
+                        Some(syntax_theme::removed_background()),
+                        syntax_theme::removed(),
+                    ),
+                };
+                let text = layout_line(&row.text, &[], None, None).text;
+                div()
+                    .flex()
+                    .h(metrics.height)
+                    .whitespace_nowrap()
+                    .when_some(background, |d, color| d.bg(color))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(syntax_theme::line_number())
+                            .child(format!(
+                                " {} {} ",
+                                number(row.old_line),
+                                number(row.new_line)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(sign_color)
+                            .child(format!("{sign} ")),
+                    )
+                    .child(div().text_color(syntax_theme::text()).child(text))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The status line: mode, file, message or command line, position.
+    fn render_status_line(&self) -> AnyElement {
+        let mut bar = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h(chrome::TITLE_BAR_HEIGHT)
+            .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
+            .text_xs()
+            .gap_2();
+
+        let Some(editor) = &self.editor else {
+            return bar.into_any_element();
+        };
+
+        let (mode_name, mode_color) = if self.diff_view.is_some() {
+            ("DIFF", syntax_theme::added())
+        } else {
+            (editor.mode_name(), mode_color(editor.mode()))
+        };
+        bar = bar.child(
+            div()
+                .px_2()
+                .h_full()
+                .flex()
+                .items_center()
+                .bg(mode_color)
+                .text_color(chrome::text_on_accent())
+                .child(mode_name),
+        );
+
+        // Middle: command line, leader hints, a message, or nothing.
+        let middle = if let Some((prompt, text)) = editor.command_line() {
+            format!("{prompt}{text}")
+        } else if let Some(sequence) = &self.leader {
+            leader_hint(sequence)
+        } else if self.diff_view.is_some() {
+            "Diff against HEAD (Esc or q to close)".to_string()
+        } else if let Some(message) = self.transient_message.as_deref().or(editor.message()) {
+            message.to_string()
+        } else {
+            String::new()
+        };
+        bar = bar.child(div().flex_1().truncate().child(middle));
+
+        let cursor = editor.cursor();
+        let language = self.language.map_or("text", |language| language.name);
+        bar.child(div().px_2().child(format!(
+            "{language}  {}:{}",
+            cursor.line + 1,
+            cursor.column + 1
+        )))
+        .into_any_element()
+    }
+}
+
+/// Width of the git change marker at the left of the gutter.
+const MARKER_WIDTH: Pixels = px(3.0);
+
+impl Render for EditorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let origin = self.origin.clone();
+        let mut root = div()
+            .key_context("Editor")
+            .track_focus(&self.focus_handle)
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(chrome::window_background())
+            .text_color(syntax_theme::text())
+            .font_family(self.font.family.clone())
+            .text_size(self.font.size)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste));
+
+        let body = if let Some(error) = &self.load_error {
+            div()
+                .p_2()
+                .text_color(chrome::error_text())
+                .child(error.clone())
+                .into_any_element()
+        } else if self.editor.is_none() {
+            div()
+                .p_2()
+                .text_color(syntax_theme::line_number())
+                .child("Loading…")
+                .into_any_element()
+        } else if let Some(rows) = &self.diff_view {
+            uniform_list(
+                "diff-rows",
+                rows.len(),
+                cx.processor(Self::render_diff_rows),
+            )
+            .size_full()
+            .into_any_element()
+        } else {
+            let line_count = self.editor.as_ref().map_or(0, |e| e.buffer().line_count());
+            uniform_list("editor-lines", line_count, cx.processor(Self::render_lines))
+                .track_scroll(&self.scroll)
+                .size_full()
+                .into_any_element()
+        };
+
+        root = root.child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                // Records where the text area is, for mouse clicks.
+                .child(
+                    canvas(
+                        move |bounds, _, _| origin.set(bounds.origin),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(body),
+        );
+        root.child(self.render_status_line())
+    }
+}
+
+/// Turns a laid-out line into GPU text with its colours.
+fn styled_text(layout: &DisplayLine) -> StyledText {
+    let highlights: Vec<_> = layout
+        .segments
+        .iter()
+        .map(|segment| {
+            let color: Option<Rgba> = if segment.under_cursor {
+                Some(chrome::window_background())
+            } else {
+                segment.kind.map(syntax_theme::color)
+            };
+            let style = HighlightStyle {
+                color: color.map(Into::into),
+                background_color: segment.selected.then(|| syntax_theme::selection().into()),
+                ..HighlightStyle::default()
+            };
+            (segment.range.clone(), style)
+        })
+        .collect();
+    StyledText::new(layout.text.clone()).with_highlights(highlights)
+}
+
+/// Translates a GPUI keystroke into an editor key press.
+fn to_key_press(keystroke: &gpui::Keystroke) -> Option<KeyPress> {
+    let ctrl = keystroke.modifiers.control;
+    let key = match keystroke.key.as_str() {
+        "enter" => Key::Enter,
+        "escape" => Key::Escape,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "tab" => Key::Tab,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "space" => Key::Char(' '),
+        key => {
+            // With Ctrl, use the key itself (no character is typed); else
+            // the typed character, which accounts for Shift and the layout.
+            let text = if ctrl {
+                Some(key)
+            } else {
+                keystroke.key_char.as_deref()
+            };
+            let mut chars = text?.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Key::Char(ch)
+        }
+    };
+    Some(KeyPress { key, ctrl })
+}
+
+/// Status line colour for each mode.
+fn mode_color(mode: Mode) -> Rgba {
+    match mode {
+        Mode::Normal => chrome::accent(),
+        Mode::Insert => syntax_theme::added(),
+        Mode::Visual | Mode::VisualLine => syntax_theme::color(nt_syntax::HighlightKind::Keyword),
+        Mode::CommandLine(_) => syntax_theme::color(nt_syntax::HighlightKind::Number),
+    }
+}
+
+/// "fs" -> "f s", for messages.
+fn spaced(sequence: &str) -> String {
+    sequence
+        .chars()
+        .map(String::from)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The which-key style hint for a partly typed leader sequence: the keys
+/// that can come next and what they do.
+fn leader_hint(sequence: &str) -> String {
+    let options: Vec<String> = LEADER_BINDINGS
+        .iter()
+        .filter(|(keys, _)| keys.starts_with(sequence))
+        .map(|(keys, description)| format!("{} {description}", spaced(&keys[sequence.len()..])))
+        .collect();
+    format!("SPC {} → {}", spaced(sequence), options.join(" · "))
+}

@@ -1,0 +1,16 @@
+# Text editing: the buffer, cursors, Vim modes, undo, saving, and the diff
+# against git. No UI code, so every editing rule can be unit-tested.
+[package]
+name = "nt-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+ropey = "1.6"
+similar = "2"
+
+[dev-dependencies]
+tempfile.workspace = true

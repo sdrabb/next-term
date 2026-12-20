@@ -12,18 +12,22 @@
 //! Module overview:
 //! - [`actions`]: named commands (split, copy, ...) and their shortcuts.
 //! - [`chrome`]: colours and sizes of tab bar, title bars and dividers.
-//! - [`font`]: font settings shared by terminals and the file viewer.
+//! - [`font`]: font settings and cell sizes shared by terminals and editors.
 //! - [`workspace`]: the root view of a window; owns and lays out the panes.
 //! - [`terminal_view`]: a pane showing one terminal session.
 //! - [`terminal_paint`]: draws a terminal screen snapshot with the GPU.
 //! - [`file_tree_view`]: the project file tree sidebar.
-//! - [`file_view`]: a read-only pane showing a file.
+//! - [`editor_view`]: a pane editing a file (Vim keys, highlighting, git diff).
+//! - [`editor_line`]: lays out one editor line (tabs, colours, cursor).
+//! - [`syntax_theme`]: colours for syntax highlighting and diffs.
 
 mod actions;
 mod chrome;
+mod editor_line;
+mod editor_view;
 mod file_tree_view;
-mod file_view;
 mod font;
+mod syntax_theme;
 mod terminal_paint;
 mod terminal_view;
 mod workspace;

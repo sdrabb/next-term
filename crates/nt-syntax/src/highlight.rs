@@ -1,0 +1,361 @@
+//! Turning source text into coloured spans.
+//!
+//! tree-sitter parses the text and the language's *highlight query* labels
+//! syntax nodes with names like `keyword`, `string.escape` or
+//! `function.builtin`. Grammars use many different names (some use
+//! Neovim's, like `@conditional` or `@repeat`), so we map every name we know
+//! onto a small, fixed set of [`HighlightKind`]s. The UI gives each kind a
+//! colour; this crate never deals with colours.
+//!
+//! Building a language's query takes a few milliseconds, so it is done once,
+//! the first time that language is needed, and cached in [`SyntaxSet`].
+
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+
+use crate::languages::{LANGUAGES, LanguageSpec, by_name};
+
+/// Files larger than this are shown without highlighting, to keep editing
+/// responsive (highlighting re-reads the whole file).
+pub const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
+
+/// The kinds of syntax the UI colours differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HighlightKind {
+    Keyword,
+    Function,
+    Macro,
+    Type,
+    String,
+    StringSpecial,
+    Escape,
+    Number,
+    Constant,
+    Comment,
+    Property,
+    Parameter,
+    BuiltinVariable,
+    Module,
+    Attribute,
+    Tag,
+    Label,
+    Operator,
+    Punctuation,
+    Heading,
+    Link,
+    DiffAdded,
+    DiffRemoved,
+}
+
+/// Capture names we recognise, and the kind each maps to. A capture like
+/// `keyword.return` matches its longest known prefix (`keyword`).
+const CAPTURE_KINDS: &[(&str, HighlightKind)] = &[
+    ("attribute", HighlightKind::Attribute),
+    ("boolean", HighlightKind::Constant),
+    ("character", HighlightKind::String),
+    ("comment", HighlightKind::Comment),
+    ("conditional", HighlightKind::Keyword),
+    ("constant", HighlightKind::Constant),
+    ("constructor", HighlightKind::Type),
+    ("diff.minus", HighlightKind::DiffRemoved),
+    ("diff.plus", HighlightKind::DiffAdded),
+    ("escape", HighlightKind::Escape),
+    ("exception", HighlightKind::Keyword),
+    ("field", HighlightKind::Property),
+    ("float", HighlightKind::Number),
+    ("function", HighlightKind::Function),
+    ("function.macro", HighlightKind::Macro),
+    ("include", HighlightKind::Keyword),
+    ("keyword", HighlightKind::Keyword),
+    ("label", HighlightKind::Label),
+    ("markup.heading", HighlightKind::Heading),
+    ("markup.link", HighlightKind::Link),
+    ("markup.raw", HighlightKind::String),
+    ("method", HighlightKind::Function),
+    ("module", HighlightKind::Module),
+    ("namespace", HighlightKind::Module),
+    ("number", HighlightKind::Number),
+    ("operator", HighlightKind::Operator),
+    ("parameter", HighlightKind::Parameter),
+    ("property", HighlightKind::Property),
+    ("punctuation", HighlightKind::Punctuation),
+    ("repeat", HighlightKind::Keyword),
+    ("storageclass", HighlightKind::Keyword),
+    ("string", HighlightKind::String),
+    ("string.escape", HighlightKind::Escape),
+    ("string.special", HighlightKind::StringSpecial),
+    ("tag", HighlightKind::Tag),
+    ("text.literal", HighlightKind::String),
+    ("text.title", HighlightKind::Heading),
+    ("text.uri", HighlightKind::Link),
+    ("type", HighlightKind::Type),
+    ("variable.builtin", HighlightKind::BuiltinVariable),
+    ("variable.parameter", HighlightKind::Parameter),
+];
+
+/// A highlighted stretch of the source, as byte offsets into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub range: Range<usize>,
+    pub kind: HighlightKind,
+}
+
+/// A highlighted stretch within one line, as byte offsets into that line
+/// (without its line ending).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineSpan {
+    pub range: Range<usize>,
+    pub kind: HighlightKind,
+}
+
+/// All languages' highlighting setups, each built the first time it's
+/// needed. Share one per app (it's `Sync`, so background threads can use it).
+pub struct SyntaxSet {
+    /// One slot per entry of [`LANGUAGES`], in the same order. `None` inside
+    /// means building that language failed (logged once).
+    configs: Vec<OnceLock<Option<HighlightConfiguration>>>,
+}
+
+impl Default for SyntaxSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyntaxSet {
+    /// An empty cache; nothing is built until used.
+    pub fn new() -> Self {
+        Self {
+            configs: LANGUAGES.iter().map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    /// The (cached) highlighting setup for `language`.
+    fn config(&self, language: &LanguageSpec) -> Option<&HighlightConfiguration> {
+        let index = LANGUAGES
+            .iter()
+            .position(|candidate| candidate.name == language.name)?;
+        self.configs[index]
+            .get_or_init(|| match build_config(language) {
+                Ok(config) => Some(config),
+                Err(error) => {
+                    log::error!(
+                        "syntax highlighting for {} unavailable: {error}",
+                        language.name
+                    );
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    /// Highlights `source` as `language`. Returns no spans if the file is
+    /// too large or the language can't be set up.
+    pub fn highlight(&self, language: &LanguageSpec, source: &str) -> Vec<HighlightSpan> {
+        if source.len() > MAX_HIGHLIGHT_BYTES {
+            return Vec::new();
+        }
+        let Some(config) = self.config(language) else {
+            return Vec::new();
+        };
+
+        let mut highlighter = Highlighter::new();
+        // Embedded languages (e.g. Bash inside BitBake) are looked up by name.
+        let injection = |name: &str| by_name(name).and_then(|language| self.config(language));
+        let events = match highlighter.highlight(config, source.as_bytes(), None, None, injection) {
+            Ok(events) => events,
+            Err(error) => {
+                log::warn!("highlighting failed: {error}");
+                return Vec::new();
+            }
+        };
+
+        // Events are nested: start kind, text, end kind. The innermost
+        // active kind colours each piece of text.
+        let mut spans: Vec<HighlightSpan> = Vec::new();
+        let mut active: Vec<HighlightKind> = Vec::new();
+        for event in events {
+            match event {
+                Ok(HighlightEvent::HighlightStart(highlight)) => {
+                    active.push(CAPTURE_KINDS[highlight.0].1);
+                }
+                Ok(HighlightEvent::HighlightEnd) => {
+                    active.pop();
+                }
+                Ok(HighlightEvent::Source { start, end }) => {
+                    let Some(&kind) = active.last() else { continue };
+                    // Merge with the previous span if it continues it.
+                    match spans.last_mut() {
+                        Some(last) if last.kind == kind && last.range.end == start => {
+                            last.range.end = end;
+                        }
+                        _ => spans.push(HighlightSpan {
+                            range: start..end,
+                            kind,
+                        }),
+                    }
+                }
+                Err(error) => {
+                    log::warn!("highlighting stopped early: {error}");
+                    break;
+                }
+            }
+        }
+        spans
+    }
+}
+
+/// Builds a language's highlighting setup from its grammar and queries.
+fn build_config(language: &LanguageSpec) -> Result<HighlightConfiguration, String> {
+    let highlights = language.highlights.join("\n");
+    let mut config = HighlightConfiguration::new(
+        language.grammar.into(),
+        language.name,
+        &highlights,
+        language.injections,
+        "", // Locals queries (scope tracking) aren't needed for colouring.
+    )
+    .map_err(|error| error.to_string())?;
+    let names: Vec<&str> = CAPTURE_KINDS.iter().map(|(name, _)| *name).collect();
+    config.configure(&names);
+    Ok(config)
+}
+
+/// Splits whole-text spans into per-line spans, for drawing line by line.
+///
+/// Returns one entry per line of `source` (as split by `\n`); offsets in
+/// each [`LineSpan`] are relative to the start of its line, and a trailing
+/// `\r` is treated as part of the line ending.
+pub fn spans_by_line(source: &str, spans: &[HighlightSpan]) -> Vec<Vec<LineSpan>> {
+    // Byte range of each line's content (without "\n" or "\r\n").
+    let mut lines: Vec<Range<usize>> = Vec::new();
+    let mut start = 0;
+    for (index, byte) in source.bytes().enumerate() {
+        if byte == b'\n' {
+            let end = if index > start && source.as_bytes()[index - 1] == b'\r' {
+                index - 1
+            } else {
+                index
+            };
+            lines.push(start..end);
+            start = index + 1;
+        }
+    }
+    lines.push(start..source.len());
+
+    let mut result: Vec<Vec<LineSpan>> = vec![Vec::new(); lines.len()];
+    // Spans come in order, so the first line to look at only moves forward.
+    let mut first_line = 0;
+    for span in spans {
+        // Skip lines that end before this span starts.
+        while first_line < lines.len() && lines[first_line].end < span.range.start {
+            first_line += 1;
+        }
+        // A span can cover several lines (e.g. a block comment): add the
+        // part that falls on each line it touches.
+        let mut line = first_line;
+        while line < lines.len() && lines[line].start < span.range.end {
+            let bounds = &lines[line];
+            let from = span.range.start.max(bounds.start);
+            let to = span.range.end.min(bounds.end);
+            if from < to {
+                result[line].push(LineSpan {
+                    range: from - bounds.start..to - bounds.start,
+                    kind: span.kind,
+                });
+            }
+            line += 1;
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::languages::by_name;
+
+    /// The kinds covering `needle` in `source`, for readable assertions.
+    fn kind_of(spans: &[HighlightSpan], source: &str, needle: &str) -> Option<HighlightKind> {
+        let start = source.find(needle)?;
+        spans
+            .iter()
+            .find(|span| span.range.start <= start && start < span.range.end)
+            .map(|span| span.kind)
+    }
+
+    #[test]
+    fn every_language_builds() {
+        let syntax = SyntaxSet::new();
+        for language in LANGUAGES {
+            assert!(
+                syntax.config(language).is_some(),
+                "{} failed to build",
+                language.name
+            );
+        }
+    }
+
+    #[test]
+    fn rust_keywords_and_strings() {
+        let syntax = SyntaxSet::new();
+        let source = "fn main() { let s = \"hi\"; }";
+        let spans = syntax.highlight(by_name("rust").unwrap(), source);
+        assert_eq!(kind_of(&spans, source, "fn"), Some(HighlightKind::Keyword));
+        assert_eq!(
+            kind_of(&spans, source, "\"hi\""),
+            Some(HighlightKind::String)
+        );
+    }
+
+    #[test]
+    fn bitbake_recipe_and_embedded_shell() {
+        let syntax = SyntaxSet::new();
+        let source = "SUMMARY = \"Hello\"\ninherit cmake\n\ndo_install() {\n    install -d ${D}${bindir}\n}\n";
+        let spans = syntax.highlight(by_name("bitbake").unwrap(), source);
+        assert_eq!(
+            kind_of(&spans, source, "\"Hello\""),
+            Some(HighlightKind::String)
+        );
+        assert_eq!(
+            kind_of(&spans, source, "inherit"),
+            Some(HighlightKind::Keyword)
+        );
+        // Something inside the shell task is highlighted too (by Bash).
+        let body = source.find("install -d").unwrap();
+        assert!(spans.iter().any(|span| span.range.start >= body));
+    }
+
+    #[test]
+    fn diff_lines_are_added_or_removed() {
+        let syntax = SyntaxSet::new();
+        let source = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n";
+        let spans = syntax.highlight(by_name("diff").unwrap(), source);
+        assert_eq!(
+            kind_of(&spans, source, "-old"),
+            Some(HighlightKind::DiffRemoved)
+        );
+        assert_eq!(
+            kind_of(&spans, source, "+new"),
+            Some(HighlightKind::DiffAdded)
+        );
+    }
+
+    #[test]
+    fn spans_are_split_per_line() {
+        let source = "ab\r\ncd\nef";
+        // Bytes: a0 b1 \r2 \n3 c4 d5 \n6 e7 f8. One span from "b" to "e"
+        // (inclusive), crossing two line breaks.
+        let spans = [HighlightSpan {
+            range: 1..8,
+            kind: HighlightKind::Comment,
+        }];
+        let lines = spans_by_line(source, &spans);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0][0].range, 1..2); // "b"
+        assert_eq!(lines[1][0].range, 0..2); // "cd"
+        assert_eq!(lines[2][0].range, 0..1); // "e"
+    }
+}

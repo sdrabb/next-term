@@ -1,0 +1,36 @@
+# Syntax highlighting with tree-sitter: language detection, grammars and
+# turning parse trees into coloured spans. No UI code.
+[package]
+name = "nt-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+tree-sitter = "0.27"
+tree-sitter-highlight = "0.27"
+# Type for grammars we compile ourselves (the vendored BitBake one).
+tree-sitter-language = "0.1"
+# Grammars. Each ships the parser and its highlight queries.
+tree-sitter-bash = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cmake = "0.7"
+tree-sitter-cpp = "0.23"
+tree-sitter-css = "0.25"
+tree-sitter-diff = "0.1"
+tree-sitter-go = "0.25"
+tree-sitter-html = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-make = "1.1"
+tree-sitter-md = "0.5"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-typescript = "0.23"
+tree-sitter-yaml = "0.7"
+
+[build-dependencies]
+# Compiles the vendored BitBake grammar (see build.rs).
+cc = "1.2"

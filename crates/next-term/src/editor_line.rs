@@ -1,0 +1,183 @@
+//! Laying out one editor line for display.
+//!
+//! A line of the file isn't drawn exactly as stored:
+//! - tabs are expanded to spaces, up to the next tab stop;
+//! - each piece of text gets a style: its syntax kind, whether it's
+//!   selected, whether the block cursor is on it.
+//!
+//! [`layout_line`] does this and also records, for every char of the
+//! original line, which display column it lands in, so the cursor and mouse
+//! clicks can be placed correctly. It's plain logic (no drawing), so it's
+//! unit-tested here; `editor_view.rs` turns the result into GPU text.
+
+use std::ops::Range;
+
+use nt_syntax::{HighlightKind, LineSpan};
+
+/// How many columns a tab takes.
+pub const TAB_WIDTH: usize = 4;
+
+/// A stretch of display text that looks the same throughout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    /// Byte range in [`DisplayLine::text`].
+    pub range: Range<usize>,
+    /// Syntax colour, if highlighted.
+    pub kind: Option<HighlightKind>,
+    /// Inside the Visual-mode selection.
+    pub selected: bool,
+    /// Under the block cursor (drawn in a contrasting colour).
+    pub under_cursor: bool,
+}
+
+/// A line ready to draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayLine {
+    /// The text with tabs expanded.
+    pub text: String,
+    /// Display column of each char of the original line, plus one extra
+    /// entry for the position just after the last char.
+    pub columns: Vec<usize>,
+    /// Styled stretches covering `text`.
+    pub segments: Vec<Segment>,
+}
+
+impl DisplayLine {
+    /// The display column of original char `index` (clamped to line end).
+    pub fn column_of(&self, index: usize) -> usize {
+        self.columns[index.min(self.columns.len() - 1)]
+    }
+
+    /// The original char under display column `column` (for mouse clicks).
+    pub fn index_at(&self, column: usize) -> usize {
+        // The last char whose display column is at or before `column`.
+        self.columns
+            .iter()
+            .rposition(|&start| start <= column)
+            .unwrap_or(0)
+            .min(self.columns.len() - 1)
+    }
+}
+
+/// Lays out `raw` (a line without its line ending).
+///
+/// - `spans`: syntax highlighting, as byte ranges of `raw`, in order;
+/// - `selected`: selected chars of `raw` (char indices), if any;
+/// - `cursor`: char index under a block cursor, if any.
+pub fn layout_line(
+    raw: &str,
+    spans: &[LineSpan],
+    selected: Option<Range<usize>>,
+    cursor: Option<usize>,
+) -> DisplayLine {
+    let mut text = String::with_capacity(raw.len());
+    let mut columns = Vec::with_capacity(raw.len() + 1);
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut column = 0;
+    let mut span_index = 0;
+
+    for (char_index, (byte, ch)) in raw.char_indices().enumerate() {
+        columns.push(column);
+
+        // The syntax span covering this byte (spans are in order).
+        while span_index < spans.len() && spans[span_index].range.end <= byte {
+            span_index += 1;
+        }
+        let kind = spans
+            .get(span_index)
+            .filter(|span| span.range.start <= byte)
+            .map(|span| span.kind);
+        let is_selected = selected
+            .as_ref()
+            .is_some_and(|range| range.contains(&char_index));
+        let under_cursor = cursor == Some(char_index);
+
+        // A tab becomes spaces up to the next tab stop.
+        let start = text.len();
+        if ch == '\t' {
+            let width = TAB_WIDTH - column % TAB_WIDTH;
+            text.extend(std::iter::repeat_n(' ', width));
+            column += width;
+        } else {
+            text.push(ch);
+            column += 1;
+        }
+        let end = text.len();
+
+        // Extend the previous segment if it looks the same.
+        match segments.last_mut() {
+            Some(last)
+                if last.kind == kind
+                    && last.selected == is_selected
+                    && last.under_cursor == under_cursor =>
+            {
+                last.range.end = end;
+            }
+            _ => segments.push(Segment {
+                range: start..end,
+                kind,
+                selected: is_selected,
+                under_cursor,
+            }),
+        }
+    }
+    columns.push(column);
+
+    DisplayLine {
+        text,
+        columns,
+        segments,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_expand_to_the_next_stop() {
+        let line = layout_line("a\tb", &[], None, None);
+        assert_eq!(line.text, "a   b");
+        assert_eq!(line.columns, vec![0, 1, 4, 5]);
+        // Clicking in the middle of the tab lands on the tab.
+        assert_eq!(line.index_at(2), 1);
+        assert_eq!(line.column_of(2), 4);
+    }
+
+    #[test]
+    fn segments_follow_syntax_selection_and_cursor() {
+        let spans = [LineSpan {
+            range: 0..2,
+            kind: HighlightKind::Keyword,
+        }];
+        let line = layout_line("fn x", &spans, Some(3..4), Some(0));
+        let summary: Vec<_> = line
+            .segments
+            .iter()
+            .map(|s| {
+                (
+                    &line.text[s.range.clone()],
+                    s.kind,
+                    s.selected,
+                    s.under_cursor,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("f", Some(HighlightKind::Keyword), false, true),
+                ("n", Some(HighlightKind::Keyword), false, false),
+                (" ", None, false, false),
+                ("x", None, true, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_lines_have_one_column_entry() {
+        let line = layout_line("", &[], None, None);
+        assert_eq!(line.columns, vec![0]);
+        assert_eq!(line.index_at(10), 0);
+    }
+}

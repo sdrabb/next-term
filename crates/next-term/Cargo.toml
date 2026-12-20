@@ -7,7 +7,9 @@ license.workspace = true
 
 [dependencies]
 nt-config.workspace = true
+nt-editor.workspace = true
 nt-project.workspace = true
+nt-syntax.workspace = true
 nt-terminal.workspace = true
 nt-workspace.workspace = true
 anyhow.workspace = true
