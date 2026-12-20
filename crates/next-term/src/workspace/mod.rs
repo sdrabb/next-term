@@ -37,13 +37,14 @@
 //! Larger parts live in their own files:
 //! - [`session`]: saving the layout on the way out and restoring it at
 //!   startup, agents included;
-//! - [`terminal_menu`]: the right-click menu of terminals;
+//! - [`menus`]: the right-click menus of terminals and editors;
+//! - [`project`]: the project commands (`SPC p`);
 //! - [`appearance`]: switching colour themes.
 
 mod appearance;
+mod menus;
 mod project;
 mod session;
-mod terminal_menu;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,7 @@ use gpui::{
     Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use nt_config::Config;
+use nt_editor::Keymap;
 use nt_editor::Position;
 use nt_project::project_root_of;
 use nt_syntax::SyntaxSet;
@@ -66,8 +68,9 @@ use crate::actions::{
     FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3, FocusPane4, FocusPane5,
     FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusPreviousPane, FocusRight, FocusUp, NewTab,
     NextTab, OpenSettings, PreviousTab, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
-    SearchBuffer, SearchProject, ShowCode, ShowInCode, ShowTerminals, SplitHorizontally,
-    SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen, ToggleMaximize,
+    RevealInTree, SearchBuffer, SearchProject, ShowCode, ShowInCode, ShowTerminals,
+    SplitHorizontally, SplitVertically, SwitchBuffer, SwitchView, ToggleFileTree, ToggleFullScreen,
+    ToggleKeymap, ToggleMaximize,
 };
 use crate::chrome;
 use crate::context_menu::ContextMenu;
@@ -132,6 +135,8 @@ pub struct Workspace {
     project_root: PathBuf,
     /// Projects and files used recently (`SPC p p`, `SPC p r`).
     recent: nt_session::Recent,
+    /// How keys work in editors: Vim or VS Code (`SPC t v` switches).
+    keymap: Keymap,
     /// The Terminals and Code views: their tabs and split layouts.
     views: Views,
     /// The view for each pane in `views`.
@@ -156,7 +161,7 @@ pub struct Workspace {
     picker: Option<(Entity<Picker>, Subscription)>,
     /// Keys typed after the leader key, while a sequence is in progress.
     leader: Option<String>,
-    /// How the key that started the sequence is shown ("SPC", "Ctrl+F").
+    /// How the key that started the sequence is shown ("SPC", "Ctrl+Space").
     leader_label: String,
     /// The second leader key from the settings, which works everywhere.
     leader_key: Option<LeaderKey>,
@@ -228,6 +233,7 @@ impl Workspace {
             last_saved_session: None,
             _autosave: None,
             _quit_hook: None,
+            keymap: Keymap::parse(&config.editor.keymap).unwrap_or_default(),
             recent: nt_session::Recent::path()
                 .map(|path| nt_session::Recent::load(&path))
                 .unwrap_or_default(),
@@ -306,7 +312,9 @@ impl Workspace {
         let font = FontSettings::from_config(&self.config);
         let syntax = self.syntax.clone();
         let show_whitespace = self.config.editor.render_whitespace;
-        let view = cx.new(|cx| EditorView::new(path, title, font, syntax, show_whitespace, cx));
+        let keymap = self.keymap;
+        let view =
+            cx.new(|cx| EditorView::new(path, title, font, syntax, show_whitespace, keymap, cx));
         let id = self.allocate_pane_id();
 
         let subscription =
@@ -317,6 +325,9 @@ impl Workspace {
                     EditorViewEvent::Focused => this.on_pane_clicked(id, cx),
                     EditorViewEvent::TitleChanged => cx.notify(),
                     EditorViewEvent::Close => this.close_pane(id, window, cx),
+                    EditorViewEvent::ContextMenu(position) => {
+                        this.show_editor_menu(id, *position, window, cx)
+                    }
                 },
             );
         self.panes.insert(
@@ -600,7 +611,7 @@ impl Workspace {
     /// Sees every keystroke before key bindings and views do. Collects
     /// leader sequences, started by `Space` where Space isn't text (an
     /// editor in Normal mode, the file tree) or by the second leader key
-    /// (Ctrl+F by default) anywhere, terminals included.
+    /// (Ctrl+Space by default) anywhere, terminals included.
     fn on_keystroke(
         &mut self,
         event: &KeystrokeEvent,
@@ -691,6 +702,33 @@ impl Workspace {
     }
 
     // ----- Commands only reachable through the leader -------------------------
+
+    /// `SPC t v` (or a click on the editor's mode): switches every editor
+    /// between Vim and VS Code keys.
+    fn toggle_keymap(&mut self, _: &ToggleKeymap, _: &mut Window, cx: &mut Context<Self>) {
+        self.keymap = self.keymap.other();
+        let keymap = self.keymap;
+        for pane in self.panes.values() {
+            if let PaneView::Editor(view) = &pane.view {
+                view.update(cx, |view, cx| view.set_keymap(keymap, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shows the focused editor's file in the file tree.
+    fn reveal_in_tree_action(
+        &mut self,
+        _: &RevealInTree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.views.focused_pane().and_then(|id| self.editor(id)) else {
+            return;
+        };
+        let path = view.read(cx).path().to_path_buf();
+        self.reveal_in_tree(&path, window, cx);
+    }
 
     /// `SPC SPC` / `SPC ?`: every leader command in a searchable list.
     fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -1062,15 +1100,15 @@ impl Workspace {
         self.toggle_file_tree_visibility(window, cx);
     }
 
-    /// See [`Self::toggle_file_tree`]; also used by the editor's `SPC f t`.
-    /// From the Terminals view it switches to the Code view, where the tree
-    /// lives.
+    /// Shows or hides the file tree, like VS Code's Ctrl+B (also `SPC f t`
+    /// and the "Files" button). Shown, it gets the focus. From the
+    /// Terminals view it switches to the Code view, where the tree lives.
     fn toggle_file_tree_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tree_focus = self.file_tree.focus_handle(cx);
         let in_code_view = self.views.active_kind() == ViewKind::Code;
         let has_panes = self.views.active_tabs().is_some();
         // Hiding the tree only makes sense if there are panes to show.
-        if in_code_view && has_panes && self.file_tree_visible && tree_focus.is_focused(window) {
+        if in_code_view && has_panes && self.file_tree_visible {
             self.file_tree_visible = false;
             self.focus_active_pane(window, cx);
         } else {
@@ -1144,6 +1182,27 @@ impl Workspace {
                     // Clicking a view's name shows it, like F8.
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_view(kind, window, cx);
+                    })),
+            );
+        }
+        // In the Code view: a button showing / hiding the file tree.
+        if self.views.active_kind() == ViewKind::Code {
+            let tree_shown = self.file_tree_visible || self.views.active_tabs().is_none();
+            bar = bar.child(render_divider(Axis::Horizontal)).child(
+                div()
+                    .id("toggle-file-tree")
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .cursor_pointer()
+                    .text_color(if tree_shown {
+                        chrome::view_active()
+                    } else {
+                        chrome::hint_text()
+                    })
+                    .child(if tree_shown { "▣ Files" } else { "□ Files" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_file_tree_visibility(window, cx);
                     })),
             );
         }
@@ -1383,6 +1442,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::select_theme))
             .on_action(cx.listener(Self::next_theme))
             .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::toggle_keymap))
+            .on_action(cx.listener(Self::reveal_in_tree_action))
             .on_action(cx.listener(Self::switch_project))
             .on_action(cx.listener(Self::find_folder))
             .on_action(cx.listener(Self::recent_files))

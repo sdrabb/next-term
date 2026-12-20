@@ -34,6 +34,9 @@ pub struct Session {
     pub version: u32,
     /// The theme chosen in the app (overrides the settings file).
     pub theme: Option<String>,
+    /// The editor keymap chosen in the app ("vim" / "vscode"; overrides
+    /// the settings file).
+    pub keymap: Option<String>,
     /// Which view was shown.
     pub active_view: ViewState,
     /// Whether the Code view's file tree was shown.
@@ -386,6 +389,7 @@ mod tests {
         let session = Session {
             version: FORMAT_VERSION,
             theme: Some("nord".into()),
+            keymap: Some("vscode".into()),
             active_view: ViewState::Code,
             file_tree_visible: true,
             tree_root: None,

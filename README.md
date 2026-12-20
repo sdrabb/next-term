@@ -102,16 +102,17 @@ faint), using the theme's colours.
 
 ## Leader keys (Spacemacs style)
 
-Press `Space` in an editor (Normal mode) or in the file tree, or
-**Ctrl+F anywhere** (terminals and Insert mode included), then a sequence.
-A panel at the bottom shows which keys can come next; Escape or Ctrl+G
-cancels, Backspace steps back. Below, `SPC` means either key, e.g.
-Ctrl+F `p` `f` finds a file.
+Press `Space` in an editor (Vim Normal mode) or in the file tree, or
+**Ctrl+Space anywhere** (terminals, Insert mode and VS Code mode
+included), then a sequence. A panel at the bottom shows which keys can
+come next; Escape or Ctrl+G cancels, Backspace steps back. Below, `SPC`
+means either key, e.g. Ctrl+Space `p` `f` finds a file.
 
-Ctrl+F pressed twice sends a real Ctrl+F to the program (e.g. Vim's page
-down, or a shell's "forward one character"). Choose another key with
-`leader_key = "alt-m"` in the settings, or `leader_key = ""` to turn it
-off.
+Ctrl+Space pressed twice sends a real Ctrl+Space to the program. Choose
+another key with `leader_key = "alt-m"` in the settings, or
+`leader_key = ""` to turn it off. On macOS, if Ctrl+Space switches your
+keyboard input source, turn that shortcut off in System Settings ›
+Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 
 | Keys | Does |
 |---|---|
@@ -133,7 +134,8 @@ off.
 | `SPC f s` | Save |
 | `SPC f y` | Copy the file's path |
 | `SPC f e d` | Open the settings file |
-| `SPC f t` | Show/hide the file tree |
+| `SPC f t` | Show/hide the file tree (also the "Files" button in the bar) |
+| `SPC t v` | Switch the editor between Vim and VS Code keys |
 | `SPC g d` | Diff against the last commit |
 | `SPC t w` / `SPC t n` | Show/hide whitespace marks / line numbers |
 | `SPC w /` or `w v` / `SPC w -` or `w s` | Split right / below (with a terminal) |
@@ -171,12 +173,16 @@ Terminator's defaults, on macOS and Linux alike.
 | Full screen | F11 (Ctrl+Cmd+F on macOS) |
 | Quit | Ctrl+Shift+Q (also Cmd+Q on macOS) |
 
-**File tree** (Ctrl+Shift+B, or Cmd+B on macOS: show and focus it; again: hide):
+**File tree** (Ctrl+Shift+B, Cmd+B on macOS, Ctrl+B in VS Code mode, or the
+"Files" button at the top: show it, again: hide it):
 `j`/`k` or arrows move, `l`/`h` expand/collapse, Enter opens, Escape returns
 to the panes.
 
-**Editor** (opens when you pick a file in the tree). Vim keys, starting in
-Normal mode:
+**Editor** (opens when you pick a file in the tree). Two ways of editing,
+switched with `SPC t v`, a click on the mode at the bottom left, the
+right-click menu, or `keymap = "vscode"` in the settings:
+
+- **Vim** (the default), starting in Normal mode:
 
 | | Keys |
 |---|---|
@@ -189,6 +195,27 @@ Normal mode:
 | Commands | `:w`, `:q`, `:q!`, `:wq`, `:x`, `:<line>` |
 | Save | Ctrl+S (Cmd+S on macOS), `SPC f s` |
 | Diff against the last commit | Ctrl+Shift+D or `SPC g d` (Esc closes) |
+
+- **VS Code**: no modes, you type right away. Ctrl below is Cmd on macOS,
+  as in VS Code:
+
+| | Keys |
+|---|---|
+| Select | Shift+arrows / Home / End / PageUp / PageDown, Shift+Ctrl+arrows (by word), Ctrl+A, Ctrl+L (line) |
+| Move | arrows, Ctrl+arrows or Alt+arrows (by word), Home (indentation, then column 0), End, Ctrl+Home / Ctrl+End; on macOS also Cmd+arrows |
+| Clipboard | Ctrl+C / Ctrl+X / Ctrl+V (with nothing selected: the whole line) |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z (Ctrl+Y on Linux) |
+| Lines | Alt+↑/↓ move, Shift+Alt+↑/↓ copy, Ctrl+Shift+K delete, Ctrl+Enter new line below, Tab / Shift+Tab indent |
+| Comment | Ctrl+/ |
+| Find | Ctrl+F, then Enter; F3 / Shift+F3 next / previous (Cmd+G on macOS) |
+| Go to line | Ctrl+G |
+| Files | Ctrl+P find file, Ctrl+Shift+F search the project, Ctrl+Shift+P all commands, Ctrl+B file tree, Ctrl+W close, Ctrl+S save |
+
+The mouse works in both: click to place the cursor, drag to select (in
+Vim, that's Visual mode), double-click a word, triple-click a line,
+Shift+click to extend. Right-click opens a menu: cut, copy, paste, select
+all, undo, redo, comment, delete line, find, go to line, diff, show in
+file tree, copy path, switch keys, close.
 
 The gutter marks lines changed since the last git commit: green for added,
 blue for modified, red where lines were deleted. Spaces and tabs show as
@@ -216,10 +243,11 @@ option_as_meta = false    # true: Option/Alt sends ESC+key
 
 [editor]
 render_whitespace = true  # show spaces as · and tabs as →
+keymap = "vim"            # or "vscode"
 
 # Top level (before any [section]):
 # theme = "tokyo-night"
-# leader_key = "ctrl-f"   # a leader that works everywhere; "" turns it off
+# leader_key = "ctrl-space"  # a leader that works everywhere; "" turns it off
 ```
 
 ## Code layout

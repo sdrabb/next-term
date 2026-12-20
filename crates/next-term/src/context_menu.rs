@@ -22,7 +22,7 @@ pub enum MenuEntry {
     /// A command: its label, the shortcut shown next to it, and its action.
     Item {
         label: String,
-        shortcut: &'static str,
+        shortcut: String,
         action: Box<dyn Action>,
     },
     /// A thin line between groups of commands.
@@ -31,10 +31,14 @@ pub enum MenuEntry {
 
 impl MenuEntry {
     /// A command entry.
-    pub fn item(label: impl Into<String>, shortcut: &'static str, action: impl Action) -> Self {
+    pub fn item(
+        label: impl Into<String>,
+        shortcut: impl Into<String>,
+        action: impl Action,
+    ) -> Self {
         MenuEntry::Item {
             label: label.into(),
-            shortcut,
+            shortcut: shortcut.into(),
             action: Box::new(action),
         }
     }
@@ -153,7 +157,7 @@ impl Render for ContextMenu {
                                     .text_color(chrome::text_on_accent())
                             })
                             .child(div().flex_1().child(label.clone()))
-                            .child(div().text_xs().opacity(0.7).child(*shortcut))
+                            .child(div().text_xs().opacity(0.7).child(shortcut.clone()))
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                                 if this.selected != index {
                                     this.selected = index;

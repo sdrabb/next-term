@@ -1,8 +1,16 @@
-//! A Vim-style modal editor for one buffer.
+//! An editor for one buffer, with two ways of typing ([`Keymap`]):
+//! Vim-style modal editing (the default), or VS Code-style editing.
 //!
 //! [`Editor`] receives keystrokes ([`KeyPress`]) and changes the text and
-//! cursor the way Vim would. It has no UI: the app draws the buffer, cursor
-//! and status line from the editor's state and forwards keys to it.
+//! cursor the way Vim (or VS Code) would. It has no UI: the app draws the
+//! buffer, cursor and status line from the editor's state and forwards keys
+//! and mouse clicks to it.
+//!
+//! The code is split by concern:
+//! - this file: the editor's state, and Vim's modes and commands;
+//! - [`vscode`]: VS Code-style keys (always typing; Shift+arrows select);
+//! - [`commands`]: editing commands both keymaps share, also used by menus
+//!   and shortcuts (copy/cut, comment lines, move lines, find, the mouse).
 //!
 //! ## Modes
 //! - **Normal**: keys are commands (move, delete, yank, ...).
@@ -28,6 +36,11 @@ use ropey::Rope;
 
 use crate::buffer::Buffer;
 use crate::motion::{self, Position};
+
+mod commands;
+mod vscode;
+
+pub use vscode::Keymap;
 
 /// How many undo steps are kept.
 const UNDO_LIMIT: usize = 1000;
@@ -72,22 +85,47 @@ pub enum Key {
     PageDown,
 }
 
-/// A key plus whether Ctrl was held.
+/// A key plus the modifiers held with it. (Shift is already applied to
+/// typed characters; the flag matters for other keys, e.g. Shift+Left.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyPress {
     pub key: Key,
     pub ctrl: bool,
+    pub shift: bool,
+    /// Alt (Option on macOS).
+    pub alt: bool,
 }
 
 impl KeyPress {
-    /// A key without Ctrl.
+    /// A key without modifiers.
     pub fn plain(key: Key) -> Self {
-        Self { key, ctrl: false }
+        Self {
+            key,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        }
     }
 
     /// A key with Ctrl.
     pub fn ctrl(key: Key) -> Self {
-        Self { key, ctrl: true }
+        Self {
+            ctrl: true,
+            ..Self::plain(key)
+        }
+    }
+
+    /// The same key with Shift too.
+    pub fn shifted(self) -> Self {
+        Self {
+            shift: true,
+            ..self
+        }
+    }
+
+    /// The same key with Alt too.
+    pub fn alted(self) -> Self {
+        Self { alt: true, ..self }
     }
 }
 
@@ -117,6 +155,14 @@ struct Register {
     text: String,
     /// Whole lines: pasted as new lines rather than inside a line.
     linewise: bool,
+}
+
+/// The kind of the last change, so a run of typing (or deleting) is undone
+/// in one step in VS Code mode, as there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Typing,
+    Deleting,
 }
 
 /// A saved state for undo/redo. Copying a rope is cheap (shared chunks).
@@ -177,9 +223,16 @@ enum MotionKind {
     Linewise,
 }
 
-/// A Vim-style editor for one buffer.
+/// An editor for one buffer (see the module docs).
 pub struct Editor {
     buffer: Buffer,
+    /// Vim or VS Code keys.
+    keymap: Keymap,
+    /// VS Code mode: the other end of the selection, if there is one (it
+    /// runs between this and the cursor).
+    selection_anchor: Option<Position>,
+    /// VS Code mode: the kind of the last change, to group undo steps.
+    last_edit: Option<EditKind>,
     mode: Mode,
     cursor: Position,
     /// The column `j`/`k` try to return to after passing short lines.
@@ -219,6 +272,9 @@ impl Editor {
         };
         Self {
             buffer,
+            keymap: Keymap::Vim,
+            selection_anchor: None,
+            last_edit: None,
             mode: Mode::Normal,
             cursor: Position::default(),
             desired_column: 0,
@@ -266,8 +322,11 @@ impl Editor {
         }
     }
 
-    /// The selection, in Visual modes.
+    /// The selection: in Visual modes, or a VS Code-style selection.
     pub fn selection(&self) -> Option<Selection> {
+        if self.keymap == Keymap::VsCode {
+            return self.vscode_selection();
+        }
         let linewise = match self.mode {
             Mode::Visual => false,
             Mode::VisualLine => true,
@@ -290,6 +349,12 @@ impl Editor {
 
     /// Short mode name for the status line.
     pub fn mode_name(&self) -> &'static str {
+        match (self.keymap, self.mode) {
+            (Keymap::VsCode, Mode::CommandLine(CommandKind::Search)) => return "FIND",
+            (Keymap::VsCode, Mode::CommandLine(CommandKind::Command)) => return "GO TO",
+            (Keymap::VsCode, _) => return "VS CODE",
+            (Keymap::Vim, _) => {}
+        }
         match self.mode {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
@@ -311,11 +376,14 @@ impl Editor {
 
     // ----- Actions from the UI -----------------------------------------------
 
-    /// Moves the cursor (e.g. after a mouse click), leaving Visual mode.
+    /// Moves the cursor (e.g. to a search result), leaving Visual mode and
+    /// dropping any selection.
     pub fn set_cursor(&mut self, position: Position) {
         if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
             self.mode = Mode::Normal;
         }
+        self.selection_anchor = None;
+        self.last_edit = None;
         self.cursor = position;
         self.clamp_cursor();
         self.desired_column = self.cursor.column;
@@ -330,6 +398,14 @@ impl Editor {
         if let Mode::CommandLine(_) = self.mode {
             self.command_line
                 .push_str(text.lines().next().unwrap_or_default());
+            return;
+        }
+        if self.keymap == Keymap::VsCode {
+            // Replaces the selection, as one undo step.
+            self.checkpoint();
+            self.last_edit = None;
+            self.delete_selection();
+            self.insert_text(text);
             return;
         }
         if self.mode != Mode::Insert {
@@ -369,6 +445,9 @@ impl Editor {
     /// Handles one keystroke. Returns false if the key means nothing here,
     /// so the app can use it for something else.
     pub fn handle_key(&mut self, key: KeyPress) -> bool {
+        if self.keymap == Keymap::VsCode && !matches!(self.mode, Mode::CommandLine(_)) {
+            return self.vscode_key(key);
+        }
         match self.mode {
             Mode::Normal => {
                 self.message = None;
@@ -986,18 +1065,25 @@ impl Editor {
 
     fn command_line_key(&mut self, kind: CommandKind, press: KeyPress) -> bool {
         match press.key {
-            Key::Escape => self.mode = Mode::Normal,
+            Key::Escape => self.mode = self.base_mode(),
             Key::Enter => {
-                self.mode = Mode::Normal;
+                self.mode = self.base_mode();
                 let input = std::mem::take(&mut self.command_line);
                 match kind {
                     CommandKind::Command => self.run_command(input.trim()),
+                    // VS Code's find selects the match.
+                    CommandKind::Search if self.keymap == Keymap::VsCode => {
+                        if !input.is_empty() {
+                            self.last_search = Some(input);
+                            self.find_next(true);
+                        }
+                    }
                     CommandKind::Search => self.search(input),
                 }
             }
             Key::Backspace => {
                 if self.command_line.pop().is_none() {
-                    self.mode = Mode::Normal;
+                    self.mode = self.base_mode();
                 }
             }
             Key::Char(ch) if !press.ctrl => self.command_line.push(ch),
@@ -1032,6 +1118,7 @@ impl Editor {
                 let line = line.saturating_sub(1).min(last);
                 self.cursor = Position::new(line, motion::first_non_blank(&self.buffer, line));
                 self.desired_column = self.cursor.column;
+                self.selection_anchor = None;
             }
             other => self.message = Some(format!("Not an editor command: {other}")),
         }
@@ -1075,6 +1162,15 @@ impl Editor {
 
     // ----- Undo -----------------------------------------------------------------
 
+    /// The mode the keymap rests in: Normal for Vim, Insert (always typing)
+    /// for VS Code.
+    fn base_mode(&self) -> Mode {
+        match self.keymap {
+            Keymap::Vim => Mode::Normal,
+            Keymap::VsCode => Mode::Insert,
+        }
+    }
+
     /// Saves the current state so the next change can be undone.
     fn checkpoint(&mut self) {
         self.undo_stack.push(Snapshot {
@@ -1087,7 +1183,10 @@ impl Editor {
         self.redo_stack.clear();
     }
 
-    fn undo(&mut self) {
+    /// Undoes the last change.
+    pub fn undo(&mut self) {
+        self.selection_anchor = None;
+        self.last_edit = None;
         let Some(snapshot) = self.undo_stack.pop() else {
             self.message = Some("Already at oldest change".into());
             return;
@@ -1101,7 +1200,10 @@ impl Editor {
         self.clamp_cursor();
     }
 
-    fn redo(&mut self) {
+    /// Redoes the last undone change.
+    pub fn redo(&mut self) {
+        self.selection_anchor = None;
+        self.last_edit = None;
         let Some(snapshot) = self.redo_stack.pop() else {
             self.message = Some("Already at newest change".into());
             return;

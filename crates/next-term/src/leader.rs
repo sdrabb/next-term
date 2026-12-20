@@ -4,7 +4,7 @@
 //! - `Space`, wherever plain letters aren't text: in an editor in Normal
 //!   mode and in the file tree (not in terminals, where Space must reach
 //!   the shell);
-//! - the second leader key from the settings (`leader_key`, Ctrl+F by
+//! - the second leader key from the settings (`leader_key`, Ctrl+Space by
 //!   default), everywhere, terminals included. Pressed twice, it goes to
 //!   the program instead.
 //!
@@ -26,11 +26,11 @@ use crate::actions::{
     NewTab, NextTab, NextTheme, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
     ProjectTree, Quit, RecentFiles, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     SplitHorizontally, SplitVertically, SwitchBuffer, SwitchProject, SwitchView, ToggleDiff,
-    ToggleFileTree, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
+    ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A key that starts a leader sequence besides Space, from the
-/// `leader_key` setting, e.g. `"ctrl-f"`: modifiers joined by `-`, then
+/// `leader_key` setting, e.g. `"ctrl-space"`: modifiers joined by `-`, then
 /// the key.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeaderKey {
@@ -39,7 +39,7 @@ pub struct LeaderKey {
     alt: bool,
     shift: bool,
     platform: bool,
-    /// How it's shown in the hints, e.g. "Ctrl+F".
+    /// How it's shown in the hints, e.g. "Ctrl+Space".
     label: String,
 }
 
@@ -82,7 +82,10 @@ impl LeaderKey {
         if parts.is_empty() && key.chars().count() == 1 {
             return None;
         }
-        parts.push(key.to_uppercase());
+        // "f" -> "F", "space" -> "Space".
+        let mut chars = key.chars();
+        let first = chars.next().map(|ch| ch.to_uppercase().to_string());
+        parts.push(first.unwrap_or_default() + chars.as_str());
         leader.label = parts.join("+");
         Some(leader)
     }
@@ -97,7 +100,7 @@ impl LeaderKey {
             && modifiers.platform == self.platform
     }
 
-    /// How it's shown, e.g. "Ctrl+F".
+    /// How it's shown, e.g. "Ctrl+Space".
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -175,6 +178,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("sp", "search in project", || Box::new(SearchProject)),
     bind("tw", "whitespace marks", || Box::new(ToggleWhitespace)),
     bind("tn", "line numbers", || Box::new(ToggleLineNumbers)),
+    bind("tv", "VS Code / Vim keys", || Box::new(ToggleKeymap)),
     bind("ln", "next tab", || Box::new(NextTab)),
     bind("lp", "previous tab", || Box::new(PreviousTab)),
     bind("lc", "new tab", || Box::new(NewTab)),
@@ -323,6 +327,10 @@ mod tests {
         assert!(!leader.matches(&keystroke));
 
         assert_eq!(LeaderKey::parse("Alt-M").unwrap().label(), "Alt+M");
+        assert_eq!(
+            LeaderKey::parse("ctrl-space").unwrap().label(),
+            "Ctrl+Space"
+        );
         assert!(LeaderKey::parse("").is_none());
         assert!(
             LeaderKey::parse("f").is_none(),

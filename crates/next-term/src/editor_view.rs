@@ -1,5 +1,5 @@
-//! A pane for editing a file: Vim-style editing, syntax highlighting, git
-//! change markers and an inline diff view.
+//! A pane for editing a file: Vim-style or VS Code-style editing, syntax
+//! highlighting, git change markers and an inline diff view.
 //!
 //! This view is the glue between `nt_editor` (editing rules), `nt_syntax`
 //! (highlighting) and the screen:
@@ -9,6 +9,12 @@
 //!   the rest. (`Space` in Normal mode starts a Spacemacs-style leader
 //!   sequence; the workspace handles those, see `leader.rs`. This view
 //!   tells it when Space is free through its key context, `vim_normal`.)
+//! - **Keymap**: Vim (modal) or VS Code (always typing, Shift selects).
+//!   The key context gets `vscode` in VS Code mode, which enables VS
+//!   Code's shortcuts (actions.rs); this view runs them on the editor.
+//! - **Mouse**: click places the cursor, drag selects, double-click selects
+//!   a word, triple-click a line, Shift+click extends; right-click asks the
+//!   workspace for the editor menu.
 //! - **Highlighting** and **git markers** are recomputed on a background
 //!   thread after each change, so typing never waits for them.
 //! - **Drawing** builds only the visible lines (`uniform_list`), so huge
@@ -25,17 +31,20 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle,
     InteractiveElement as _, IntoElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Point, Render, Rgba, ScrollStrategy, Styled as _, StyledText, Task,
-    UniformListScrollHandle, Window, canvas, div, point, px, uniform_list,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, Rgba, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Task, UniformListScrollHandle,
+    Window, canvas, div, point, px, uniform_list,
 };
 use nt_editor::{
-    Buffer, DiffRow, DiffRowKind, Editor, EditorEvent, Key, KeyPress, LineChanges, LineStatus,
-    Mode, Position, diff_rows, git_head_text,
+    Buffer, DiffRow, DiffRowKind, Editor, EditorEvent, Key, KeyPress, Keymap, LineChanges,
+    LineStatus, Mode, Position, diff_rows, git_head_text,
 };
 use nt_syntax::{LanguageSpec, LineSpan, SyntaxSet, spans_by_line};
 
 use crate::actions::{
-    Copy, CopyFilePath, Paste, Save, ToggleDiff, ToggleLineNumbers, ToggleWhitespace,
+    Copy, CopyFilePath, Cut, DeleteLine, FindInFile, FindNext, FindPrevious, GoToLine, Paste, Redo,
+    Save, SelectAll, SelectLine, ToggleComment, ToggleDiff, ToggleKeymap, ToggleLineNumbers,
+    ToggleWhitespace, Undo,
 };
 use crate::chrome;
 use crate::editor_line::{DisplayLine, layout_line};
@@ -51,6 +60,8 @@ pub enum EditorViewEvent {
     TitleChanged,
     /// Close this pane (`:q`, `:wq`, ...).
     Close,
+    /// Right-click at this window position: show the editor menu.
+    ContextMenu(Point<Pixels>),
 }
 
 /// An editor pane.
@@ -98,6 +109,11 @@ pub struct EditorView {
     transient_message: Option<String>,
     /// Set after a first close request with unsaved changes.
     close_warned: bool,
+    /// Vim or VS Code keys (applied to the editor once loaded).
+    keymap: Keymap,
+    /// The left mouse button went down on the text and is still held:
+    /// moving the mouse selects.
+    dragging: bool,
     /// Whether the buffer was modified at the last check (to notice changes).
     was_modified: bool,
 
@@ -127,6 +143,7 @@ impl EditorView {
         font: FontSettings,
         syntax: Arc<SyntaxSet>,
         show_whitespace: bool,
+        keymap: Keymap,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -150,6 +167,8 @@ impl EditorView {
             pending_cursor: None,
             transient_message: None,
             close_warned: false,
+            keymap,
+            dragging: false,
             was_modified: false,
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -206,11 +225,24 @@ impl EditorView {
         cx.notify();
     }
 
-    /// The key context: `Editor`, plus `vim_normal` while Space is free for
-    /// leader keys (Normal mode, nothing half typed).
+    /// Switches between Vim and VS Code keys.
+    pub fn set_keymap(&mut self, keymap: Keymap, cx: &mut Context<Self>) {
+        self.keymap = keymap;
+        if let Some(editor) = &mut self.editor {
+            editor.set_keymap(keymap);
+        }
+        cx.notify();
+    }
+
+    /// The key context: `Editor`; `vscode` in VS Code mode; `vim_normal`
+    /// while Space is free for leader keys (Normal mode, nothing half
+    /// typed).
     fn key_context(&self) -> KeyContext {
         let mut context = KeyContext::default();
         context.add("Editor");
+        if self.keymap == Keymap::VsCode {
+            context.add("vscode");
+        }
         let space_is_free = self
             .editor
             .as_ref()
@@ -249,7 +281,9 @@ impl EditorView {
             let _ = this.update(cx, |view, cx| {
                 match buffer {
                     Ok(buffer) => {
-                        view.editor = Some(Editor::new(buffer));
+                        let mut editor = Editor::new(buffer);
+                        editor.set_keymap(view.keymap);
+                        view.editor = Some(editor);
                         if let Some(position) = view.pending_cursor.take() {
                             view.go_to(position, cx);
                         }
@@ -328,11 +362,18 @@ impl EditorView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        // Cmd (macOS) / Super (Linux) combinations are app shortcuts.
-        if keystroke.modifiers.platform {
-            return;
-        }
-        let Some(press) = to_key_press(keystroke) else {
+        let press = if keystroke.modifiers.platform {
+            // Cmd (macOS) / Super (Linux) combinations are app shortcuts,
+            // except Cmd+arrows in VS Code mode (line start/end, file
+            // start/end, as on macOS).
+            match self.keymap {
+                Keymap::VsCode => platform_arrow(keystroke),
+                Keymap::Vim => None,
+            }
+        } else {
+            to_key_press(keystroke)
+        };
+        let Some(press) = press else {
             return;
         };
         self.transient_message = None;
@@ -428,18 +469,81 @@ impl EditorView {
         cx.emit(EditorViewEvent::Focused);
     }
 
-    /// A click on text line `line`: moves the cursor there.
-    fn click_line(&mut self, line: usize, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+    /// Right-click: focus, then ask the workspace for the editor menu.
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        cx.emit(EditorViewEvent::Focused);
+        cx.emit(EditorViewEvent::ContextMenu(event.position));
+    }
+
+    /// The text position under window x-coordinate `x` on line `line`.
+    /// Past the end of the line, it's the line's end.
+    fn position_at(&self, line: usize, x: Pixels, window: &mut Window) -> Option<Position> {
+        let editor = self.editor.as_ref()?;
         let metrics = CellMetrics::measure(&self.font, window);
         let gutter = self.gutter_width(metrics);
         let text_x = f32::from(x - self.origin.get().x - gutter).max(0.0);
-        let display_column = (text_x / f32::from(metrics.width)) as usize;
-        let Some(editor) = &mut self.editor else {
+        // Round to the nearest gap between chars, as text editors do.
+        let display_column = (text_x / f32::from(metrics.width) + 0.5) as usize;
+        let raw = editor.buffer().line(line);
+        let length = raw.chars().count();
+        let layout = layout_line(&raw, &[], None, None, false);
+        let column = if display_column >= layout.column_of(length) {
+            length
+        } else {
+            layout.index_at(display_column)
+        };
+        Some(Position::new(line, column))
+    }
+
+    /// The left button went down on text line `line`: place the cursor
+    /// (2 clicks: the word, 3: the line; Shift: extend the selection).
+    fn press_line(
+        &mut self,
+        line: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(position) = self.position_at(line, event.position.x, window) else {
             return;
         };
-        let layout = layout_line(&editor.buffer().line(line), &[], None, None, false);
-        editor.set_cursor(Position::new(line, layout.index_at(display_column)));
+        self.dragging = true;
+        if let Some(editor) = &mut self.editor {
+            editor.mouse_down(position, event.click_count, event.modifiers.shift);
+        }
         cx.notify();
+    }
+
+    /// The mouse moved over text line `line`: while dragging, select to it.
+    fn drag_over_line(
+        &mut self,
+        line: usize,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dragging {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.dragging = false; // Released outside the pane.
+            return;
+        }
+        let Some(position) = self.position_at(line, event.position.x, window) else {
+            return;
+        };
+        if let Some(editor) = &mut self.editor
+            && editor.cursor() != position
+        {
+            editor.mouse_drag(position);
+            cx.notify();
+        }
     }
 
     // ----- Actions --------------------------------------------------------------
@@ -476,15 +580,75 @@ impl EditorView {
         self.set_message(format!("Copied {path}"), cx);
     }
 
-    /// Copy: in Visual mode, yanks the selection (which also goes to the
-    /// system clipboard).
+    /// Copy: the selection (VS Code: the line, if nothing is selected).
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = &mut self.editor
-            && matches!(editor.mode(), Mode::Visual | Mode::VisualLine)
-        {
-            editor.handle_key(KeyPress::plain(Key::Char('y')));
+        let text = self.editor.as_mut().and_then(Editor::copy_selection);
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        self.after_edit(cx);
+    }
+
+    /// Cut: like copy, then deletes it.
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.as_mut().and_then(Editor::cut_selection);
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        self.after_edit(cx);
+    }
+
+    /// Runs `command` on the editor (if loaded), then updates the view.
+    fn edit(&mut self, cx: &mut Context<Self>, command: impl FnOnce(&mut Editor)) {
+        if let Some(editor) = &mut self.editor {
+            self.transient_message = None;
+            command(editor);
             self.after_edit(cx);
         }
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Editor::undo);
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Editor::redo);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Editor::select_all);
+    }
+
+    fn select_line(&mut self, _: &SelectLine, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Editor::select_line);
+    }
+
+    fn delete_line(&mut self, _: &DeleteLine, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Editor::delete_lines);
+    }
+
+    /// Ctrl+/: comments the lines out (or in), with the language's marker.
+    fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+        match comment_prefix(self.language) {
+            Some(prefix) => self.edit(cx, |editor| editor.toggle_comment(prefix)),
+            None => self.set_message("This file type has no line comments".into(), cx),
+        }
+    }
+
+    fn find_in_file(&mut self, _: &FindInFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Editor::start_find);
+    }
+
+    fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, |editor| editor.find_next(true));
+    }
+
+    fn find_previous(&mut self, _: &FindPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, |editor| editor.find_next(false));
+    }
+
+    fn go_to_line(&mut self, _: &GoToLine, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Editor::start_go_to_line);
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
@@ -617,11 +781,16 @@ impl EditorView {
                     .whitespace_nowrap()
                     .child(gutter_element)
                     .child(text_area)
-                    // Clicking a line puts the cursor where you clicked.
+                    // Clicking puts the cursor there; dragging selects.
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.click_line(line, event.position.x, window, cx);
+                            this.press_line(line, event, window, cx);
+                        }),
+                    )
+                    .on_mouse_move(
+                        cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                            this.drag_over_line(line, event, window, cx);
                         }),
                     );
                 if is_cursor_line && is_focused {
@@ -708,23 +877,36 @@ impl EditorView {
 
         let (mode_name, mode_color) = if self.diff_view.is_some() {
             ("DIFF", syntax_theme::added())
+        } else if self.keymap == Keymap::VsCode {
+            (
+                editor.mode_name(),
+                syntax_theme::color(nt_syntax::HighlightKind::Type),
+            )
         } else {
             (editor.mode_name(), mode_color(editor.mode()))
         };
+        // The mode badge; clicking it switches Vim <-> VS Code keys.
         bar = bar.child(
             div()
+                .id("editor-mode")
                 .px_2()
                 .h_full()
                 .flex()
                 .items_center()
                 .bg(mode_color)
                 .text_color(chrome::text_on_accent())
-                .child(mode_name),
+                .cursor_pointer()
+                .child(mode_name)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleKeymap), cx)),
         );
 
         // Middle: command line, leader hints, a message, or nothing.
         let middle = if let Some((prompt, text)) = editor.command_line() {
-            format!("{prompt}{text}")
+            match (self.keymap, prompt) {
+                (Keymap::VsCode, '/') => format!("Find: {text}▏  (Enter: next match, Esc: cancel)"),
+                (Keymap::VsCode, _) => format!("Go to line: {text}▏"),
+                _ => format!("{prompt}{text}"),
+            }
         } else if self.diff_view.is_some() {
             "Diff against HEAD (Esc or q to close)".to_string()
         } else if let Some(message) = self.transient_message.as_deref().or(editor.message()) {
@@ -763,13 +945,29 @@ impl Render for EditorView {
             .text_size(self.font.size)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.dragging = false),
+            )
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::toggle_whitespace))
             .on_action(cx.listener(Self::toggle_line_numbers))
             .on_action(cx.listener(Self::copy_file_path))
             .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::paste));
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::select_line))
+            .on_action(cx.listener(Self::delete_line))
+            .on_action(cx.listener(Self::toggle_comment))
+            .on_action(cx.listener(Self::find_in_file))
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::find_previous))
+            .on_action(cx.listener(Self::go_to_line));
 
         let body = if let Some(error) = &self.load_error {
             div()
@@ -843,6 +1041,33 @@ fn styled_text(layout: &DisplayLine) -> StyledText {
     StyledText::new(layout.text.clone()).with_highlights(highlights)
 }
 
+/// The line-comment marker of a language, if it has line comments.
+fn comment_prefix(language: Option<&LanguageSpec>) -> Option<&'static str> {
+    match language?.name {
+        "rust" | "c" | "cpp" | "go" | "javascript" | "typescript" | "tsx" => Some("//"),
+        "bash" | "python" | "toml" | "yaml" | "make" | "cmake" | "bitbake" => Some("#"),
+        _ => None,
+    }
+}
+
+/// macOS's Cmd+arrows in VS Code mode, as the keys they stand for:
+/// Cmd+Left/Right = Home/End, Cmd+Up/Down = start/end of the file.
+/// Shift still selects.
+fn platform_arrow(keystroke: &gpui::Keystroke) -> Option<KeyPress> {
+    let press = match keystroke.key.as_str() {
+        "left" => KeyPress::plain(Key::Home),
+        "right" => KeyPress::plain(Key::End),
+        "up" => KeyPress::ctrl(Key::Home),
+        "down" => KeyPress::ctrl(Key::End),
+        _ => return None,
+    };
+    Some(if keystroke.modifiers.shift {
+        press.shifted()
+    } else {
+        press
+    })
+}
+
 /// Translates a GPUI keystroke into an editor key press.
 fn to_key_press(keystroke: &gpui::Keystroke) -> Option<KeyPress> {
     let ctrl = keystroke.modifiers.control;
@@ -877,7 +1102,12 @@ fn to_key_press(keystroke: &gpui::Keystroke) -> Option<KeyPress> {
             Key::Char(ch)
         }
     };
-    Some(KeyPress { key, ctrl })
+    Some(KeyPress {
+        key,
+        ctrl,
+        shift: keystroke.modifiers.shift,
+        alt: keystroke.modifiers.alt,
+    })
 }
 
 /// Status line colour for each mode.

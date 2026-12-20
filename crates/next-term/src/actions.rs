@@ -12,14 +12,18 @@
 //! - `"FileTree"`: while the sidebar is focused. Plain letters (j, k, ...)
 //!   are safe there, unlike in a terminal;
 //! - `"Editor"`: while an editor is focused. Its Vim keys are handled by
-//!   the editor itself; only app-style shortcuts (save, copy, ...) are here.
+//!   the editor itself; only app-style shortcuts (save, copy, ...) are here;
+//! - `"Editor && vscode"`: an editor in VS Code mode, with VS Code's
+//!   shortcuts (Cmd on macOS, Ctrl on Linux). There, some window-wide keys
+//!   (Alt+arrows, Ctrl+Shift+arrows) are switched off with `NoAction`, so
+//!   the editor gets them as in VS Code (move lines, select by word).
 //!
 //! The shortcuts follow Terminator's defaults on both macOS and Linux, so
 //! muscle memory carries over. Ctrl+Shift+<letter> combinations are safe
 //! because shells don't use them. macOS also gets the usual Cmd+C, Cmd+V
 //! and Cmd+Q.
 
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, KeyBinding, NoAction, actions};
 
 // App-wide commands.
 actions!(app, [Quit, ToggleFullScreen]);
@@ -78,6 +82,8 @@ actions!(
         FocusPane7,
         FocusPane8,
         FocusPane9,
+        ToggleKeymap, // Vim <-> VS Code editing (SPC t v)
+        RevealInTree, // show the focused file in the file tree
     ]
 );
 
@@ -103,7 +109,19 @@ actions!(
         ToggleDiff,
         ToggleWhitespace,
         ToggleLineNumbers,
-        CopyFilePath
+        CopyFilePath,
+        // VS Code-style editing commands (also in the right-click menu).
+        Cut,
+        Undo,
+        Redo,
+        SelectAll,
+        ToggleComment,
+        FindInFile,
+        FindNext,
+        FindPrevious,
+        GoToLine,
+        DeleteLine,
+        SelectLine,
     ]
 );
 
@@ -199,6 +217,8 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-v", Paste, editor),
     ]);
 
+    bind_vscode_keys(cx);
+
     // The usual macOS shortcuts, alongside Terminator's.
     if cfg!(target_os = "macos") {
         cx.bind_keys([
@@ -221,4 +241,65 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("cmd-v", Paste, editor),
         ]);
     }
+}
+
+/// `primary!("c")`: VS Code's main modifier plus a key, as a key binding:
+/// "cmd-c" on macOS, "ctrl-c" on Linux (built at compile time, since key
+/// bindings take `'static` strings).
+#[cfg(target_os = "macos")]
+macro_rules! primary {
+    ($keys:literal) => {
+        concat!("cmd-", $keys)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary {
+    ($keys:literal) => {
+        concat!("ctrl-", $keys)
+    };
+}
+
+/// VS Code's shortcuts, for editors in VS Code mode. `primary` is Cmd on
+/// macOS and Ctrl on Linux, as in VS Code itself.
+fn bind_vscode_keys(cx: &mut App) {
+    let vscode = Some("Editor && vscode");
+    let mut bindings = vec![
+        KeyBinding::new(primary!("c"), Copy, vscode),
+        KeyBinding::new(primary!("x"), Cut, vscode),
+        KeyBinding::new(primary!("v"), Paste, vscode),
+        KeyBinding::new(primary!("z"), Undo, vscode),
+        KeyBinding::new(primary!("shift-z"), Redo, vscode),
+        KeyBinding::new(primary!("a"), SelectAll, vscode),
+        KeyBinding::new(primary!("/"), ToggleComment, vscode),
+        KeyBinding::new(primary!("f"), FindInFile, vscode),
+        KeyBinding::new("f3", FindNext, vscode),
+        KeyBinding::new("shift-f3", FindPrevious, vscode),
+        KeyBinding::new("ctrl-g", GoToLine, vscode),
+        KeyBinding::new(primary!("shift-k"), DeleteLine, vscode),
+        KeyBinding::new(primary!("l"), SelectLine, vscode),
+        KeyBinding::new(primary!("s"), Save, vscode),
+        // VS Code's window-level shortcuts.
+        KeyBinding::new(primary!("b"), ToggleFileTree, vscode),
+        KeyBinding::new(primary!("p"), FindFile, vscode),
+        KeyBinding::new(primary!("shift-p"), CommandPalette, vscode),
+        KeyBinding::new(primary!("shift-f"), SearchProject, vscode),
+        KeyBinding::new(primary!("w"), ClosePane, vscode),
+        // These keys are the editor's in VS Code (move or copy lines,
+        // select by word): switch off the window's pane focus / resize.
+        KeyBinding::new("alt-up", NoAction {}, vscode),
+        KeyBinding::new("alt-down", NoAction {}, vscode),
+        KeyBinding::new("alt-left", NoAction {}, vscode),
+        KeyBinding::new("alt-right", NoAction {}, vscode),
+        KeyBinding::new("ctrl-shift-left", NoAction {}, vscode),
+        KeyBinding::new("ctrl-shift-right", NoAction {}, vscode),
+        KeyBinding::new("ctrl-shift-up", NoAction {}, vscode),
+        KeyBinding::new("ctrl-shift-down", NoAction {}, vscode),
+    ];
+    if cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new("cmd-g", FindNext, vscode));
+        bindings.push(KeyBinding::new("cmd-shift-g", FindPrevious, vscode));
+    } else {
+        bindings.push(KeyBinding::new("ctrl-y", Redo, vscode));
+    }
+    cx.bind_keys(bindings);
 }

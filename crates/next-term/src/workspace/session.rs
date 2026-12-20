@@ -37,6 +37,9 @@ impl Workspace {
         if let Some(theme) = &session.theme {
             nt_theme::set_current(theme);
         }
+        if let Some(keymap) = session.keymap.as_deref().and_then(nt_editor::Keymap::parse) {
+            self.keymap = keymap;
+        }
         if let Some(root) = session.tree_root.as_deref().filter(|root| root.is_dir()) {
             self.file_tree
                 .update(cx, |tree, cx| tree.set_root(root, cx));
@@ -101,6 +104,9 @@ impl Workspace {
             .as_deref()
             .unwrap_or(nt_theme::THEMES[0].name);
         let theme = nt_theme::current().name;
+        // The same for the keymap.
+        let configured_keymap =
+            nt_editor::Keymap::parse(&self.config.editor.keymap).unwrap_or_default();
 
         let capture = |kind| {
             let tabs = self.views.tabs(kind)?;
@@ -109,6 +115,7 @@ impl Workspace {
         Session {
             version: FORMAT_VERSION,
             theme: (theme != configured).then(|| theme.to_string()),
+            keymap: (self.keymap != configured_keymap).then(|| self.keymap.name().to_string()),
             active_view: match self.views.active_kind() {
                 ViewKind::Terminals => ViewState::Terminals,
                 ViewKind::Code => ViewState::Code,

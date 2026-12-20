@@ -15,5 +15,5 @@ pub mod motion;
 
 pub use buffer::Buffer;
 pub use diff::{DiffRow, DiffRowKind, LineChanges, LineStatus, diff_rows, git_head_text};
-pub use editor::{CommandKind, Editor, EditorEvent, Key, KeyPress, Mode, Selection};
+pub use editor::{CommandKind, Editor, EditorEvent, Key, KeyPress, Keymap, Mode, Selection};
 pub use motion::Position;

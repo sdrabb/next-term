@@ -46,7 +46,7 @@ pub struct Config {
     /// last conversation. See [`AgentConfig`].
     pub agents: Vec<AgentConfig>,
     /// A second leader key that works everywhere, terminals included
-    /// (where Space must type a space), e.g. "ctrl-f". Pressing it twice
+    /// (where Space must type a space), e.g. "ctrl-space". Pressing it twice
     /// sends it to the program. Empty to turn it off.
     pub leader_key: String,
 }
@@ -114,7 +114,7 @@ impl Default for Config {
             editor: EditorConfig::default(),
             theme: None,
             agents: AgentConfig::defaults(),
-            leader_key: "ctrl-f".to_string(),
+            leader_key: "ctrl-space".to_string(),
         }
     }
 }
@@ -126,12 +126,17 @@ pub struct EditorConfig {
     /// Show spaces as `·` and tabs as `→`, faintly, like VS Code's
     /// "render whitespace". Toggle while editing with `SPC t w`.
     pub render_whitespace: bool,
+    /// How keys work in the editor: "vim" (modal, the default) or
+    /// "vscode" (always typing; Shift selects; VS Code's shortcuts).
+    /// Switch while working with `SPC t v`.
+    pub keymap: String,
 }
 
 impl Default for EditorConfig {
     fn default() -> Self {
         Self {
             render_whitespace: true,
+            keymap: "vim".to_string(),
         }
     }
 }

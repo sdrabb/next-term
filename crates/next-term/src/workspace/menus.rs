@@ -1,22 +1,35 @@
-//! The right-click menu of terminal panes.
+//! The right-click menus of panes: terminals and editors.
 //!
 //! Every entry runs the same action as its keyboard shortcut (shown next
-//! to it), on the terminal that was right-clicked.
+//! to it), on the pane that was right-clicked: the pane is focused first,
+//! then the action is dispatched, exactly as if the shortcut was pressed.
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, Pixels, Point, Styled as _, Window, anchored,
     div, px,
 };
+use nt_editor::Keymap;
 use nt_workspace::PaneId;
 
 use super::Workspace;
 use crate::actions::{
-    BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, DecreaseFontSize,
-    IncreaseFontSize, NewTab, Paste, ResetFontSize, ResetTerminal, SelectTheme, ShowInCode,
-    SplitHorizontally, SplitVertically, ToggleMaximize,
+    BroadcastAll, BroadcastOff, ClearScrollback, ClosePane, Copy, CopyFilePath, Cut,
+    DecreaseFontSize, DeleteLine, FindInFile, GoToLine, IncreaseFontSize, NewTab, Paste, Redo,
+    ResetFontSize, ResetTerminal, RevealInTree, SelectAll, SelectTheme, ShowInCode,
+    SplitHorizontally, SplitVertically, ToggleComment, ToggleDiff, ToggleKeymap, ToggleMaximize,
+    Undo,
 };
 use crate::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry};
+
+/// "Ctrl" or "Cmd": VS Code's main modifier on this system, for labels.
+fn primary() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
+}
 
 impl Workspace {
     /// The entries of a terminal's menu.
@@ -61,6 +74,46 @@ impl Workspace {
         ]
     }
 
+    /// The entries of an editor's menu, with the shortcuts of the current
+    /// keymap.
+    fn editor_menu_entries(&self) -> Vec<MenuEntry> {
+        // (VS Code shortcut, Vim key) for each command.
+        let vscode = self.keymap == Keymap::VsCode;
+        let key = |vscode_keys: &str, vim_keys: &str| {
+            if vscode {
+                vscode_keys.replace("Mod", primary())
+            } else {
+                vim_keys.to_string()
+            }
+        };
+        let switch_label = if vscode {
+            "Switch to Vim keys"
+        } else {
+            "Switch to VS Code keys"
+        };
+        vec![
+            MenuEntry::item("Cut", key("Mod+X", "d (Visual)"), Cut),
+            MenuEntry::item("Copy", key("Mod+C", "y (Visual)"), Copy),
+            MenuEntry::item("Paste", key("Mod+V", "Ctrl+Shift+V"), Paste),
+            MenuEntry::item("Select all", key("Mod+A", ""), SelectAll),
+            MenuEntry::Separator,
+            MenuEntry::item("Undo", key("Mod+Z", "u"), Undo),
+            MenuEntry::item("Redo", key("Mod+Shift+Z", "Ctrl+R"), Redo),
+            MenuEntry::Separator,
+            MenuEntry::item("Toggle comment", key("Mod+/", ""), ToggleComment),
+            MenuEntry::item("Delete line", key("Mod+Shift+K", "dd"), DeleteLine),
+            MenuEntry::item("Find…", key("Mod+F", "/"), FindInFile),
+            MenuEntry::item("Go to line…", key("Ctrl+G", ":"), GoToLine),
+            MenuEntry::Separator,
+            MenuEntry::item("Diff against last commit", "SPC g d", ToggleDiff),
+            MenuEntry::item("Show in file tree", "", RevealInTree),
+            MenuEntry::item("Copy file path", "SPC f y", CopyFilePath),
+            MenuEntry::Separator,
+            MenuEntry::item(switch_label, "SPC t v", ToggleKeymap),
+            MenuEntry::item("Close file", key("Mod+W", "SPC b d"), ClosePane),
+        ]
+    }
+
     /// Shows the menu for terminal pane `pane` at `position`.
     pub(super) fn show_terminal_menu(
         &mut self,
@@ -70,10 +123,35 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let entries = self.terminal_menu_entries();
+        self.show_pane_menu(pane, entries, position, window, cx);
+    }
+
+    /// Shows the menu for editor pane `pane` at `position`.
+    pub(super) fn show_editor_menu(
+        &mut self,
+        pane: PaneId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = self.editor_menu_entries();
+        self.show_pane_menu(pane, entries, position, window, cx);
+    }
+
+    /// Shows a menu of `entries` for `pane` at `position`. A chosen entry's
+    /// action runs on that pane.
+    fn show_pane_menu(
+        &mut self,
+        pane: PaneId,
+        entries: Vec<MenuEntry>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let menu = cx.new(|cx| ContextMenu::new(entries, cx));
         let subscription = cx.subscribe_in(&menu, window, move |this, _, event, window, cx| {
             this.context_menu = None;
-            // Back to the terminal first, so the action reaches it (and the
+            // Back to the pane first, so the action reaches it (and the
             // workspace above it), as if its shortcut had been pressed.
             this.on_pane_clicked(pane, cx);
             this.focus_active_pane(window, cx);
