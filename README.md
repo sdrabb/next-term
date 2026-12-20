@@ -49,24 +49,22 @@ GitHub to download them (in the browser, or with the `gh` command).
    ./next-term-v0.1.1-linux-x86_64/next-term ~/my/project
    ```
 
-4. **Optional: install it** so `next-term` works from anywhere, with an
-   entry in the applications menu:
+4. **Optional: install it** so `next-term` works from anywhere and is in
+   the Dash / applications menu with its icon (pin it with right-click ›
+   Pin to Dash):
 
    ```sh
-   mkdir -p ~/.local/bin ~/.local/share/applications
-   cp next-term-v0.1.1-linux-x86_64/next-term ~/.local/bin/
-   cat > ~/.local/share/applications/next-term.desktop <<'DESKTOP'
-   [Desktop Entry]
-   Type=Application
-   Name=next-term
-   Comment=Terminals, AI agents and code
-   Exec=next-term
-   Terminal=false
-   Categories=Development;TerminalEmulator;
-   DESKTOP
+   ./next-term-v0.1.1-linux-x86_64/install.sh
    ```
 
-   (`~/.local/bin` is on the PATH on Ubuntu after logging in again.)
+   From a clone, after `cargo build --release`:
+   `packaging/linux/install.sh`. Run it again after a rebuild to update;
+   `install.sh --uninstall` removes it. It puts the binary in
+   `~/.local/bin` (on the PATH on Ubuntu after logging in again), the
+   icon in `~/.local/share/icons` and `next-term.desktop` in
+   `~/.local/share/applications`. The window says it's `next-term`
+   (`StartupWMClass`), so even when started from a terminal it shows with
+   its icon, not as an unknown app.
 
 It works on both Wayland and X11 (Ubuntu's default session is Wayland).
 If it doesn't start, run it from a terminal with `RUST_LOG=info` to see
@@ -75,7 +73,12 @@ missing (step 1). On Linux, the shortcuts use Ctrl where macOS uses Cmd.
 
 ### macOS
 
-`macos-arm64` is for Apple Silicon, `macos-x86_64` for Intel. The binary
+`macos-arm64` is for Apple Silicon, `macos-x86_64` for Intel. The archive
+holds `next-term.app`, with its icon for the Dock, Launchpad and
+Spotlight: drag it to Applications (`cp -R next-term.app /Applications/`).
+From a clone, `packaging/macos/make-app.sh` makes it from
+`target/release/next-term`. Started as a bare binary from a terminal,
+macOS shows a generic icon in the Dock; started as the app, the real one. The binary
 isn't signed, so the first time macOS refuses to open it. Allow it with
 `xattr -d com.apple.quarantine ./next-term`, or in System Settings ›
 Privacy & Security.
@@ -238,9 +241,15 @@ Changes view; F9 or `q` goes back.
   Pull and Push buttons. A branch with no upstream is pushed to `origin`
   and tracks it. There's no terminal to type a password into, so use an
   SSH agent (`ssh-add`) or a git credential helper.
+- **Force push:** after an amend or a rebase a push is rejected; the view
+  then offers to force push (`y` / Enter), or use the **Force push…**
+  button. It uses `--force-with-lease`: refused if someone else pushed
+  to the branch since your last fetch, so their commits aren't lost.
 - **Commit:** `c` (or a click) goes to the commit message, and Ctrl+Enter
   (Cmd+Enter) commits. `a` or the Amend box amends the last commit (its
-  message is loaded to edit).
+  message is loaded to edit). The message area can be made **Smaller** (to one
+  line; again to restore) or **Bigger** with its buttons, or resized by
+  dragging the grip on its top edge.
 - **Edit a changed file:** `o` or `e`, the **Open in Code** button over
   the diff, or a double-click on a diff line opens the file in the Code
   view, with the cursor on that change (on the first change if you

@@ -133,6 +133,10 @@ impl ChangesView {
                     .child(remote_button("changes-fetch", "Fetch", Remote::Fetch))
                     .child(remote_button("changes-pull", "Pull", Remote::Pull))
                     .child(remote_button("changes-push", "Push", Remote::Push))
+                    .child(
+                        remote_button("changes-force-push", "Force push…", Remote::ForcePush)
+                            .text_color(syntax_theme::removed()),
+                    )
             })
             .child(
                 button("changes-refresh", "Refresh")
@@ -637,6 +641,45 @@ impl ChangesView {
                     .flex_col()
                     .gap_2()
                     .w(px(300.0))
+                    // Make the area small (one line) or big, or back.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .child(
+                                button(
+                                    "commit-smaller",
+                                    if self.commit_restore.is_some() { "▴ Restore" } else { "▾ Smaller" },
+                                )
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    match this.commit_restore.take() {
+                                        Some(height) => this.commit_height = height,
+                                        None => {
+                                            this.commit_restore = Some(this.commit_height);
+                                            this.commit_height = COMMIT_MIN_HEIGHT;
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(button("commit-bigger", "▴ Bigger").text_xs().on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let window_height = f32::from(window.viewport_size().height);
+                                    let room = (window_height - DIFF_MIN_HEIGHT).max(COMMIT_MIN_HEIGHT);
+                                    this.commit_restore = None;
+                                    this.commit_height = (this.commit_height + 120.0).min(room);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(chrome::hint_text())
+                                    .child("or drag the top edge"),
+                            ),
+                    )
                     .child(
                         div()
                             .id("amend")
@@ -717,6 +760,12 @@ impl ChangesView {
             .top(px(-HANDLE_SIZE / 2.0))
             .h(px(HANDLE_SIZE))
             .cursor_row_resize()
+            .flex()
+            .justify_center()
+            .items_center()
+            // A grip in the middle shows it can be dragged.
+            .child(div().w(px(48.0)).h(px(3.0)).rounded_sm().bg(chrome::hint_text()))
+            .hover(|style| style.bg(chrome::divider()))
             .on_drag(CommitResize, |_, _, _, cx| {
                 cx.stop_propagation();
                 cx.new(|_| gpui::Empty)
@@ -730,6 +779,7 @@ impl ChangesView {
                         .clamp(COMMIT_MIN_HEIGHT, room.max(COMMIT_MIN_HEIGHT));
                     if height != this.commit_height {
                         this.commit_height = height;
+                        this.commit_restore = None;
                         cx.notify();
                     }
                 },

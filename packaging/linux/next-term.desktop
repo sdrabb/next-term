@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=next-term
+GenericName=Terminal
+Comment=Terminals, AI agents and code
+Exec=next-term
+Icon=next-term
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;editor;git;
+StartupNotify=true
+StartupWMClass=next-term

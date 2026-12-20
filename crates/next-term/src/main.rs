@@ -52,6 +52,9 @@ mod workspace;
 use std::path::PathBuf;
 
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
+
+/// The desktop's name for the app (see packaging/linux/next-term.desktop).
+const APP_ID: &str = "next-term";
 use gpui_platform::application;
 use nt_config::Config;
 
@@ -76,6 +79,10 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1200.0), px(750.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // The window's class (X11 WM_CLASS, Wayland app id): it ties
+            // the window to next-term.desktop, so the Dash / taskbar shows
+            // its icon instead of a generic one.
+            app_id: Some(APP_ID.to_string()),
             ..WindowOptions::default()
         };
         // Opening a window finishes asynchronously; if it fails, the error

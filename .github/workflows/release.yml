@@ -82,6 +82,14 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/next-term" "dist/$name/"
           cp README.md "dist/$name/"
+          # Icon and desktop integration: on Linux an install script with
+          # the .desktop file and icons; on macOS a next-term.app bundle.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp packaging/linux/install.sh packaging/linux/next-term.desktop \
+              assets/icons/next-term.svg assets/icons/next-term-256.png "dist/$name/"
+          else
+            packaging/macos/make-app.sh "target/${{ matrix.target }}/release/next-term" "dist/$name"
+          fi
           tar -czf "dist/$name.tar.gz" -C dist "$name"
           echo "ARCHIVE=dist/$name.tar.gz" >> "$GITHUB_ENV"
 

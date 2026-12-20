@@ -278,6 +278,39 @@ impl Repository {
         self.network(&["push", "--set-upstream", &remote, "HEAD"])
     }
 
+    /// Force-pushes the branch (after an amend or a rebase), safely:
+    /// `--force-with-lease` refuses if the remote branch has commits this
+    /// repository hasn't fetched (someone else pushed), so nothing of
+    /// theirs is lost. Sets the upstream if there is none, as [`push`].
+    ///
+    /// [`push`]: Repository::push
+    pub fn force_push(&self) -> anyhow::Result<String> {
+        let has_upstream = self
+            .git(&["rev-parse", "--abbrev-ref", "@{upstream}"])
+            .is_ok();
+        if has_upstream {
+            return self.network(&["push", "--force-with-lease"]);
+        }
+        let remotes = self.git(&["remote"])?;
+        let remote = remotes
+            .lines()
+            .find(|name| *name == "origin")
+            .or_else(|| remotes.lines().next())
+            .context("this repository has no remote to push to")?
+            .to_string();
+        self.network(&["push", "--force-with-lease", "--set-upstream", &remote, "HEAD"])
+    }
+
+    /// Whether a push failed because the remote has commits the branch
+    /// doesn't (a force push would overwrite them).
+    pub fn is_rejected_push(error: &str) -> bool {
+        // ("stale info" is a force push's lease failing: not offered again.)
+        !error.contains("stale info")
+            && ["non-fast-forward", "fetch first", "[rejected]", "Updates were rejected"]
+                .iter()
+                .any(|sign| error.contains(sign))
+    }
+
     /// Pulls the branch's upstream (merging, without opening an editor).
     pub fn pull(&self) -> anyhow::Result<String> {
         self.network(&["pull", "--no-edit"])
@@ -476,6 +509,27 @@ mod tests {
         assert_eq!(repo.stage_lines_of_file("file.txt", 10, 10).unwrap(), 1);
         let staged = repo.git(&["diff", "--cached"]).unwrap();
         assert!(staged.contains("-line 10") && !staged.contains("TWO"), "{staged}");
+    }
+
+    #[test]
+    fn force_push_replaces_a_rewritten_branch() {
+        let Some((folder, repo)) = repository("one\n") else { return };
+        let remote = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            Command::new("git").arg("-C").arg(dir).args(args).output().unwrap()
+        };
+        git(remote.path(), &["init", "-q", "--bare"]);
+        git(folder.path(), &["remote", "add", "origin", remote.path().to_str().unwrap()]);
+        repo.push().unwrap();
+        // Rewrite the pushed commit: a plain push is rejected...
+        git(folder.path(), &["commit", "-q", "--amend", "-m", "rewritten"]);
+        let error = format!("{:#}", repo.push().unwrap_err());
+        assert!(Repository::is_rejected_push(&error), "{error}");
+        // ...a force push isn't.
+        repo.force_push().unwrap();
+        let remote_log = git(remote.path(), &["log", "--format=%s", "-1"]);
+        assert_eq!(String::from_utf8_lossy(&remote_log.stdout).trim(), "rewritten");
+        assert!(!Repository::is_rejected_push("! [rejected] main -> main (stale info)"));
     }
 
     /// Twenty numbered lines.

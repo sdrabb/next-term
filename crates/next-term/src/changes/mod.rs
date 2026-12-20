@@ -107,6 +107,8 @@ enum Remote {
     Fetch,
     Pull,
     Push,
+    /// `push --force-with-lease`, after asking.
+    ForcePush,
 }
 
 /// The Changes view.
@@ -132,6 +134,8 @@ pub struct ChangesView {
     /// pixels (their edges can be dragged; see `render.rs`).
     list_width: f32,
     commit_height: f32,
+    /// The height before the commit area was collapsed (to restore it).
+    commit_restore: Option<f32>,
     /// The Unstaged list's share of the lists' height (the line between
     /// them can be dragged).
     unstaged_share: f32,
@@ -195,6 +199,7 @@ impl ChangesView {
             dragging: false,
             list_width: render::LIST_WIDTH,
             commit_height: render::COMMIT_HEIGHT,
+            commit_restore: None,
             unstaged_share: 0.5,
             focus: Focus::Files,
             message: None,
@@ -519,7 +524,21 @@ impl ChangesView {
                 match result {
                     Ok(text) if text.is_empty() => this.message = None,
                     Ok(text) => this.message = Some((text, false)),
-                    Err(error) => this.show_error(format!("{error:#}")),
+                    Err(error) => {
+                        let text = format!("{error:#}");
+                        // The remote has commits we don't (after an amend
+                        // or a rebase): offer to force push.
+                        if Repository::is_rejected_push(&text) && text.contains("push") {
+                            this.show_error("Push rejected: the remote branch has commits yours doesn't".into());
+                            this.ask_force_push(Some("Push was rejected."), cx);
+                        } else if text.contains("stale info") {
+                            this.show_error(
+                                "Force push refused: someone pushed to the remote branch since your last fetch. Fetch (f), look at their commits, then decide".into(),
+                            );
+                        } else {
+                            this.show_error(text);
+                        }
+                    }
                 }
                 this.refresh(cx);
                 cx.notify();
@@ -701,17 +720,21 @@ impl ChangesView {
         if self.repo.is_none() || self.git_task.is_some() {
             return;
         }
+        if remote == Remote::ForcePush {
+            self.ask_force_push(None, cx);
+            return;
+        }
         let (doing, done) = match remote {
             Remote::Fetch => ("Fetching…", "Fetched"),
             Remote::Pull => ("Pulling…", "Pulled"),
-            Remote::Push => ("Pushing…", "Pushed"),
+            Remote::Push | Remote::ForcePush => ("Pushing…", "Pushed"),
         };
         self.message = Some((doing.to_string(), false));
         self.run_git(cx, move |repo| {
             let said = match remote {
                 Remote::Fetch => repo.fetch()?,
                 Remote::Pull => repo.pull()?,
-                Remote::Push => repo.push()?,
+                Remote::Push | Remote::ForcePush => repo.push()?,
             };
             Ok(if said.is_empty() {
                 done.to_string()
@@ -720,6 +743,24 @@ impl ChangesView {
             })
         });
         cx.notify();
+    }
+
+    /// Asks before force-pushing the branch (`--force-with-lease`); `why`
+    /// is said first (a rejected push).
+    fn ask_force_push(&mut self, why: Option<&str>, cx: &mut Context<Self>) {
+        let branch = self.branch.clone();
+        let text = format!(
+            "{}Force push {branch}? It replaces the remote branch with yours (refused if someone else pushed since your last fetch)",
+            why.map(|why| format!("{why} ")).unwrap_or_default()
+        );
+        self.ask(
+            text,
+            |repo| {
+                let said = repo.force_push()?;
+                Ok(if said.is_empty() { "Force-pushed".into() } else { format!("Force-pushed: {said}") })
+            },
+            cx,
+        );
     }
 
     /// Commits the staged changes with the commit box's message.
