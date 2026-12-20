@@ -18,6 +18,8 @@ use std::io::Write as _;
 use std::ops::Range;
 use std::process::{Command, Stdio};
 
+use nt_syntax::{HighlightKind, LineSpan};
+
 use crate::editor_line::TAB_WIDTH;
 
 /// One line shown in Analyze mode.
@@ -279,9 +281,73 @@ pub fn display_text(text: &str, matches: &[Range<usize>]) -> (String, Vec<Range<
     (out, moved)
 }
 
+/// The syntax colours of `text`, a line of the file with these `spans`,
+/// as ranges of its display text. Spans that don't fit it are left out.
+pub fn display_spans(text: &str, spans: &[LineSpan]) -> Vec<(Range<usize>, HighlightKind)> {
+    let (ranges, kinds): (Vec<_>, Vec<_>) = spans
+        .iter()
+        .filter(|span| text.is_char_boundary(span.range.start) && text.is_char_boundary(span.range.end))
+        .map(|span| (span.range.clone(), span.kind))
+        .unzip();
+    display_text(text, &ranges).1.into_iter().zip(kinds).collect()
+}
+
+/// `colors` without the parts inside `matches` (in order, not
+/// overlapping), which are drawn in their own style.
+pub fn outside_matches(
+    colors: Vec<(Range<usize>, HighlightKind)>,
+    matches: &[Range<usize>],
+) -> Vec<(Range<usize>, HighlightKind)> {
+    let mut parts = Vec::with_capacity(colors.len());
+    for (range, kind) in colors {
+        let mut start = range.start;
+        for found in matches.iter().filter(|found| found.start < range.end && found.end > range.start) {
+            if found.start > start {
+                parts.push((start..found.start, kind));
+            }
+            start = start.max(found.end);
+        }
+        if start < range.end {
+            parts.push((start..range.end, kind));
+        }
+    }
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syntax_colours_follow_the_display_text() {
+        let span = |range, kind| LineSpan { range, kind };
+        let spans = [
+            span(0..5, HighlightKind::Number),
+            span(6..11, HighlightKind::Keyword),
+            span(9..40, HighlightKind::String), // Not this text's.
+        ];
+        assert_eq!(
+            display_spans("12:00 error", &spans),
+            [(0..5, HighlightKind::Number), (6..11, HighlightKind::Keyword)]
+        );
+        // The tab takes three columns: what follows moves.
+        assert_eq!(
+            display_spans("12:00\terror", &spans),
+            [(0..5, HighlightKind::Number), (8..13, HighlightKind::Keyword)]
+        );
+    }
+
+    #[test]
+    fn matches_are_cut_out_of_the_colours() {
+        let colors = vec![(0..10, HighlightKind::Number), (12..20, HighlightKind::Keyword)];
+        // Inside one colour, across two, and outside all.
+        assert_eq!(
+            outside_matches(colors.clone(), &[2..4, 8..14, 30..32]),
+            [(0..2, HighlightKind::Number), (4..8, HighlightKind::Number), (14..20, HighlightKind::Keyword)]
+        );
+        assert_eq!(outside_matches(colors.clone(), &[0..20]), []);
+        assert_eq!(outside_matches(colors.clone(), &[]), colors);
+    }
 
     #[test]
     fn splits_like_a_shell() {

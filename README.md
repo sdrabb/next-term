@@ -318,8 +318,8 @@ same way, or with Esc / `q`. The file is read-only there.
 - `/` (or `|`) types a grep: its options and pattern, as you would after
   `grep` in a shell, e.g. `-i error`, `-v debug`, `-E "disk (full|gone)"`,
   `-w id`, `-C 2 panic`. The lines update as you type: only the matching
-  ones stay, with their line numbers in the file and the matches
-  highlighted. Enter keeps the grep, Esc drops it.
+  ones stay, with their line numbers in the file, their syntax or log
+  colours, and the matches highlighted. Enter keeps the grep, Esc drops it.
 - Each grep narrows the previous one, like a pipe:
   `grep -i error | grep -v timeout`. Backspace (or `u`) undoes the last
   one, `c` clears them all.

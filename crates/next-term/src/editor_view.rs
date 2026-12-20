@@ -1339,7 +1339,22 @@ impl EditorView {
                     .line
                     .map_or(" ".repeat(digits), |line| format!("{:>digits$}", line + 1));
                 let (text, matches) = analyze::display_text(&row.text, &row.matches);
-                let highlights = matches.into_iter().map(|range| (range, match_style));
+                // The file's own colours (code, logs), as in the editor, and
+                // the matches in theirs. Context lines stay dimmed.
+                let spans = row
+                    .line
+                    .filter(|_| !row.context)
+                    .and_then(|line| self.highlights.get(line))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                // Cut, as GPUI combines overlapping styles in any order.
+                let colors = analyze::outside_matches(analyze::display_spans(&row.text, spans), &matches);
+                let colors = colors.into_iter().map(|(range, kind)| {
+                    let color = Some(syntax_theme::color(kind).into());
+                    (range, HighlightStyle { color, ..HighlightStyle::default() })
+                });
+                let matches = matches.into_iter().map(|range| (range, match_style));
+                let highlights: Vec<_> = gpui::combine_highlights(colors, matches).collect();
                 let text_color = if row.context {
                     syntax_theme::line_number()
                 } else {
