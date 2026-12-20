@@ -48,6 +48,7 @@ actions!(
         BroadcastAll,
         BroadcastOff,
         ToggleFileTree,
+        SwitchView, // F8: Terminals <-> Code
     ]
 );
 
@@ -131,6 +132,9 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-0", ResetFontSize, terminal),
         // Project file tree: show/hide and focus it.
         KeyBinding::new("ctrl-shift-b", ToggleFileTree, workspace),
+        // Not a Terminator shortcut: switches between the Terminals view
+        // (agent sessions) and the Code view (file tree and editors).
+        KeyBinding::new("f8", SwitchView, workspace),
         // File tree navigation (Vim keys and arrows).
         KeyBinding::new("j", SelectNext, file_tree),
         KeyBinding::new("down", SelectNext, file_tree),

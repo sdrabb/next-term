@@ -21,12 +21,25 @@ must be installed (for the Metal shader compiler).
 cargo run --release -- [PROJECT_FOLDER]   # default: the current folder
 ```
 
+## Two views: Terminals and Code (F8)
+
+The window has two views, each with its own tabs and splits:
+
+- **Terminals**: your shells and AI agent sessions (claude, pi, copilot, ...).
+  Ctrl+Shift+T opens another session in a new tab.
+- **Code**: the project file tree and editors.
+
+**F8** switches between them (or click their names in the bar at the top).
+Each view keeps its tabs, splits and focus while you're in the other.
+Opening a file from the tree goes to the Code view.
+
 ## Shortcuts
 
 Terminator's defaults, on macOS and Linux alike.
 
 | Action | Shortcut |
 |---|---|
+| Switch Terminals / Code view | F8 (not a Terminator key) |
 | Split top/bottom | Ctrl+Shift+O |
 | Split left/right | Ctrl+Shift+E |
 | Close pane | Ctrl+Shift+W |
@@ -61,10 +74,11 @@ Normal mode:
 | Commands | `:w`, `:q`, `:q!`, `:wq`, `:x`, `:<line>` |
 | Save | Ctrl+S (Cmd+S on macOS), `SPC f s` |
 | Diff against the last commit | Ctrl+Shift+D or `SPC g d` (Esc closes) |
-| Other leader keys | `SPC f t` file tree, `SPC w d` close pane |
+| Other leader keys | `SPC f t` file tree, `SPC t w` whitespace marks, `SPC w d` close pane |
 
 The gutter marks lines changed since the last git commit: green for added,
-blue for modified, red where lines were deleted. Closing an editor with
+blue for modified, red where lines were deleted. Spaces and tabs show as
+faint `·` and `→` marks (setting `render_whitespace`, or `SPC t w`). Closing an editor with
 unsaved changes warns first; close again to discard them.
 
 Highlighted languages: Rust, C, C++, Python, Go, JavaScript, TypeScript/TSX,
@@ -85,6 +99,9 @@ line_height = 1.25
 shell = "/bin/zsh"        # default: $SHELL
 scrollback_lines = 10000
 option_as_meta = false    # true: Option/Alt sends ESC+key
+
+[editor]
+render_whitespace = true  # show spaces as · and tabs as →
 ```
 
 ## Code layout

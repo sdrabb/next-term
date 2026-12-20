@@ -2,8 +2,10 @@
 //!
 //! A line of the file isn't drawn exactly as stored:
 //! - tabs are expanded to spaces, up to the next tab stop;
+//! - with "render whitespace" on, spaces show as a faint `·` and tabs as a
+//!   faint `→` followed by spaces (like VS Code);
 //! - each piece of text gets a style: its syntax kind, whether it's
-//!   selected, whether the block cursor is on it.
+//!   selected, whether the block cursor is on it, whether it's whitespace.
 //!
 //! [`layout_line`] does this and also records, for every char of the
 //! original line, which display column it lands in, so the cursor and mouse
@@ -17,6 +19,12 @@ use nt_syntax::{HighlightKind, LineSpan};
 /// How many columns a tab takes.
 pub const TAB_WIDTH: usize = 4;
 
+/// Shown in place of a space when rendering whitespace.
+const SPACE_MARK: char = '·';
+
+/// Shown at the start of a tab when rendering whitespace.
+const TAB_MARK: char = '→';
+
 /// A stretch of display text that looks the same throughout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
@@ -28,6 +36,8 @@ pub struct Segment {
     pub selected: bool,
     /// Under the block cursor (drawn in a contrasting colour).
     pub under_cursor: bool,
+    /// A whitespace mark (`·` or `→`), drawn faintly.
+    pub whitespace: bool,
 }
 
 /// A line ready to draw.
@@ -63,12 +73,17 @@ impl DisplayLine {
 ///
 /// - `spans`: syntax highlighting, as byte ranges of `raw`, in order;
 /// - `selected`: selected chars of `raw` (char indices), if any;
-/// - `cursor`: char index under a block cursor, if any.
+/// - `cursor`: char index under a block cursor, if any;
+/// - `show_whitespace`: draw spaces and tabs as visible marks.
+///
+/// Marks take exactly the room the whitespace would, so columns (and the
+/// cursor position) are the same either way.
 pub fn layout_line(
     raw: &str,
     spans: &[LineSpan],
     selected: Option<Range<usize>>,
     cursor: Option<usize>,
+    show_whitespace: bool,
 ) -> DisplayLine {
     let mut text = String::with_capacity(raw.len());
     let mut columns = Vec::with_capacity(raw.len() + 1);
@@ -94,13 +109,23 @@ pub fn layout_line(
 
         // A tab becomes spaces up to the next tab stop.
         let start = text.len();
-        if ch == '\t' {
-            let width = TAB_WIDTH - column % TAB_WIDTH;
-            text.extend(std::iter::repeat_n(' ', width));
-            column += width;
-        } else {
-            text.push(ch);
-            column += 1;
+        let whitespace = show_whitespace && (ch == ' ' || ch == '\t');
+        match ch {
+            '\t' => {
+                let width = TAB_WIDTH - column % TAB_WIDTH;
+                let first = if show_whitespace { TAB_MARK } else { ' ' };
+                text.push(first);
+                text.extend(std::iter::repeat_n(' ', width - 1));
+                column += width;
+            }
+            ' ' if show_whitespace => {
+                text.push(SPACE_MARK);
+                column += 1;
+            }
+            ch => {
+                text.push(ch);
+                column += 1;
+            }
         }
         let end = text.len();
 
@@ -109,7 +134,8 @@ pub fn layout_line(
             Some(last)
                 if last.kind == kind
                     && last.selected == is_selected
-                    && last.under_cursor == under_cursor =>
+                    && last.under_cursor == under_cursor
+                    && last.whitespace == whitespace =>
             {
                 last.range.end = end;
             }
@@ -118,6 +144,7 @@ pub fn layout_line(
                 kind,
                 selected: is_selected,
                 under_cursor,
+                whitespace,
             }),
         }
     }
@@ -136,7 +163,7 @@ mod tests {
 
     #[test]
     fn tabs_expand_to_the_next_stop() {
-        let line = layout_line("a\tb", &[], None, None);
+        let line = layout_line("a\tb", &[], None, None, false);
         assert_eq!(line.text, "a   b");
         assert_eq!(line.columns, vec![0, 1, 4, 5]);
         // Clicking in the middle of the tab lands on the tab.
@@ -150,7 +177,7 @@ mod tests {
             range: 0..2,
             kind: HighlightKind::Keyword,
         }];
-        let line = layout_line("fn x", &spans, Some(3..4), Some(0));
+        let line = layout_line("fn x", &spans, Some(3..4), Some(0), false);
         let summary: Vec<_> = line
             .segments
             .iter()
@@ -175,8 +202,23 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_marks_keep_the_same_columns() {
+        let line = layout_line("\tif  x", &[], None, None, true);
+        assert_eq!(line.text, "→   if··x");
+        assert_eq!(line.columns, vec![0, 4, 5, 6, 7, 8, 9]);
+        // The marks are their own (faint) segments.
+        let marks: Vec<_> = line
+            .segments
+            .iter()
+            .filter(|s| s.whitespace)
+            .map(|s| &line.text[s.range.clone()])
+            .collect();
+        assert_eq!(marks, vec!["→   ", "··"]);
+    }
+
+    #[test]
     fn empty_lines_have_one_column_entry() {
-        let line = layout_line("", &[], None, None);
+        let line = layout_line("", &[], None, None, false);
         assert_eq!(line.columns, vec![0]);
         assert_eq!(line.index_at(10), 0);
     }

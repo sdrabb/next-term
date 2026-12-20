@@ -45,6 +45,7 @@ const LEADER_BINDINGS: &[(&str, &str)] = &[
     ("fs", "save file"),
     ("ft", "toggle file tree"),
     ("gd", "toggle diff against HEAD"),
+    ("tw", "toggle whitespace marks"),
     ("wd", "close this pane"),
 ];
 
@@ -94,6 +95,8 @@ pub struct EditorView {
 
     /// The diff view's rows while it's shown.
     diff_view: Option<Vec<DiffRow>>,
+    /// Draw spaces and tabs as faint `·` / `→` marks.
+    show_whitespace: bool,
     /// Keys typed after `Space`, while a leader sequence is in progress.
     leader: Option<String>,
     /// A message from this view (not the editor) for the status line,
@@ -123,11 +126,13 @@ impl Focusable for EditorView {
 
 impl EditorView {
     /// An editor for `path`, which starts loading it right away.
+    /// `show_whitespace` is the initial "render whitespace" setting.
     pub fn new(
         path: PathBuf,
         display_path: String,
         font: FontSettings,
         syntax: Arc<SyntaxSet>,
+        show_whitespace: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -146,6 +151,7 @@ impl EditorView {
             changes_version: None,
             changes_task: None,
             diff_view: None,
+            show_whitespace,
             leader: None,
             transient_message: None,
             close_warned: false,
@@ -363,6 +369,11 @@ impl EditorView {
             "fs" => self.save_file(cx),
             "ft" => cx.emit(EditorViewEvent::ToggleFileTree),
             "gd" => self.toggle_diff_view(cx),
+            "tw" => {
+                self.show_whitespace = !self.show_whitespace;
+                let state = if self.show_whitespace { "on" } else { "off" };
+                self.set_message(format!("Whitespace marks {state}"), cx);
+            }
             // Close, unless there are unsaved changes (then just warn).
             "wd" if self.request_close(cx) => cx.emit(EditorViewEvent::Close),
             _ => {}
@@ -446,7 +457,7 @@ impl EditorView {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        let layout = layout_line(&editor.buffer().line(line), &[], None, None);
+        let layout = layout_line(&editor.buffer().line(line), &[], None, None, false);
         editor.set_cursor(Position::new(line, layout.index_at(display_column)));
         self.leader = None;
         cx.notify();
@@ -542,7 +553,7 @@ impl EditorView {
                 let is_cursor_line = line == cursor.line;
                 let block_cursor =
                     (is_cursor_line && is_focused && !insert_mode).then_some(cursor.column);
-                let layout = layout_line(&raw, spans, selected, block_cursor);
+                let layout = layout_line(&raw, spans, selected, block_cursor, self.show_whitespace);
 
                 // Gutter: git change marker, then the line number.
                 let marker = match self.line_changes.status(line) {
@@ -643,7 +654,7 @@ impl EditorView {
                         syntax_theme::removed(),
                     ),
                 };
-                let text = layout_line(&row.text, &[], None, None).text;
+                let text = layout_line(&row.text, &[], None, None, false).text;
                 div()
                     .flex()
                     .h(metrics.height)
@@ -807,6 +818,8 @@ fn styled_text(layout: &DisplayLine) -> StyledText {
         .map(|segment| {
             let color: Option<Rgba> = if segment.under_cursor {
                 Some(chrome::window_background())
+            } else if segment.whitespace {
+                Some(syntax_theme::whitespace())
             } else {
                 segment.kind.map(syntax_theme::color)
             };

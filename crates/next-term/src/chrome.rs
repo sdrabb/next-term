@@ -56,3 +56,13 @@ pub const TITLE_BAR_HEIGHT: Pixels = px(20.0);
 
 /// Height of the tab bar (shown only with more than one tab).
 pub const TAB_BAR_HEIGHT: Pixels = px(26.0);
+
+/// Background of the shown view's name in the view bar (Terminals / Code).
+pub fn view_active() -> Rgba {
+    rgb(0xcba6f7)
+}
+
+/// Faint text for hints, e.g. "F8 → Code".
+pub fn hint_text() -> Rgba {
+    rgb(0x7f849c)
+}

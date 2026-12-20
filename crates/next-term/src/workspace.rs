@@ -1,14 +1,19 @@
 //! The workspace: the root view of a window.
 //!
 //! It owns every pane in the window and shows them according to the layout
-//! kept in `nt_workspace::Tabs` (tabs, each a tree of splits). It handles the
-//! layout shortcuts (split, close, move focus, resize, maximise, tabs,
-//! broadcast) by updating that layout and re-rendering.
+//! kept in `nt_workspace::Views`: two views, each with its own tabs, each tab
+//! a tree of splits. It handles the layout shortcuts (split, close, move
+//! focus, resize, maximise, tabs, broadcast) by updating that layout and
+//! re-rendering.
 //!
-//! On the left is the project's file tree (toggled with Ctrl+Shift+B).
-//! Opening a file shows it in an editor pane beside the focused pane. The
-//! tab's existing editor is reused if it has no unsaved changes, and a file
-//! that's already open is simply focused.
+//! The two views, switched with F8 or by clicking their names in the bar at
+//! the top:
+//! - **Terminals**: shells and AI agent sessions, one per tab or split;
+//! - **Code**: the project's file tree (Ctrl+Shift+B) and editors.
+//!
+//! Opening a file from the tree shows the Code view with the file in an
+//! editor beside the focused pane. The tab's existing editor is reused if
+//! it has no unsaved changes, and a file that's already open is focused.
 //!
 //! Who does what:
 //! - `nt_workspace` decides *where* panes go (pure logic, unit-tested);
@@ -23,6 +28,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -30,12 +36,13 @@ use gpui::{
 };
 use nt_config::Config;
 use nt_syntax::SyntaxSet;
-use nt_workspace::{Axis, Direction, Node, PaneId, Tabs};
+use nt_workspace::{Axis, Direction, Node, PaneId, Tabs, ViewKind, Views};
 
 use crate::actions::{
     BroadcastAll, BroadcastOff, ClosePane, FocusDown, FocusLeft, FocusNextPane, FocusPreviousPane,
     FocusRight, FocusUp, NewTab, NextTab, PreviousTab, ResizeDown, ResizeLeft, ResizeRight,
-    ResizeUp, SplitHorizontally, SplitVertically, ToggleFileTree, ToggleFullScreen, ToggleMaximize,
+    ResizeUp, SplitHorizontally, SplitVertically, SwitchView, ToggleFileTree, ToggleFullScreen,
+    ToggleMaximize,
 };
 use crate::chrome;
 use crate::editor_view::{EditorView, EditorViewEvent};
@@ -95,10 +102,9 @@ pub struct Workspace {
     config: Config,
     /// The project folder: where terminals start and what the tree shows.
     project_root: PathBuf,
-    /// Tabs and their split layouts. `None` only if the very first terminal
-    /// failed to start (we then show the error instead of crashing).
-    tabs: Option<Tabs>,
-    /// The view for each pane in `tabs`.
+    /// The Terminals and Code views: their tabs and split layouts.
+    views: Views,
+    /// The view for each pane in `views`.
     panes: HashMap<PaneId, Pane>,
     /// Source of new pane ids.
     next_pane_id: u64,
@@ -106,7 +112,8 @@ pub struct Workspace {
     broadcasting: bool,
     /// The project file tree shown on the left.
     file_tree: Entity<FileTreeView>,
-    /// Whether the file tree is shown.
+    /// Whether the file tree is shown (in the Code view; it's always shown
+    /// while the Code view has no panes, since there's nothing else to see).
     file_tree_visible: bool,
     /// The most recent error to show, e.g. a terminal that failed to start.
     error: Option<String>,
@@ -118,8 +125,8 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Builds the workspace for `project_root`, with the file tree and one
-    /// tab holding one terminal.
+    /// Builds the workspace for `project_root`: the Terminals view with one
+    /// terminal, and an empty Code view showing the file tree.
     pub fn new(
         config: &Config,
         project_root: PathBuf,
@@ -132,7 +139,7 @@ impl Workspace {
         let mut workspace = Self {
             config: config.clone(),
             project_root,
-            tabs: None,
+            views: Views::new(),
             panes: HashMap::new(),
             next_pane_id: 1,
             broadcasting: false,
@@ -143,9 +150,9 @@ impl Workspace {
             _file_tree_subscription: file_tree_subscription,
         };
         if let Some(first) = workspace.spawn_terminal(window, cx) {
-            workspace.tabs = Some(Tabs::new(first));
-            workspace.focus_active_pane(window, cx);
+            workspace.views.open_tab(ViewKind::Terminals, first);
         }
+        workspace.focus_active_pane(window, cx);
         workspace
     }
 
@@ -197,7 +204,8 @@ impl Workspace {
         let title = self.display_path(&path);
         let font = FontSettings::from_config(&self.config);
         let syntax = self.syntax.clone();
-        let view = cx.new(|cx| EditorView::new(path, title, font, syntax, cx));
+        let show_whitespace = self.config.editor.render_whitespace;
+        let view = cx.new(|cx| EditorView::new(path, title, font, syntax, show_whitespace, cx));
         let id = self.allocate_pane_id();
 
         let subscription =
@@ -258,7 +266,9 @@ impl Workspace {
 
     /// A pane was clicked: it becomes its tab's focused pane.
     fn on_pane_clicked(&mut self, id: PaneId, cx: &mut Context<Self>) {
-        if let Some(tabs) = &mut self.tabs {
+        if let Some(kind) = self.views.view_of(id)
+            && let Some(tabs) = self.views.tabs_mut(kind)
+        {
             tabs.active_mut().focus(id);
         }
         cx.notify();
@@ -278,13 +288,20 @@ impl Workspace {
         }
     }
 
-    /// Shows `path` in the active tab:
+    /// Shows `path` in the Code view's active tab:
     /// - if an editor in the tab already shows it, focus that editor;
     /// - else, if the tab has an editor without unsaved changes, replace
     ///   its file;
     /// - else, open a new editor to the right of the focused pane.
+    ///
+    /// If the Code view has no panes yet, the editor becomes its first tab.
     fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tabs) = &self.tabs else { return };
+        self.views.show(ViewKind::Code);
+        let Some(tabs) = self.views.tabs(ViewKind::Code) else {
+            let id = self.spawn_editor(path, window, cx);
+            self.views.open_tab(ViewKind::Code, id);
+            return self.focus_active_pane(window, cx);
+        };
         let editors: Vec<(PaneId, Entity<EditorView>)> = tabs
             .active()
             .tree
@@ -309,7 +326,7 @@ impl Workspace {
                 // Replace the unmodified editor with a new one for `path`.
                 let old_id = *old_id;
                 let new_id = self.spawn_editor(path, window, cx);
-                if let Some(tabs) = &mut self.tabs {
+                if let Some(tabs) = self.views.tabs_mut(ViewKind::Code) {
                     let tab = tabs.active_mut();
                     tab.focus(old_id);
                     tab.split_focused(Axis::Horizontal, new_id);
@@ -320,13 +337,13 @@ impl Workspace {
             }
             (None, None) => {
                 let id = self.spawn_editor(path, window, cx);
-                if let Some(tabs) = &mut self.tabs {
+                if let Some(tabs) = self.views.tabs_mut(ViewKind::Code) {
                     tabs.active_mut().split_focused(Axis::Horizontal, id);
                 }
                 id
             }
         };
-        if let Some(tabs) = &mut self.tabs {
+        if let Some(tabs) = self.views.tabs_mut(ViewKind::Code) {
             tabs.active_mut().focus(target);
         }
         self.focus_active_pane(window, cx);
@@ -346,30 +363,52 @@ impl Workspace {
 
     // ----- Focus and closing -----------------------------------------------------------
 
-    /// Gives keyboard focus to the active tab's focused pane, and updates the
-    /// window title to match it.
+    /// Gives keyboard focus to the shown view's focused pane, and updates
+    /// the window title to match it. If the view has no panes: in the Code
+    /// view the file tree gets focus; the Terminals view shows a hint.
     fn focus_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tabs) = &self.tabs else { return };
-        let Some(pane) = self.panes.get(&tabs.active().focused()) else {
-            return;
-        };
-        window.focus(&pane.view.focus_handle(cx), cx);
-        window.set_window_title(&pane.view.title(cx));
+        let pane = self.views.focused_pane().and_then(|id| self.panes.get(&id));
+        match pane {
+            Some(pane) => {
+                window.focus(&pane.view.focus_handle(cx), cx);
+                window.set_window_title(&pane.view.title(cx));
+            }
+            None if self.views.active_kind() == ViewKind::Code => {
+                window.focus(&self.file_tree.focus_handle(cx), cx);
+                window.set_window_title(DEFAULT_TITLE);
+            }
+            None => window.set_window_title(DEFAULT_TITLE),
+        }
         cx.notify();
     }
 
-    /// Removes pane `id`. When the last pane goes, the app quits (Terminator
-    /// closes its window the same way).
+    /// Shows view `kind`. An empty Terminals view gets a fresh terminal,
+    /// so switching to it always lands somewhere you can type.
+    fn show_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.views.show(kind);
+        if kind == ViewKind::Terminals
+            && self.views.tabs(kind).is_none()
+            && let Some(id) = self.spawn_terminal(window, cx)
+        {
+            self.views.open_tab(kind, id);
+        }
+        self.focus_active_pane(window, cx);
+    }
+
+    /// Removes pane `id`. When the last pane of both views goes, the app
+    /// quits (Terminator closes its window the same way). When the
+    /// Terminals view empties, the Code view is shown instead.
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tabs) = &mut self.tabs else { return };
-        let window_still_has_panes = tabs.remove_pane(id);
+        self.views.remove_pane(id);
         // Dropping the view ends its terminal session, if it has one.
         self.panes.remove(&id);
-        if window_still_has_panes {
-            self.focus_active_pane(window, cx);
-        } else {
-            cx.quit();
+        if self.views.is_empty() {
+            return cx.quit();
         }
+        if self.views.active_tabs().is_none() && self.views.active_kind() == ViewKind::Terminals {
+            self.views.show(ViewKind::Code);
+        }
+        self.focus_active_pane(window, cx);
     }
 
     // ----- Action handlers ----------------------------------------------------
@@ -377,13 +416,15 @@ impl Workspace {
     // Each runs when its shortcut is pressed (see `actions.rs`), changes the
     // layout, then moves keyboard focus to wherever focus ended up.
 
-    /// Splits the focused pane and starts a terminal in the new half.
+    /// Splits the focused pane and starts a terminal in the new half. (In
+    /// a view with no panes, the terminal becomes its first tab.)
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
         let Some(new_pane) = self.spawn_terminal(window, cx) else {
             return cx.notify(); // Show the error.
         };
-        if let Some(tabs) = &mut self.tabs {
-            tabs.active_mut().split_focused(axis, new_pane);
+        match self.views.active_tabs_mut() {
+            Some(tabs) => tabs.active_mut().split_focused(axis, new_pane),
+            None => self.views.open_tab(self.views.active_kind(), new_pane),
         }
         self.focus_active_pane(window, cx);
     }
@@ -410,8 +451,9 @@ impl Workspace {
     }
 
     fn close_focused_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tabs) = &self.tabs else { return };
-        let focused = tabs.active().focused();
+        let Some(focused) = self.views.focused_pane() else {
+            return;
+        };
         // An editor with unsaved changes asks for confirmation first.
         if let Some(PaneView::Editor(view)) = self.panes.get(&focused).map(|pane| &pane.view) {
             let view = view.clone();
@@ -422,14 +464,19 @@ impl Workspace {
         self.close_pane(focused, window, cx);
     }
 
+    /// Opens a new tab with a terminal in the shown view: in the Terminals
+    /// view, that's where you start another agent session.
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.spawn_terminal(window, cx) else {
             return cx.notify();
         };
-        if let Some(tabs) = &mut self.tabs {
-            tabs.open(pane);
-        }
+        self.views.open_tab(self.views.active_kind(), pane);
         self.focus_active_pane(window, cx);
+    }
+
+    /// F8: switches between the Terminals and Code views.
+    fn switch_view(&mut self, _: &SwitchView, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_view(self.views.active_kind().other(), window, cx);
     }
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -546,12 +593,18 @@ impl Workspace {
     }
 
     /// See [`Self::toggle_file_tree`]; also used by the editor's `SPC f t`.
+    /// From the Terminals view it switches to the Code view, where the tree
+    /// lives.
     fn toggle_file_tree_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tree_focus = self.file_tree.focus_handle(cx);
-        if self.file_tree_visible && tree_focus.is_focused(window) {
+        let in_code_view = self.views.active_kind() == ViewKind::Code;
+        let has_panes = self.views.active_tabs().is_some();
+        // Hiding the tree only makes sense if there are panes to show.
+        if in_code_view && has_panes && self.file_tree_visible && tree_focus.is_focused(window) {
             self.file_tree_visible = false;
             self.focus_active_pane(window, cx);
         } else {
+            self.views.show(ViewKind::Code);
             self.file_tree_visible = true;
             window.focus(&tree_focus, cx);
         }
@@ -569,14 +622,15 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Applies `change` to the tabs, then re-focuses and redraws.
+    /// Applies `change` to the shown view's tabs, then re-focuses and
+    /// redraws.
     fn update_tabs(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Tabs),
     ) {
-        if let Some(tabs) = &mut self.tabs {
+        if let Some(tabs) = self.views.active_tabs_mut() {
             change(tabs);
             self.focus_active_pane(window, cx);
         }
@@ -592,45 +646,91 @@ impl Workspace {
             .unwrap_or_else(|| DEFAULT_TITLE.to_string())
     }
 
-    /// The tab bar; only shown when there is more than one tab.
-    fn render_tab_bar(&self, tabs: &Tabs, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if tabs.len() < 2 {
-            return None;
-        }
+    /// The bar at the top: the two views (the shown one highlighted), then
+    /// the shown view's tabs, then a reminder of the F8 shortcut.
+    fn render_view_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = div()
             .flex()
             .flex_row()
             .flex_shrink_0()
             .h(chrome::TAB_BAR_HEIGHT)
             .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
             .text_xs();
-        for (index, tab) in tabs.iter().enumerate() {
-            let is_active = index == tabs.active_index();
-            let title = self.pane_title(tab.focused(), cx);
-            let (background, text) = if is_active {
-                (chrome::accent(), chrome::text_on_accent())
-            } else {
-                (chrome::bar_background(), chrome::bar_text())
-            };
+
+        for kind in ViewKind::ALL {
+            let is_shown = kind == self.views.active_kind();
             bar = bar.child(
                 div()
-                    .id(("tab", index))
+                    .id(kind.label())
                     .flex()
                     .items_center()
                     .px_3()
-                    .max_w(px(220.0))
-                    .bg(background)
-                    .text_color(text)
-                    .border_r_1()
-                    .border_color(chrome::divider())
-                    .child(div().truncate().child(title))
-                    // Clicking a tab shows it.
+                    .when(is_shown, |pill| {
+                        pill.bg(chrome::view_active())
+                            .text_color(chrome::text_on_accent())
+                    })
+                    .child(kind.label())
+                    // Clicking a view's name shows it, like F8.
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.update_tabs(window, cx, |tabs| tabs.select(index));
+                        this.show_view(kind, window, cx);
                     })),
             );
         }
-        Some(bar.into_any_element())
+        bar = bar.child(render_divider(Axis::Horizontal));
+
+        if let Some(tabs) = self.views.active_tabs() {
+            for (index, tab) in tabs.iter().enumerate() {
+                let is_active = index == tabs.active_index();
+                let title = self.pane_title(tab.focused(), cx);
+                bar = bar.child(
+                    div()
+                        .id(("tab", index))
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .max_w(px(220.0))
+                        .when(is_active, |tab| {
+                            tab.bg(chrome::accent())
+                                .text_color(chrome::text_on_accent())
+                        })
+                        .border_r_1()
+                        .border_color(chrome::divider())
+                        .child(div().truncate().child(title))
+                        // Clicking a tab shows it.
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.update_tabs(window, cx, |tabs| tabs.select(index));
+                        })),
+                );
+            }
+        }
+
+        bar.child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .text_color(chrome::hint_text())
+                    .child(format!("F8 → {}", self.views.active_kind().other().label())),
+            )
+            .into_any_element()
+    }
+
+    /// What an empty view shows instead of panes.
+    fn render_empty_view(&self) -> AnyElement {
+        let hint = match self.views.active_kind() {
+            ViewKind::Terminals => "No terminals. Ctrl+Shift+T opens one.",
+            ViewKind::Code => "Open a file from the tree (Enter), or F8 for the terminals.",
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(chrome::hint_text())
+            .child(hint)
+            .into_any_element()
     }
 
     /// Renders a layout node: a pane, or a split of child nodes.
@@ -710,11 +810,12 @@ fn render_divider(axis: Axis) -> AnyElement {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Left to right: optional file tree, then the main column.
-        let mut root = div()
+        // Top to bottom: the view bar, then the shown view. The Code view
+        // has the file tree on its left.
+        let root = div()
             .key_context("Workspace")
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(chrome::window_background())
             .on_action(cx.listener(Self::split_horizontally))
@@ -737,10 +838,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::broadcast_all))
             .on_action(cx.listener(Self::broadcast_off))
             .on_action(cx.listener(Self::toggle_full_screen))
-            .on_action(cx.listener(Self::toggle_file_tree));
+            .on_action(cx.listener(Self::toggle_file_tree))
+            .on_action(cx.listener(Self::switch_view))
+            .child(self.render_view_bar(cx));
 
-        if self.file_tree_visible {
-            root = root
+        let mut body = div().flex().flex_row().flex_1().min_h_0();
+        let tabs = self.views.active_tabs();
+        let show_tree = self.views.active_kind() == ViewKind::Code
+            && (self.file_tree_visible || tabs.is_none());
+        if show_tree {
+            body = body
                 .child(
                     div()
                         .flex_shrink_0()
@@ -751,7 +858,7 @@ impl Render for Workspace {
                 .child(render_divider(Axis::Horizontal));
         }
 
-        // The main column: error line, tab bar, then the active tab.
+        // The main column: error line, then the active tab.
         let mut main = div().flex().flex_col().flex_1().min_w_0().h_full();
         if let Some(error) = &self.error {
             main = main.child(
@@ -763,19 +870,19 @@ impl Render for Workspace {
                     .child(error.clone()),
             );
         }
-        if let Some(tabs) = &self.tabs {
-            if let Some(tab_bar) = self.render_tab_bar(tabs, cx) {
-                main = main.child(tab_bar);
+        let content = match tabs {
+            Some(tabs) => {
+                let tab = tabs.active();
+                if tab.zoomed {
+                    // Maximised: only the focused pane, filling the tab.
+                    self.render_pane(tab.focused(), true, cx)
+                } else {
+                    self.render_node(tab.tree.root(), tab.focused(), cx)
+                }
             }
-            let tab = tabs.active();
-            let content = if tab.zoomed {
-                // Maximised: only the focused pane, filling the tab.
-                self.render_pane(tab.focused(), true, cx)
-            } else {
-                self.render_node(tab.tree.root(), tab.focused(), cx)
-            };
-            main = main.child(div().flex_1().min_h_0().child(content));
-        }
-        root.child(main)
+            None => self.render_empty_view(),
+        };
+        main = main.child(div().flex_1().min_h_0().child(content));
+        root.child(body.child(main))
     }
 }

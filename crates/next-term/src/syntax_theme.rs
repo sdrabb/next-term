@@ -32,6 +32,11 @@ pub fn selection() -> Rgba {
     rgb(0x45475a)
 }
 
+/// Whitespace marks (`·` and `→`): visible, but quieter than comments.
+pub fn whitespace() -> Rgba {
+    rgb(0x45475a)
+}
+
 /// The block/bar cursor.
 pub fn cursor() -> Rgba {
     rgb(0xf5e0dc)

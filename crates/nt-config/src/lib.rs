@@ -32,10 +32,29 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Font used for terminals (and, later, the editor).
+    /// Font used for terminals and the editor.
     pub font: FontConfig,
     /// Settings for terminal panes.
     pub terminal: TerminalConfig,
+    /// Settings for the code editor.
+    pub editor: EditorConfig,
+}
+
+/// Settings for the code editor.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EditorConfig {
+    /// Show spaces as `·` and tabs as `→`, faintly, like VS Code's
+    /// "render whitespace". Toggle while editing with `SPC t w`.
+    pub render_whitespace: bool,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            render_whitespace: true,
+        }
+    }
 }
 
 /// Which font to draw text with.
@@ -162,6 +181,13 @@ mod tests {
         assert_eq!(config.font.size, 16.0);
         // Not set in the file, so still the default.
         assert_eq!(config.font.line_height, 1.25);
+        assert!(config.editor.render_whitespace);
+    }
+
+    #[test]
+    fn whitespace_rendering_can_be_turned_off() {
+        let config = Config::parse("[editor]\nrender_whitespace = false\n").unwrap();
+        assert!(!config.editor.render_whitespace);
     }
 
     #[test]
