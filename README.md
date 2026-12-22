@@ -55,11 +55,11 @@ sudo apt install mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 \
     libxkbcommon0 libwayland-client0 libfontconfig1 libfreetype6
 
 # 2. Unpack and run it in a project folder
-tar -xzf next-term-v0.8.1-linux-x86_64.tar.gz
-./next-term-v0.8.1-linux-x86_64/next-term ~/my/project
+tar -xzf next-term-v0.9.0-linux-x86_64.tar.gz
+./next-term-v0.9.0-linux-x86_64/next-term ~/my/project
 
 # 3. Optional: install it, with its icon in the applications menu
-./next-term-v0.8.1-linux-x86_64/install.sh
+./next-term-v0.9.0-linux-x86_64/install.sh
 ```
 
 With NVIDIA's own driver, Vulkan comes with the driver: skip
