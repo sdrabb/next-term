@@ -14,9 +14,13 @@ pub mod diff;
 pub mod editor;
 pub mod line_edit;
 pub mod motion;
+mod reload;
+mod words;
 
 pub use buffer::Buffer;
 pub use diff::{ChangeHunk, DiffRow, DiffRowKind, LineChanges, LineStatus, diff_rows, git_head_text};
 pub use editor::{CommandKind, Editor, EditorEvent, Key, KeyPress, Keymap, Mode, Selection};
 pub use line_edit::LineEdit;
 pub use motion::Position;
+pub use words::ChangedWords;
+pub use reload::{DiskStamp, LineShift, Reload};

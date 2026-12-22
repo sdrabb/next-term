@@ -8,7 +8,7 @@
 //! - **Lines** (`SPC s s`): lines of the current file matching a search;
 //! - **Search** (`SPC /`): lines of every project file matching a search;
 //! - **Themes** (`SPC T s`): the colour themes, previewed as you move;
-//! - **Commands** (`SPC SPC`, `SPC ?`): every leader command with its keys;
+//! - **Commands** (`SPC SPC`, `SPC ?`): every command by category, with its keys;
 //! - **Folders** (`SPC p d`): every folder in the project, fuzzy-matched;
 //! - **Projects** (`SPC p p`): projects used recently;
 //! - **Recent files** (`SPC p r`): files of this project opened recently.
@@ -43,8 +43,8 @@ const MAX_RESULTS: usize = 500;
 /// Most matching lines a project search collects.
 const MAX_SEARCH_MATCHES: usize = 2_000;
 /// Height of one row, and how many rows the popup shows.
-const ROW_HEIGHT: f32 = 22.0;
-const VISIBLE_ROWS: usize = 16;
+const ROW_HEIGHT: f32 = 26.0;
+const VISIBLE_ROWS: usize = 15;
 
 /// Which list the picker shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +53,6 @@ pub enum PickerKind {
     Buffers,
     /// The shown view's tabs (the bar's `▾`).
     Tabs,
-    /// The terminals running an AI agent, to give it lines of a file.
-    Agents,
     Lines,
     Search,
     Themes,
@@ -67,8 +65,6 @@ pub enum PickerKind {
     RecentFilesEverywhere,
     /// The notebook's pages, to add a note to (a new name makes a page).
     NotesPages,
-    /// Go to a notes page.
-    NotesGoTo,
 }
 
 impl PickerKind {
@@ -77,18 +73,16 @@ impl PickerKind {
             PickerKind::Files => "Find file",
             PickerKind::Buffers => "Open files",
             PickerKind::Tabs => "Open tabs",
-            PickerKind::Agents => "Give the lines to which agent?",
             PickerKind::Lines => "Search in file",
             PickerKind::Search => "Search in project",
             PickerKind::Themes => "Theme (moving previews it)",
-            PickerKind::Commands => "Commands (Enter runs one)",
+            PickerKind::Commands => "All commands (Enter runs one)",
             PickerKind::Folders => "Find folder",
             PickerKind::Projects => "Switch project",
             PickerKind::ProjectList => "Projects (Enter switches; ✓ is the current one)",
             PickerKind::RecentFiles => "Recent files",
             PickerKind::RecentFilesEverywhere => "Recent files (all projects)",
-            PickerKind::NotesPages => "Add to which page? (type a new name to make one; Parent:Child for a sub-page)",
-            PickerKind::NotesGoTo => "Go to page (type a new name to make one; Parent:Child for a sub-page)",
+            PickerKind::NotesPages => "Add to which note? (a new name makes one)",
         }
     }
 
@@ -125,11 +119,9 @@ pub enum PickTarget {
     },
     /// Show the tab with this pane.
     Tab(nt_workspace::PaneId),
-    /// Give the selected lines to the agent in this pane.
-    Agent(nt_workspace::PaneId),
     /// Switch to the theme with this name.
     Theme(&'static str),
-    /// Run the leader command at this index of `leader::BINDINGS`.
+    /// Run the command at this index of `leader::commands()`.
     Command(usize),
     /// Show this folder in the file tree.
     Folder(PathBuf),
@@ -195,6 +187,8 @@ pub struct Picker {
     filter_error: Option<String>,
     /// For fuzzy kinds: everything that can be listed.
     candidates: Arc<Vec<PickerItem>>,
+    /// For Commands: each one's shortcut, if it has one.
+    shortcuts: Vec<Option<String>>,
     /// For Lines: the text searched.
     text: Arc<String>,
     /// For Search: the project folder.
@@ -240,6 +234,7 @@ impl Picker {
             field: Field::Query,
             filter_error: None,
             candidates: Arc::new(Vec::new()),
+            shortcuts: Vec::new(),
             text: Arc::new(String::new()),
             root: PathBuf::new(),
             rows: Vec::new(),
@@ -427,21 +422,22 @@ impl Picker {
         Self::items(PickerKind::Themes, items, cx)
     }
 
-    /// Every leader command, labelled with what it does and its keys.
+    /// Every command, by category, with its shortcut and leader keys.
     pub fn commands(cx: &mut Context<Self>) -> Self {
-        let items = crate::leader::BINDINGS
+        let commands = crate::leader::commands();
+        let items = commands
             .iter()
             .enumerate()
-            .map(|(index, binding)| PickerItem {
-                label: binding.description.to_string(),
-                detail: format!(
-                    "{:<9}",
-                    format!("SPC {}", crate::leader::spaced(binding.keys))
-                ),
+            .map(|(index, command)| PickerItem {
+                label: capitalised(command.description),
+                detail: String::new(),
                 target: PickTarget::Command(index),
             })
             .collect();
-        Self::items(PickerKind::Commands, items, cx)
+        let shortcuts = commands.iter().map(|command| crate::actions::shortcut((command.action)().as_ref(), cx)).collect();
+        let mut picker = Self::items(PickerKind::Commands, items, cx);
+        picker.shortcuts = shortcuts;
+        picker
     }
 
     /// Search in the lines of one file.
@@ -571,16 +567,19 @@ impl Picker {
                             highlights: found.positions,
                         })
                         .collect();
+                    if kind == PickerKind::Commands {
+                        group_by_category(&mut rows);
+                    }
                     // Notes: a name no page has makes a new page.
                     let name = query.trim();
-                    if matches!(kind, PickerKind::NotesPages | PickerKind::NotesGoTo)
+                    if kind == PickerKind::NotesPages
                         && !name.is_empty()
                         && !labels.iter().any(|label| label.eq_ignore_ascii_case(name))
                     {
                         rows.push(Row {
                             item: PickerItem {
                                 label: name.to_string(),
-                                detail: "New page: ".to_string(),
+                                detail: "New note: ".to_string(),
                                 target: PickTarget::NotesPage(name.to_string()),
                             },
                             highlights: Vec::new(),
@@ -736,8 +735,19 @@ impl Picker {
             .map(|(index, row)| {
                 let is_selected = index == self.selected;
                 let label = highlighted(&row.item.label, &row.highlights);
+                let command = command_of(row).map(|command| {
+                    // Each category is named once, on its first row.
+                    let above = index.checked_sub(1).and_then(|above| command_of(&self.rows[above]));
+                    let first = above.is_none_or(|above| above.category != command.category);
+                    let shortcut = match row.item.target {
+                        PickTarget::Command(index) => self.shortcuts.get(index).cloned().flatten(),
+                        _ => None,
+                    };
+                    (if first { command.category } else { "" }, shortcut, command.keys)
+                });
                 div()
                     .id(("picker-row", index))
+                    .w_full()
                     .flex()
                     .items_center()
                     .h(px(ROW_HEIGHT))
@@ -751,7 +761,24 @@ impl Picker {
                             .text_color(chrome::hint_text())
                             .child(row.item.detail.clone()),
                     )
+                    .when_some(command.as_ref().map(|command| command.0), |row, category| {
+                        row.child(div().flex_shrink_0().w(px(92.0)).text_xs().text_color(chrome::hint_text()).child(category))
+                    })
                     .child(div().text_color(syntax_theme::text()).child(label))
+                    // The keys, each kind in a column of its own.
+                    .when_some(command, |row, (_, shortcut, keys)| {
+                        let column = |width: f32, text: Option<String>| {
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .justify_end()
+                                .w(px(width))
+                                .children(text.map(|text| chrome::key(text).when(is_selected, |key| key.bg(chrome::bar_background()))))
+                        };
+                        row.child(div().flex_1())
+                            .child(column(150.0, shortcut))
+                            .child(column(90.0, keys.map(|keys| format!("SPC {}", crate::leader::spaced(keys)))))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx)))
                     .into_any_element()
             })
@@ -806,8 +833,8 @@ impl Render for Picker {
             .max_w_full()
             .bg(chrome::bar_background())
             .border_1()
-            .border_color(chrome::accent())
-            .rounded_md()
+            .border_color(chrome::divider())
+            .rounded(chrome::PANE_RADIUS)
             .shadow_lg()
             .overflow_hidden()
             .text_sm()
@@ -828,7 +855,7 @@ impl Render for Picker {
                     .flex()
                     .items_center()
                     .px_3()
-                    .h(px(28.0))
+                    .h(px(34.0))
                     .border_b_1()
                     .border_color(chrome::divider())
                     .text_color(syntax_theme::text())
@@ -906,6 +933,32 @@ fn highlighted(text: &str, positions: &[usize]) -> StyledText {
         }
     }
     StyledText::new(text.to_string()).with_highlights(ranges)
+}
+
+/// The command a row runs, in the palette.
+fn command_of(row: &Row) -> Option<&'static crate::leader::Command> {
+    match row.item.target {
+        PickTarget::Command(index) => crate::leader::commands().get(index),
+        _ => None,
+    }
+}
+
+/// Puts the commands of a category together: the category of the best match
+/// first, and in each the best match first.
+fn group_by_category(rows: &mut [Row]) {
+    let mut order: Vec<&str> = Vec::new();
+    for command in rows.iter().filter_map(command_of) {
+        if !order.contains(&command.category) {
+            order.push(command.category);
+        }
+    }
+    rows.sort_by_key(|row| command_of(row).and_then(|command| order.iter().position(|name| *name == command.category)));
+}
+
+/// "split right" -> "Split right".
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
 /// `path` from the home folder: "~/src/app" reads better than

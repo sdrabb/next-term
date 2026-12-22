@@ -188,7 +188,7 @@ impl SystemMonitor {
             .into_any_element()
     }
 
-    /// The details panel, under the bar at the right edge of the window.
+    /// The details panel, above the status bar at the right edge of the window.
     fn render_panel(&self, snapshot: &Snapshot, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = |text: &str| {
             div()
@@ -348,10 +348,11 @@ impl SystemMonitor {
                 .child("Click an address to copy it."),
         );
 
-        let corner = point(window.viewport_size().width - px(4.0), chrome::TAB_BAR_HEIGHT);
+        let size = window.viewport_size();
+        let corner = point(size.width - px(8.0), size.height - chrome::STATUS_BAR_HEIGHT - px(4.0));
         deferred(
             anchored()
-                .anchor(Anchor::TopRight)
+                .anchor(Anchor::BottomRight)
                 .position(corner)
                 .snap_to_window()
                 .child(panel),

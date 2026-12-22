@@ -1,8 +1,8 @@
-//! The bar at the top, one compact row: the "Open" menu, the views as
-//! icons (the shown one with its name), the shown view's tabs, and the
-//! network and system monitor. Names and shortcuts are in the tooltips.
+//! The bar of views at the left (icons with their names, in three groups:
+//! work, git, yours) and the row of tabs above the panes. Shortcuts are in
+//! the tooltips.
 //!
-//! The tabs get all the room that's left. When they don't fit, they scroll
+//! The tabs get all the room there is. When they don't fit, they scroll
 //! sideways (the mouse wheel, or by showing one), and `▾` lists them.
 
 use gpui::prelude::FluentBuilder as _;
@@ -10,10 +10,10 @@ use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     ParentElement as _, Rgba, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use nt_workspace::{Axis, Tab, ViewKind};
+use nt_workspace::{Tab, ViewKind};
 
 use super::rename::RenamePlace;
-use super::{PaneView, TabTooltip, Workspace, render_divider};
+use super::{PaneView, TabTooltip, Workspace};
 use crate::actions::{FindFile, NewTab, OpenMenu, ShowInvestments};
 use crate::icons::Icon;
 use crate::picker::{PickTarget, Picker, PickerItem, PickerKind};
@@ -27,14 +27,27 @@ fn view_key(number: u8) -> String {
     format!("{}+{number}", if cfg!(target_os = "macos") { "Cmd" } else { "Alt" })
 }
 
-/// A small count next to an icon.
-fn badge(text: String, color: Rgba) -> Div {
+/// A small count at an icon's corner.
+fn badge(text: String, background: Rgba, color: Rgba) -> Div {
     div()
-        .px_1()
-        .rounded_md()
-        .bg(color)
-        .text_color(chrome::text_on_accent())
+        .absolute()
+        .top(px(1.0))
+        .right(px(2.0))
+        .min_w(px(15.0))
+        .px(px(3.0))
+        .flex()
+        .justify_center()
+        .rounded_full()
+        .bg(background)
+        .text_color(color)
+        .text_size(px(10.0))
+        .line_height(px(15.0))
         .child(text)
+}
+
+/// A count that's only for information (changed files).
+fn count_badge(text: String) -> Div {
+    badge(text, chrome::divider(), chrome::text())
 }
 
 /// A button of the bar: an icon, with a tooltip.
@@ -44,59 +57,83 @@ fn icon_button(id: &'static str, icon: Icon, color: Rgba, tooltip: String) -> St
         .flex()
         .flex_shrink_0()
         .items_center()
-        .h_full()
-        .px_2()
+        .justify_center()
+        .size(px(28.0))
+        .rounded_md()
         .cursor_pointer()
         .hover(|button| button.bg(chrome::divider()))
         .child(icon.draw(color))
         .tooltip(move |_, cx| cx.new(|_| TabTooltip(tooltip.clone())).into())
 }
 
-/// A view's button: its icon, and its name while it's shown.
-fn view_button(id: &'static str, icon: Icon, name: &'static str, shown: bool, tooltip: String) -> Stateful<Div> {
-    let color = if shown { syntax_theme::text() } else { chrome::bar_text() };
+/// A view's button: its icon, with its name under it if `named`.
+fn view_button(id: &'static str, icon: Icon, name: &'static str, shown: bool, named: bool, tooltip: String) -> Stateful<Div> {
+    let color = if shown { chrome::text() } else { chrome::hint_text() };
     div()
         .id(id)
+        .relative()
         .flex()
+        .flex_col()
         .flex_shrink_0()
         .items_center()
-        .gap_1()
-        .h(px(24.0))
-        .px_2()
+        .justify_center()
+        .gap(px(3.0))
+        .w_full()
+        .h(px(if named { 46.0 } else { 36.0 }))
         .rounded_md()
         .cursor_pointer()
         .text_color(color)
+        .text_size(px(11.0))
+        .line_height(px(13.0))
         .hover(|button| button.bg(chrome::divider()))
-        .when(shown, |button| button.bg(chrome::divider()))
-        .child(icon.draw(color))
-        .when(shown, |button| button.child(name))
+        .when(shown, |button| button.bg(chrome::pane_background(true)))
+        .child(icon.draw_sized(if shown { chrome::accent() } else { color }, 18.0))
+        .when(named, |button| button.child(name))
         .tooltip(move |_, cx| cx.new(|_| TabTooltip(tooltip.clone())).into())
 }
 
 impl Workspace {
+    /// The bar at the left: the views, in groups by what they're for.
     pub(super) fn render_view_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let code_shown = self.views.active_kind() == ViewKind::Code && !self.in_full_view();
+        let names = self.config.appearance.view_names;
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(chrome::view_bar_width(names))
+            .h_full()
+            .px(px(6.0))
+            .py(px(8.0))
+            .gap(px(20.0))
+            .overflow_hidden()
+            .children(self.render_view_buttons(cx))
+            .child(div().flex_1())
+            // "Open": a folder (the project) or a file, with the mouse; its
+            // menu is the same as Ctrl+Alt+O's.
+            .child(
+                view_button("open-menu", Icon::Folder, "Open", false, names, "Open a folder or file (Ctrl+Alt+O)".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_menu(&OpenMenu, window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// The row above the panes: the shown view's tabs.
+    pub(super) fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let code_shown = self.views.active_kind() == ViewKind::Code;
         let tree_shown = self.file_tree_visible || self.views.active_tabs().is_none();
         div()
             .flex()
             .flex_row()
             .flex_shrink_0()
+            .items_center()
+            .gap_1()
             .h(chrome::TAB_BAR_HEIGHT)
-            .bg(chrome::bar_background())
             .text_color(chrome::bar_text())
             .text_xs()
-            // "Open": a folder (the project) or a file, with the mouse; its
-            // menu is the same as Ctrl+Alt+O's.
-            .child(
-                icon_button("open-menu", Icon::Folder, chrome::bar_text(), "Open a folder or file (Ctrl+Alt+O)".into())
-                    .on_click(cx.listener(|this, _, window, cx| this.open_menu(&OpenMenu, window, cx))),
-            )
-            .child(self.render_view_buttons(cx))
-            .child(render_divider(Axis::Horizontal))
             // In the Code view: shows / hides the file tree.
             .when(code_shown, |bar| {
                 let (color, tooltip) = if tree_shown {
-                    (syntax_theme::text(), "Hide the file tree (Ctrl+Shift+B)")
+                    (chrome::text(), "Hide the file tree (Ctrl+Shift+B)")
                 } else {
                     (chrome::hint_text(), "Show the file tree (Ctrl+Shift+B)")
                 };
@@ -105,29 +142,30 @@ impl Workspace {
                         |this, _, window, cx| this.toggle_file_tree_visibility(window, cx),
                     )),
                 )
-                .child(render_divider(Axis::Horizontal))
             })
             .child(self.render_tabs(cx))
             .child(self.render_tab_buttons(cx))
-            .child(div().flex_1())
-            .child(render_divider(Axis::Horizontal))
-            .child(self.route.clone())
-            .child(self.system_monitor.clone())
+            .when(code_shown, |bar| bar.child(div().flex_1()).child(self.render_agent_button(cx)))
             .into_any_element()
     }
 
     /// The views, with what needs attention in each: changed files,
     /// overdue tasks, the day's change and price alerts.
-    fn render_view_buttons(&self, cx: &mut Context<Self>) -> Div {
-        let mut views = div().flex().flex_shrink_0().items_center().gap_0p5().pr_2();
+    fn render_view_buttons(&self, cx: &mut Context<Self>) -> [Div; 3] {
+        let names = self.config.appearance.view_names;
+        let group = || div().flex().flex_col().flex_shrink_0().gap_0p5();
+        // Where you work, the repository, and what's yours.
+        let (mut work, mut git, mut own) = (group(), group(), group());
         for kind in ViewKind::ALL {
             let shown = kind == self.views.active_kind() && !self.in_full_view();
             let (icon, tooltip) = match kind {
                 ViewKind::Terminals => (Icon::Terminal, format!("Terminals ({})", view_key(1))),
                 ViewKind::Code => (Icon::Code, format!("{} ({})", self.code_label(cx), view_key(2))),
             };
-            views = views.child(
-                view_button(kind.label(), icon, kind.label(), shown, tooltip)
+            let waits = self.view_waits(kind);
+            work = work.child(
+                view_button(kind.label(), icon, kind.label(), shown, names, tooltip)
+                    .when(waits, |button| button.child(chrome::attention_dot().absolute().top(px(5.0)).right(px(14.0))))
                     .on_click(cx.listener(move |this, _, window, cx| this.show_view(kind, window, cx))),
             );
         }
@@ -139,9 +177,9 @@ impl Workspace {
             1 => format!("Changes: 1 file ({}, F9)", view_key(3)),
             count => format!("Changes: {count} files ({}, F9)", view_key(3)),
         };
-        views = views.child(
-            view_button("changes-view", Icon::Changes, "Changes", self.showing_changes, tooltip)
-                .when(changed > 0, |button| button.child(badge(changed.to_string(), chrome::accent())))
+        git = git.child(
+            view_button("changes-view", Icon::Changes, "Changes", self.showing_changes, names, tooltip)
+                .when(changed > 0, |button| button.child(count_badge(changed.to_string())))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.showing_changes {
                         this.hide_changes(window, cx);
@@ -152,8 +190,8 @@ impl Workspace {
         );
 
         // The History view (commits, like gitk).
-        views = views.child(
-            view_button("history-view", Icon::History, "History", self.showing_history, "History (F10)".into())
+        git = git.child(
+            view_button("history-view", Icon::History, "History", self.showing_history, names, "History (F10)".into())
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.showing_history {
                         this.hide_changes(window, cx);
@@ -163,28 +201,9 @@ impl Workspace {
                 })),
         );
 
-        // The TODO view, with how many are overdue (in red).
-        let overdue = self.todo.read(cx).overdue_count();
-        let tooltip = if overdue > 0 {
-            format!("TODO: {overdue} overdue ({}, F12)", view_key(4))
-        } else {
-            format!("TODO ({}, F12)", view_key(4))
-        };
-        views = views.child(
-            view_button("todo-view", Icon::Todo, "TODO", self.showing_todo, tooltip)
-                .when(overdue > 0, |button| button.child(badge(overdue.to_string(), syntax_theme::removed())))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.showing_todo {
-                        this.hide_changes(window, cx);
-                    } else {
-                        this.show_todo(window, cx);
-                    }
-                })),
-        );
-
         // The notebook (Zim).
-        views = views.child(
-            view_button("notes-view", Icon::Notes, "Notes", self.showing_notes, "Notes: your Zim notebook (SPC n n)".into())
+        own = own.child(
+            view_button("notes-view", Icon::Notes, "Notes", self.showing_notes, names, format!("Notes ({}, F12)", view_key(4)))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.showing_notes {
                         this.hide_changes(window, cx);
@@ -196,21 +215,25 @@ impl Workspace {
 
         // The Investments view, if on: today's change (a percentage only,
         // never an amount) and price alerts.
-        let Some(invest) = &self.invest else { return views };
+        let Some(invest) = &self.invest else { return [work, git, own] };
         let (day_change, alerts) = invest.read(cx).bar_status();
-        views.child(
+        own = own.child(
             view_button(
                 "invest-view",
                 Icon::Invest,
                 "Invest",
                 self.showing_invest,
+                // Its name gives way to the day's change.
+                names && day_change.is_none(),
                 format!("Investments ({})", view_key(5)),
             )
             .when_some(day_change, |button, change| {
                 let color = if change >= 0.0 { syntax_theme::added() } else { syntax_theme::removed() };
                 button.child(div().text_color(color).child(nt_invest::format_percent(change)))
             })
-            .when(alerts > 0, |button| button.child(badge(format!("⚠ {alerts}"), syntax_theme::modified())))
+            .when(alerts > 0, |button| {
+                button.child(badge(format!("{alerts}"), syntax_theme::removed(), chrome::text_on_accent()))
+            })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_investments(&ShowInvestments, window, cx)))
             // Right-click: a menu to hide the tab.
             .on_mouse_down(
@@ -219,7 +242,8 @@ impl Workspace {
                     this.invest_pill_menu(event.position, window, cx);
                 }),
             ),
-        )
+        );
+        [work, git, own]
     }
 
     /// "Code", with the project's name.
@@ -235,7 +259,7 @@ impl Workspace {
         let mut row = div()
             .id("tabs")
             .flex()
-            .h_full()
+            .gap_0p5()
             .min_w_0()
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
@@ -253,7 +277,8 @@ impl Workspace {
         let input = self.render_rename(pane, RenamePlace::Tab, cx);
         let full_title = self.pane_title(tab.focused(), cx);
         let group = SharedString::from(format!("tab-{index}"));
-        let text = if is_active { syntax_theme::text() } else { chrome::bar_text() };
+        let text = if is_active { chrome::text() } else { chrome::hint_text() };
+        let waits = self.tab_waits(tab);
         // The close button, as in VS Code: × on the active tab and when the
         // tab is hovered; ● for unsaved changes, which turns into × when the
         // button itself is hovered.
@@ -294,22 +319,19 @@ impl Workspace {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap_1()
-            .h_full()
+            .gap_1p5()
+            .h(px(28.0))
+            .rounded_md()
             .pl_3()
-            .pr_1()
+            .pr_1p5()
             // While it's being named, the whole name shows.
             .when(input.is_none(), |tab| tab.max_w(px(TAB_MAX_WIDTH)))
             .text_color(text)
-            .border_r_1()
-            .border_color(chrome::divider())
-            // The shown tab joins the panes below it, under a thin line.
-            .when(is_active, |tab| {
-                tab.bg(chrome::window_background())
-                    .child(div().absolute().top_0().left_0().w_full().h(px(2.0)).bg(chrome::accent()))
-            })
+            // The shown tab is a surface like the focused pane's.
+            .when(is_active, |tab| tab.bg(chrome::pane_background(true)))
             .when(!is_active, |tab| tab.hover(|tab| tab.bg(chrome::divider())))
             .tooltip(move |_, cx| cx.new(|_| TabTooltip(full_title.clone())).into())
+            .when(waits, |tab| tab.child(chrome::attention_dot()))
             .child(input.unwrap_or_else(|| div().truncate().child(title).into_any_element()))
             .child(close)
             // Clicking a tab shows it, a double-click names its terminal;
@@ -343,7 +365,6 @@ impl Workspace {
         div()
             .flex()
             .flex_shrink_0()
-            .h_full()
             .child(
                 icon_button("new-tab", Icon::Plus, chrome::bar_text(), tooltip.into()).on_click(cx.listener(
                     move |this, _, window, cx| {

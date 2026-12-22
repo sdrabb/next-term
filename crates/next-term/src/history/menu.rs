@@ -21,6 +21,8 @@ pub(super) enum Op {
     /// Put this text on the clipboard (the label says what it is).
     Copy(String, &'static str),
     CopySelection,
+    /// Ask the AI agent about what's selected or shown.
+    Ask,
     OpenFile(PathBuf),
     /// Open this page in the browser (what it is, its address).
     OpenPage(String, String),
@@ -28,6 +30,8 @@ pub(super) enum Op {
     FileHistory(String),
     /// Set the filter line to this.
     Filter(String),
+    /// Show this pull request (0: ask which).
+    Review(u64),
     Checkout(String),
     /// Ask for a name, then create a branch at the commit (and check it
     /// out if `switch`).
@@ -103,9 +107,11 @@ pub(super) fn commit_menu(commit: &Commit, branch: &str, pull_request: Option<(u
     ];
     if let Some((number, url)) = pull_request {
         let name = format!("PR {number}");
+        items.push(MenuItem::new(format!("Review {name} here"), Op::Review(number)));
         items.push(MenuItem::new(format!("Open {name} in the browser"), Op::OpenPage(name, url.clone())));
         items.push(MenuItem::new(format!("Copy the link to PR {number}"), Op::Copy(url, "link")));
     }
+    items.push(MenuItem::new("Ask the AI agent…", Op::Ask));
     items.push(MenuItem::separator());
 
     // Checking out: its branches, remote branches (as local ones), the
@@ -225,7 +231,7 @@ pub(super) fn file_menu(file: &CommitFile, root: &std::path::Path) -> Vec<MenuIt
 
 /// The menu for the text panel.
 pub(super) fn text_menu(has_selection: bool, commit: Option<&Commit>) -> Vec<MenuItem> {
-    let mut items = Vec::new();
+    let mut items = vec![MenuItem::new("Ask the AI agent…", Op::Ask)];
     if has_selection {
         items.push(MenuItem::new("Copy", Op::CopySelection));
     }
@@ -298,6 +304,12 @@ impl HistoryView {
                 self.message = Some((format!("Opened {what} in the browser"), false));
                 return;
             }
+            Op::Ask => {
+                cx.emit(HistoryEvent::WantsAgent { review: false });
+                return;
+            }
+            Op::Review(0) => return self.choose_pull_request(cx),
+            Op::Review(number) => return self.review(*number, None, cx),
             Op::Filter(text) => {
                 self.apply_filter(text, cx);
                 return;
@@ -353,6 +365,7 @@ impl HistoryView {
         let Some(prompt) = self.prompt.take() else { return };
         let name = prompt.text.text().trim().to_string();
         let op = match prompt.op {
+            Op::Review(_) => return self.submit_pull_request(&name, cx),
             Op::NewBranch { commit, switch } => GitWithName::Branch { commit, switch, name },
             Op::NewTag(commit) => GitWithName::Tag { commit, name },
             _ => return,
@@ -388,6 +401,17 @@ impl HistoryView {
         );
     }
 
+    /// `U`, or the button: fetches every remote. What came is said, and is
+    /// in the list if all branches are shown.
+    pub(super) fn fetch_all(&mut self, cx: &mut Context<Self>) {
+        if self.repo.is_none() || self.git_task.is_some() {
+            return;
+        }
+        self.run(|repo| repo.fetch_all(), cx);
+        self.fetching = true;
+        self.message = Some(("Fetching all remotes…".into(), false));
+    }
+
     /// Runs `command` on a background thread, shows its result, reloads.
     fn run(
         &mut self,
@@ -395,12 +419,15 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) {
         let Some(repo) = self.repo.clone() else { return };
+        self.fetching = false;
         self.message = Some(("Running git…".into(), false));
         let work = cx.background_executor().spawn(async move { command(&repo) });
         self.git_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_task = None;
+                this.fetching = false;
+                this.keep_error = result.is_err();
                 this.message = Some(match result {
                     Ok(text) if text.is_empty() => ("Done".into(), false),
                     Ok(text) => (text, false),

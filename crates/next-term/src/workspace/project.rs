@@ -50,9 +50,6 @@ impl Workspace {
         self.project_root = root;
         // The new tree shows the focused file again.
         self.tree_synced = None;
-        // The TODO view's code TODOs follow the project.
-        let todo_root = nt_project::project_root_of(&self.project_root);
-        self.todo.update(cx, |todo, cx| todo.set_root(&todo_root, cx));
     }
 
     /// Shows `folder` in the Code view's file tree, and focuses the tree.
@@ -87,11 +84,8 @@ impl Workspace {
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .h(px(30.0))
-            .px_2()
-            .border_b_1()
-            .border_color(chrome::divider())
-            .bg(chrome::bar_background())
+            .h(px(34.0))
+            .px_3()
             .cursor_pointer()
             .hover(|style| style.bg(chrome::divider()))
             .tooltip({
@@ -103,7 +97,7 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(chrome::bar_text())
+                    .text_color(chrome::text())
                     .child(name),
             )
             .when_some(branch, |header, branch| {
@@ -118,7 +112,7 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
-            .child(div().flex_shrink_0().text_color(chrome::hint_text()).child("▾"))
+            .child(crate::icons::Icon::ChevronDown.draw_sized(chrome::hint_text(), 14.0))
             .on_click(cx.listener(|this, _, window, cx| this.show_project_list(window, cx)))
             .into_any_element()
     }

@@ -20,14 +20,17 @@
 use gpui::{Action, Keystroke};
 
 use crate::actions::{
+    BroadcastAll, BroadcastOff, ClearScrollback, DecreaseFontSize, FocusPreviousPane, GoToLine, IncreaseFontSize,
+    Redo, ResetFontSize, ResetTerminal, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, RevealInTree, ShowCode,
+    ShowInCode, ShowTerminals, ToggleComment, ToggleFullScreen, Undo,
     BalanceSplits, ClosePane, CloseProjectFiles, CommandPalette, CopyFilePath, CopyRelativeFilePath, CopyRemoteLink,
     FindFile, OpenOnRemote,
     FindFolder, FocusDown, FocusLeft, FocusNextPane, FocusPane1, FocusPane2, FocusPane3,
     FocusPane4, FocusPane5, FocusPane6, FocusPane7, FocusPane8, FocusPane9, FocusRight, FocusUp,
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
-    ProjectTree, Quit, ShowInvestments, ChooseInternetRoute, ShowChangedFiles, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, ToggleInvestmentsTab, ShowTodo, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
+    ProjectTree, Quit, ShowInvestments, ChooseInternetRoute, ShowChangedFiles, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, ToggleInvestmentsTab, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
-    SendToAgent, AddToNotes, ShowNotes, ExportNotes, InsertDateTime, ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
+    SendToAgent, NextWaiting, ToggleAgentPanel, FocusAgent, AddToNotes, QuickNote, ShowNotes, ExportNotes, InsertDateTime, ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A key that starts a leader sequence besides Space, from the
@@ -150,10 +153,14 @@ pub const BINDINGS: &[Binding] = &[
     bind("9", "pane 9", || Box::new(FocusPane9)),
     bind("/", "search in project", || Box::new(SearchProject)),
     bind("'", "terminals / code", || Box::new(SwitchView)),
-    bind("aa", "give the selected lines to the AI agent", || Box::new(SendToAgent)),
+    bind("aa", "ask the AI agent about the selected lines", || Box::new(SendToAgent)),
+    bind("as", "show or hide the AI agent beside the code", || Box::new(ToggleAgentPanel)),
+    bind("aj", "from the code to the AI agent, and back", || Box::new(FocusAgent)),
+    bind("an", "go to the terminal waiting for you", || Box::new(NextWaiting)),
     bind("id", "insert the date and time", || Box::new(InsertDateTime)),
     bind("na", "add the selection to a notes page", || Box::new(AddToNotes)),
-    bind("nn", "notes: the Zim notebook", || Box::new(ShowNotes)),
+    bind("nn", "notes", || Box::new(ShowNotes)),
+    bind("nq", "quick note, from here", || Box::new(QuickNote)),
     bind("ne", "export the notes page as text", || Box::new(ExportNotes)),
     bind("bb", "open files", || Box::new(SwitchBuffer)),
     bind("\t", "previous file", || Box::new(AlternateFile)),
@@ -203,7 +210,6 @@ pub const BINDINGS: &[Binding] = &[
     bind("tn", "line numbers", || Box::new(ToggleLineNumbers)),
     bind("tv", "VS Code / Vim keys", || Box::new(ToggleKeymap)),
     bind("ta", "analyze mode (grep the file)", || Box::new(ToggleAnalyze)),
-    bind("tt", "TODO: tasks and code TODOs", || Box::new(ShowTodo)),
     bind("tr", "internet route, network cards on / off", || Box::new(ChooseInternetRoute)),
     bind("ti", "investments", || Box::new(ShowInvestments)),
     bind("tI", "investments tab on / off", || Box::new(ToggleInvestmentsTab)),
@@ -229,6 +235,96 @@ pub const BINDINGS: &[Binding] = &[
     bind("wk", "pane above", || Box::new(FocusUp)),
     bind("wl", "pane right", || Box::new(FocusRight)),
 ];
+
+/// A command of the palette (`SPC SPC`): the leader commands, and those
+/// that only have a shortcut.
+pub struct Command {
+    /// What it's about; the palette lists commands by it.
+    pub category: &'static str,
+    pub description: &'static str,
+    /// Its leader keys, if any.
+    pub keys: Option<&'static str>,
+    pub action: fn() -> Box<dyn Action>,
+}
+
+/// Commands without leader keys.
+const OTHERS: &[Command] = &[
+    other("Panes", "type in every terminal at once (broadcast)", || Box::new(BroadcastAll)),
+    other("Panes", "stop typing in every terminal", || Box::new(BroadcastOff)),
+    other("Panes", "previous pane", || Box::new(FocusPreviousPane)),
+    other("Panes", "make the pane narrower", || Box::new(ResizeLeft)),
+    other("Panes", "make the pane wider", || Box::new(ResizeRight)),
+    other("Panes", "make the pane shorter", || Box::new(ResizeUp)),
+    other("Panes", "make the pane taller", || Box::new(ResizeDown)),
+    other("Terminal", "bigger text", || Box::new(IncreaseFontSize)),
+    other("Terminal", "smaller text", || Box::new(DecreaseFontSize)),
+    other("Terminal", "normal text size", || Box::new(ResetFontSize)),
+    other("Terminal", "clear the scrollback", || Box::new(ClearScrollback)),
+    other("Terminal", "reset the terminal", || Box::new(ResetTerminal)),
+    other("Terminal", "open the terminal's folder in Code", || Box::new(ShowInCode)),
+    other("Views", "full screen", || Box::new(ToggleFullScreen)),
+    other("Views", "go to Terminals", || Box::new(ShowTerminals)),
+    other("Views", "go to Code", || Box::new(ShowCode)),
+    other("Edit", "undo", || Box::new(Undo)),
+    other("Edit", "redo", || Box::new(Redo)),
+    other("Edit", "comment / uncomment lines", || Box::new(ToggleComment)),
+    other("Edit", "go to line", || Box::new(GoToLine)),
+    other("Files", "show the file in the file tree", || Box::new(RevealInTree)),
+];
+
+/// Every command, in the order the palette lists them: by category.
+pub fn commands() -> &'static [Command] {
+    static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::new(|| {
+        let mut commands: Vec<Command> = Vec::new();
+        for binding in BINDINGS {
+            // Not the palette itself, nor a second way to the same command.
+            let known = commands.iter().any(|command| command.description == binding.description);
+            if matches!(binding.keys, " " | "?") || known {
+                continue;
+            }
+            commands.push(Command {
+                category: category(binding.keys),
+                description: binding.description,
+                keys: Some(binding.keys),
+                action: binding.action,
+            });
+        }
+        commands.extend(OTHERS.iter().map(|command| Command { ..*command }));
+        let mut order: Vec<&str> = Vec::new();
+        for command in &commands {
+            if !order.contains(&command.category) {
+                order.push(command.category);
+            }
+        }
+        // Pane 1 to 9 after the other pane commands: nine rows of little news.
+        let numbered = |command: &Command| command.keys.is_some_and(|keys| keys.starts_with(|c: char| c.is_ascii_digit()));
+        commands.sort_by_key(|command| (order.iter().position(|name| *name == command.category), numbered(command)));
+        commands
+    });
+    &COMMANDS
+}
+
+/// The category of the command with leader keys `keys`.
+fn category(keys: &str) -> &'static str {
+    match keys.chars().next() {
+        Some('1'..='9' | 'w') => "Panes",
+        Some('/' | 's') => "Search",
+        Some('a') => "AI agents",
+        Some('b' | 'f' | '\t') => "Files",
+        Some('g') => "Git",
+        Some('i') => "Edit",
+        Some('l') => "Tabs",
+        Some('n') => "Notes",
+        Some('p') => "Project",
+        Some('T') => "Themes",
+        Some('q') => "App",
+        _ => "Views",
+    }
+}
+
+const fn other(category: &'static str, description: &'static str, action: fn() -> Box<dyn Action>) -> Command {
+    Command { category, description, keys: None, action }
+}
 
 const fn bind(
     keys: &'static str,
@@ -383,6 +479,26 @@ mod tests {
         assert!(hints("f").contains(&('e', "+emacs/settings".to_string())));
         assert!(matches!(lookup("fed"), Step::Run(_)));
         assert!(matches!(lookup(" "), Step::Run(_)));
+    }
+
+    #[test]
+    fn the_palette_lists_every_command_once_by_category() {
+        let commands = commands();
+        let all_actions: Vec<&str> = commands.iter().map(|command| (command.action)().name()).collect();
+        for binding in BINDINGS {
+            let name = (binding.action)().name();
+            assert!(name.ends_with("CommandPalette") || all_actions.contains(&name), "{name} is missing");
+        }
+        assert!(all_actions.iter().any(|name| name.ends_with("BroadcastAll")));
+        for (index, command) in commands.iter().enumerate() {
+            let later = &commands[index + 1..];
+            assert!(later.iter().all(|other| other.description != command.description), "{} twice", command.description);
+            // A category is one block.
+            let left = later.iter().position(|other| other.category != command.category);
+            if let Some(left) = left {
+                assert!(later[left..].iter().all(|other| other.category != command.category), "{}", command.category);
+            }
+        }
     }
 
     #[test]

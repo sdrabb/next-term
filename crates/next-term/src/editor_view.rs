@@ -5,6 +5,7 @@
 //! (highlighting) and the screen:
 //! - **Loading**: the file and its last committed version (`git show
 //!   HEAD:<file>`) are read on a background thread.
+//! - **Changes on disk** by other programs are taken in (see `disk.rs`).
 //! - **Keys** are translated into `nt_editor::KeyPress`es; the editor does
 //!   the rest. (`Space` in Normal mode starts a Spacemacs-style leader
 //!   sequence; the workspace handles those, see `leader.rs`. This view
@@ -24,7 +25,11 @@
 //! - **Analyze mode** (`SPC t a` or Ctrl+Shift+A): the file read-only,
 //!   narrowed by `grep` commands (see `analyze.rs`).
 
-mod peek;
+mod ask;
+pub use ask::ask_card;
+mod change;
+mod disk;
+mod rows;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -74,6 +79,8 @@ pub enum EditorViewEvent {
     /// Paste with a picture (and no text) on the clipboard: the owner
     /// may keep it (the notes do, as Zim).
     PasteImage(gpui::Image),
+    /// Ask an AI agent this about these lines (see `ask.rs`).
+    Ask { excerpt: Excerpt, question: String },
 }
 
 /// Analyze mode's state (see `analyze.rs`).
@@ -229,8 +236,8 @@ pub struct EditorView {
     scroll: UniformListScrollHandle,
     /// Where the scrollbar's thumb was grabbed.
     scrollbar_grab: crate::scrollbar::Grab,
-    /// The change shown after a click on a gutter mark (see `peek.rs`).
-    peek: Option<peek::Peek>,
+    /// The change opened with a click on its gutter mark (see `change.rs`).
+    change: Option<change::OpenChange>,
     font: FontSettings,
     /// Top-left corner of the text area in window coordinates (written
     /// while painting, read to turn clicks into positions).
@@ -248,10 +255,19 @@ pub struct EditorView {
     widest: Cell<(u64, usize)>,
     /// A character's width, from the last frame.
     cell_width: f32,
+    /// How high rows really are: the font's row height in whole pixels of
+    /// the screen, as GPUI lays them out.
+    row_height: Pixels,
     _load_task: Task<()>,
     /// Re-reads the git version now and then (a commit, a checkout or a
     /// stash changes what the file is compared with).
     _git_watcher: Task<()>,
+    /// Follows what other programs write to the file (see `disk.rs`).
+    _disk_watcher: Task<()>,
+    /// The file changed on disk while there were unsaved changes.
+    conflict: Option<disk::Conflict>,
+    /// The box to ask an AI agent about some lines, while it's open.
+    ask: Option<ask::Ask>,
 }
 
 impl EventEmitter<EditorViewEvent> for EditorView {}
@@ -277,6 +293,9 @@ impl EditorView {
         Self {
             _load_task: Self::load(path.clone(), cx),
             _git_watcher: Self::watch_git_base(cx),
+            _disk_watcher: Self::watch_disk(cx),
+            conflict: None,
+            ask: None,
             language: nt_syntax::detect(&path),
             path,
             display_path,
@@ -304,7 +323,8 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             scrollbar_grab: Default::default(),
-            peek: None,
+            change: None,
+            row_height: font.row_height(),
             font,
             origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
             area_width: Rc::new(Cell::new(0.0)),
@@ -399,7 +419,7 @@ impl EditorView {
         self.diff_view = None;
         editor.set_cursor(position);
         let line = editor.cursor().line;
-        self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+        self.scroll.scroll_to_item(self.rows().row_of(line), ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -512,6 +532,7 @@ impl EditorView {
                 let gone = this
                     .update(cx, |view, cx| {
                         if view.git_base.as_deref() != base.as_ref() {
+                            view.close_change(cx);
                             view.git_base = base.map(Arc::new);
                             if view.git_base.is_none() {
                                 view.line_changes = LineChanges::default();
@@ -584,7 +605,10 @@ impl EditorView {
         self.changes_task = Some(cx.spawn(async move |this, cx| {
             let changes = work.await;
             let _ = this.update(cx, |view, cx| {
-                view.line_changes = changes;
+                view.keep_place(|view| {
+                    view.line_changes = changes;
+                    view.follow_change();
+                });
                 view.changes_version = Some(version);
                 view.changes_task = None;
                 view.refresh_line_changes(cx);
@@ -596,6 +620,13 @@ impl EditorView {
     // ----- Input ----------------------------------------------------------------
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask.is_some() && event.keystroke.key == "escape" {
+            return self.close_ask(window, cx);
+        }
+        // Keys the question box has no use for aren't for the text either.
+        if self.ask.is_some() && !self.focus_handle.is_focused(window) {
+            return;
+        }
         let keystroke = &event.keystroke;
         let press = if keystroke.modifiers.platform {
             // Cmd (macOS) / Super (Linux) combinations are app shortcuts,
@@ -613,8 +644,13 @@ impl EditorView {
         };
         self.transient_message = None;
 
-        if self.peek.is_some() && press.key == Key::Escape && !press.ctrl {
-            self.close_peek(cx);
+        // Escape closes the open change, once it has nothing to do in the
+        // text (leaving Vim's Insert mode, a search being typed).
+        let busy = self.editor.as_ref().is_some_and(|editor| {
+            editor.command_line().is_some() || (self.keymap == Keymap::Vim && editor.mode() != Mode::Normal)
+        });
+        if self.shows_change() && press.key == Key::Escape && !press.ctrl && !busy {
+            self.close_change(cx);
             cx.stop_propagation();
             return;
         }
@@ -672,7 +708,8 @@ impl EditorView {
         }
         let cursor = editor.cursor();
         self.scroll
-            .scroll_to_item(cursor.line, ScrollStrategy::Nearest);
+            .scroll_to_item(self.rows().row_of(cursor.line), ScrollStrategy::Nearest);
+        let Some(editor) = &self.editor else { return };
         // And sideways, to the cursor's column.
         if self.cell_width > 0.0 {
             let raw = editor.buffer().line(cursor.line);
@@ -682,6 +719,9 @@ impl EditorView {
         }
 
         let modified = self.is_modified();
+        if !modified {
+            self.conflict = None; // Saved: there's one version again.
+        }
         if modified != self.was_modified {
             self.was_modified = modified;
             self.close_warned = false;
@@ -702,27 +742,6 @@ impl EditorView {
         let toast = if error { crate::toast::Toast::failed(message.clone()) } else { crate::toast::Toast::done(message.clone()) };
         cx.emit(EditorViewEvent::Notify(toast));
         self.set_message(message, cx);
-    }
-
-    /// Adds `text` at the end of the file and saves it (for the notes).
-    pub fn append_and_save(&mut self, text: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        let editor = self.editor.as_mut().ok_or_else(|| anyhow::anyhow!("still loading"))?;
-        let buffer = editor.buffer();
-        let last = buffer.line_count().saturating_sub(1);
-        let end = nt_editor::Position::new(last, buffer.line(last).chars().count());
-        editor.set_cursor(end);
-        editor.paste_text(text);
-        let saved = editor.save();
-        self.after_edit(cx);
-        anyhow::ensure!(saved, "could not save {}", self.path.display());
-        Ok(())
-    }
-
-    /// Saves the file now, if it has unsaved changes.
-    pub fn save_now(&mut self, cx: &mut Context<Self>) {
-        if self.is_modified() {
-            self.save_file(cx);
-        }
     }
 
     fn save_file(&mut self, cx: &mut Context<Self>) {
@@ -1070,7 +1089,7 @@ impl EditorView {
 
     /// Ctrl+/: comments the lines out (or in), with the language's marker.
     fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
-        match comment_prefix(self.language) {
+        match self.language.and_then(nt_syntax::line_comment) {
             Some(prefix) => self.edit(cx, |editor| editor.toggle_comment(prefix)),
             None => self.set_message("This file type has no line comments".into(), cx),
         }
@@ -1114,11 +1133,6 @@ impl EditorView {
         if let Some(image) = image {
             cx.emit(EditorViewEvent::PasteImage(image));
         }
-    }
-
-    /// Puts `text` at the cursor (as pasting it would).
-    pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.paste_string(text, cx);
     }
 
     /// Pastes at the cursor, or into what's being typed.
@@ -1489,6 +1503,9 @@ impl EditorView {
                     .id(index)
                     .flex()
                     .h(metrics.height)
+                    // As tall as the row: the default is taller, and pushes
+                    // the bottom of the text (`_`, `g`) out of it.
+                    .line_height(metrics.height)
                     .whitespace_nowrap()
                     .when(is_selected, |d| d.bg(syntax_theme::current_line()))
                     .child(
@@ -1553,7 +1570,7 @@ impl EditorView {
         MARKER_WIDTH + metrics.width * (lines.to_string().len().max(3) + 2) as f32
     }
 
-    /// Builds the editor lines in `range` (only visible ones are asked for).
+    /// Builds the editor's rows in `range` (only visible ones are asked for).
     fn render_lines(
         &mut self,
         range: std::ops::Range<usize>,
@@ -1574,9 +1591,16 @@ impl EditorView {
         let show_numbers = self.show_line_numbers;
         let shift = px(self.hscroll.offset());
 
+        let rows = self.rows();
         range
-            .map(|line| {
+            .map(|row| {
+                let line = match rows.get(row) {
+                    rows::Row::Line(line) => line,
+                    other => return self.render_change_row(other, metrics, gutter, shift, cx),
+                };
                 let raw = buffer.line(line);
+                // One of the open change's lines: its changed words.
+                let changed = self.changed_words(line);
                 let spans = self.highlights.get(line).map(Vec::as_slice).unwrap_or(&[]);
 
                 // Selected chars on this line, if any.
@@ -1602,7 +1626,8 @@ impl EditorView {
                 let is_cursor_line = line == cursor.line;
                 let block_cursor =
                     (is_cursor_line && is_focused && !insert_mode).then_some(cursor.column);
-                let layout = layout_line(&raw, spans, selected, block_cursor, self.show_whitespace);
+                let mut layout = layout_line(&raw, spans, selected, block_cursor, self.show_whitespace);
+                layout.brighten_comments(changed.unwrap_or(&[]));
                 // Tabs make a line wider than its char count: keep the
                 // widest line's measure right for the sideways scroll.
                 let (version, widest) = self.widest.get();
@@ -1613,6 +1638,7 @@ impl EditorView {
 
                 // Gutter: git change marker, then the line number.
                 let marker = match self.line_changes.status(line) {
+                    _ if changed.is_some() => Some(syntax_theme::added()),
                     LineStatus::Added => Some(syntax_theme::added()),
                     LineStatus::Modified => Some(syntax_theme::modified()),
                     LineStatus::Unchanged if self.line_changes.has_deletion_before(line) => {
@@ -1630,7 +1656,7 @@ impl EditorView {
                     .flex_shrink_0()
                     .w(gutter)
                     .h_full()
-                    // The git mark: a click shows the change (revert, stage).
+                    // The git mark: a click opens the change, or closes it.
                     .child(
                         div()
                             .id(("change-mark", line))
@@ -1645,7 +1671,7 @@ impl EditorView {
                                         cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
                                             window.focus(&this.focus_handle, cx);
-                                            this.open_peek(line, cx);
+                                            this.toggle_change(line, cx);
                                         }),
                                     )
                             }),
@@ -1658,6 +1684,9 @@ impl EditorView {
 
                 // Text, with the cursor drawn underneath it.
                 let mut text_area = div().relative().flex_1().h_full().overflow_hidden();
+                if let Some(words) = changed {
+                    text_area = text_area.children(change::word_marks(&layout, words, syntax_theme::added(), metrics, shift));
+                }
                 if is_cursor_line && is_focused {
                     let x = metrics.width * layout.column_of(cursor.column) as f32 - shift;
                     let width = if insert_mode { px(2.0) } else { metrics.width };
@@ -1676,7 +1705,11 @@ impl EditorView {
 
                 let mut row = div()
                     .flex()
+                    .w_full()
                     .h(metrics.height)
+                    // As tall as the row: the default is taller, and pushes
+                    // the bottom of the text (`_`, `g`) out of it.
+                    .line_height(metrics.height)
                     .whitespace_nowrap()
                     .child(gutter_element)
                     .child(text_area)
@@ -1701,7 +1734,9 @@ impl EditorView {
                             this.drag_over_line(line, event, window, cx);
                         }),
                     );
-                if is_cursor_line && is_focused {
+                if changed.is_some() {
+                    row = row.bg(syntax_theme::added_background());
+                } else if is_cursor_line && is_focused {
                     row = row.bg(syntax_theme::current_line());
                 }
                 row.into_any_element()
@@ -1743,6 +1778,9 @@ impl EditorView {
                 div()
                     .flex()
                     .h(metrics.height)
+                    // As tall as the row: the default is taller, and pushes
+                    // the bottom of the text (`_`, `g`) out of it.
+                    .line_height(metrics.height)
                     .whitespace_nowrap()
                     .when_some(background, |d, color| d.bg(color))
                     .child(
@@ -1773,11 +1811,11 @@ impl EditorView {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .h(chrome::TITLE_BAR_HEIGHT)
-            .bg(chrome::bar_background())
-            .text_color(chrome::bar_text())
+            .h(chrome::EDITOR_STATUS_HEIGHT)
+            .px(px(10.0))
+            .text_color(chrome::hint_text())
             .text_xs()
-            .gap_2();
+            .gap_3();
 
         let Some(editor) = &self.editor else {
             return bar.into_any_element();
@@ -1801,12 +1839,9 @@ impl EditorView {
         bar = bar.child(
             div()
                 .id("editor-mode")
-                .px_2()
-                .h_full()
-                .flex()
-                .items_center()
-                .bg(mode_color)
-                .text_color(chrome::text_on_accent())
+                .flex_shrink_0()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(mode_color)
                 .cursor_pointer()
                 .child(mode_name)
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleKeymap), cx)),
@@ -1827,7 +1862,7 @@ impl EditorView {
         } else {
             gpui::Empty.into_any_element()
         };
-        bar = bar.child(div().flex_1().truncate().child(middle));
+        bar = bar.child(div().flex_1().min_w_0().truncate().text_color(chrome::bar_text()).child(middle));
 
         let cursor = editor.cursor();
         let language = self.language.map_or("text", |language| language.name);
@@ -1843,7 +1878,7 @@ impl EditorView {
             }
             None => String::new(),
         };
-        bar.child(div().px_2().child(format!(
+        bar.child(div().flex_shrink_0().child(format!(
             "{language}  {}:{}  {}/{line_count} lines  {place}",
             cursor.line + 1,
             cursor.column + 1,
@@ -1858,7 +1893,9 @@ impl EditorView {
         use crate::scrollbar::Mark;
         use nt_editor::LineStatus;
         let Some(editor) = &self.editor else { return Vec::new() };
-        let count = editor.buffer().line_count().max(1) as f32;
+        let rows = self.rows();
+        let count = (editor.buffer().line_count() + rows.extra()).max(1) as f32;
+        let row = |line: usize| rows.row_of(line) as f32;
         let mut marks = Vec::new();
         // Runs of changed lines, one mark each.
         let statuses = &self.line_changes.statuses;
@@ -1874,7 +1911,7 @@ impl EditorView {
                 line += 1;
             }
             marks.push(Mark {
-                at: start as f32 / count,
+                at: row(start) / count,
                 length: (line - start) as f32 / count,
                 color: if status == LineStatus::Added { syntax_theme::added() } else { syntax_theme::modified() },
                 wide: false,
@@ -1883,7 +1920,7 @@ impl EditorView {
         for (line, deleted) in self.line_changes.deleted_before.iter().enumerate() {
             if *deleted {
                 marks.push(Mark {
-                    at: line as f32 / count,
+                    at: row(line) / count,
                     length: 0.0,
                     color: syntax_theme::removed(),
                     wide: false,
@@ -1894,14 +1931,14 @@ impl EditorView {
             let mut color = syntax_theme::selection();
             color.a = color.a.max(0.6);
             marks.push(Mark {
-                at: start.line as f32 / count,
-                length: (end.line - start.line + 1) as f32 / count,
+                at: row(start.line) / count,
+                length: (row(end.line) - row(start.line) + 1.0) / count,
                 color,
                 wide: true,
             });
         }
         marks.push(Mark {
-            at: editor.cursor().line as f32 / count,
+            at: row(editor.cursor().line) / count,
             length: 0.0,
             color: chrome::accent(),
             wide: true,
@@ -1918,12 +1955,9 @@ impl EditorView {
         let bar = bar.child(
             div()
                 .id("editor-mode")
-                .px_2()
-                .h_full()
-                .flex()
-                .items_center()
-                .bg(accent)
-                .text_color(chrome::text_on_accent())
+                .flex_shrink_0()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(accent)
                 .cursor_pointer()
                 .child("ANALYZE")
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleAnalyze), cx)),
@@ -1972,7 +2006,7 @@ impl EditorView {
                 .text_color(middle_color)
                 .child(middle),
         )
-        .child(div().px_2().child(position))
+        .child(div().flex_shrink_0().child(position))
     }
 }
 
@@ -2017,6 +2051,7 @@ const MARKER_WIDTH: Pixels = px(7.0);
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.row_height = window.pixel_snap(self.font.row_height());
         let origin = self.origin.clone();
         let area_width = self.area_width.clone();
         // The scrollbar needs the list's size from a layout: right after the
@@ -2044,7 +2079,7 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(chrome::window_background())
+            // No background: the pane has its own, lighter with the focus.
             .text_color(syntax_theme::text())
             .font_family(self.font.family.clone())
             .text_size(self.font.size)
@@ -2119,7 +2154,8 @@ impl Render for EditorView {
             .size_full()
             .into_any_element()
         } else {
-            let line_count = self.editor.as_ref().map_or(0, |e| e.buffer().line_count());
+            self.make_room();
+            let line_count = self.editor.as_ref().map_or(0, |e| e.buffer().line_count()) + self.rows().extra();
             let mut list = uniform_list("editor-lines", line_count, cx.processor(Self::render_lines))
                 .track_scroll(&self.scroll)
                 .size_full();
@@ -2172,6 +2208,7 @@ impl Render for EditorView {
         } else {
             None
         };
+        root = root.children(self.render_conflict(cx));
         root = root.child(
             div()
                 .relative()
@@ -2201,15 +2238,12 @@ impl Render for EditorView {
                     }
                 }))
                 .child(body)
+                .children(self.render_change_buttons(cx))
                 .children(scrollbar)
                 .children(hscrollbar),
         );
-        let peek = if self.analyze.is_none() && self.diff_view.is_none() {
-            self.render_peek(window, cx)
-        } else {
-            None
-        };
-        root.child(self.render_status_line()).children(peek)
+        let ask = self.render_ask(window, cx);
+        root.child(self.render_status_line()).children(ask)
     }
 }
 
@@ -2235,15 +2269,6 @@ fn styled_text(layout: &DisplayLine) -> StyledText {
         })
         .collect();
     StyledText::new(layout.text.clone()).with_highlights(highlights)
-}
-
-/// The line-comment marker of a language, if it has line comments.
-fn comment_prefix(language: Option<&LanguageSpec>) -> Option<&'static str> {
-    match language?.name {
-        "rust" | "c" | "cpp" | "go" | "javascript" | "typescript" | "tsx" => Some("//"),
-        "bash" | "python" | "toml" | "yaml" | "make" | "cmake" | "bitbake" => Some("#"),
-        _ => None,
-    }
 }
 
 /// macOS's Cmd+arrows in VS Code mode, as the keys they stand for:

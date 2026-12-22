@@ -9,7 +9,8 @@
 //! - [`diff`]: one file's diff, split into hunks that can be staged or
 //!   unstaged one at a time.
 //! - [`log`]: the commit history and its graph, for the History view.
-//! - [`pull_request`]: the merged pull requests in it, and their web pages.
+//! - [`pull_request`]: pull requests: the merged ones in it, and fetching one
+//!   by its number.
 //!
 //! Staging a hunk sends a patch holding just that hunk to
 //! `git apply --cached` (unstaging: the same, reversed); staging some
@@ -29,6 +30,7 @@ pub mod pull_request;
 pub mod status;
 pub mod web_link;
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,6 +42,7 @@ pub use log::{
     Commit, CommitDetails, CommitFile, GraphLine, GraphRow, LogFilter, LogOptions, RefKind, RefLabel, graph,
 };
 pub use ops::ResetMode;
+pub use pull_request::{PullRequest, parse_pull_request};
 pub use status::{ChangeKind, FileEntry, Status};
 pub use web_link::WebLink;
 
@@ -325,6 +328,86 @@ impl Repository {
         self.network(&["fetch", "--all", "--prune"])
     }
 
+    /// Fetches every remote, and says what came: "3 new commits: origin/main,
+    /// origin/fix (new)". A remote that can't be reached doesn't stop the
+    /// others: the error names it, with what came from them.
+    pub fn fetch_all(&self) -> anyhow::Result<String> {
+        if self.git(&["remote"])?.trim().is_empty() {
+            bail!("This repository has no remote to fetch from");
+        }
+        let before = self.remote_refs()?;
+        let result = self.fetch();
+        let news = self.what_came(&before, &self.remote_refs()?)?;
+        let Err(error) = result else {
+            return Ok(news.unwrap_or_else(|| "Fetched: nothing new".into()));
+        };
+        let error = fetch_error(&format!("{error:#}"));
+        match news {
+            Some(news) => bail!("{error} · {news}"),
+            None => bail!("{error}"),
+        }
+    }
+
+    /// The remote branches and the tags: name, and the commit (or tag) id.
+    fn remote_refs(&self) -> anyhow::Result<BTreeMap<String, String>> {
+        // `origin/HEAD` only points to another one.
+        let format = "--format=%(objectname) %(refname) %(symref)";
+        let text = self.git(&["for-each-ref", format, "refs/remotes", "refs/tags"])?;
+        Ok(text
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split(' ');
+                let (id, name, symref) = (parts.next()?, parts.next()?, parts.next().unwrap_or_default());
+                let name = match name.strip_prefix("refs/tags/") {
+                    Some(tag) => format!("tag {tag}"),
+                    None => name.strip_prefix("refs/remotes/")?.to_string(),
+                };
+                symref.is_empty().then(|| (name, id.to_string()))
+            })
+            .collect())
+    }
+
+    /// What's different between two [`Repository::remote_refs`], in words;
+    /// `None` if nothing is.
+    fn what_came(&self, before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> anyhow::Result<Option<String>> {
+        let mut names: Vec<String> = Vec::new();
+        let mut ids = String::new();
+        for (name, id) in after {
+            match before.get(name) {
+                Some(old) if old == id => continue,
+                Some(_) => names.push(name.clone()),
+                None => names.push(format!("{name} (new)")),
+            }
+            ids.push_str(&format!("{id}\n"));
+        }
+        names.extend(before.keys().filter(|name| !after.contains_key(*name)).map(|name| format!("{name} (gone)")));
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let count: usize = if ids.is_empty() {
+            0
+        } else {
+            // On standard input: there may be thousands.
+            ids.extend(before.values().map(|id| format!("^{id}\n")));
+            // The local branches' commits aren't new either (just pushed
+            // from here, by another program).
+            let args = ["rev-list", "--count", "--stdin", "--not", "--branches"];
+            self.git_with_input(&args, ids.as_bytes())?.trim().parse().unwrap_or(0)
+        };
+        const NAMED: usize = 4;
+        let more = names.len().saturating_sub(NAMED);
+        names.truncate(NAMED);
+        let mut list = names.join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        Ok(Some(match count {
+            0 => format!("Fetched: {list}"),
+            1 => format!("1 new commit: {list}"),
+            count => format!("{count} new commits: {list}"),
+        }))
+    }
+
     /// The last commit's message (to edit when amending).
     pub fn last_commit_message(&self) -> Option<String> {
         self.git(&["log", "-1", "--format=%B"])
@@ -458,6 +541,20 @@ impl Repository {
 }
 
 /// What a failed git command said (its error output, else its output).
+/// What git said when a fetch failed, in a line: which remotes, and why.
+fn fetch_error(said: &str) -> String {
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let remotes: Vec<&str> =
+        lines.iter().filter_map(|line| line.to_lowercase().starts_with("error: could not fetch ").then(|| &line[23..])).collect();
+    // Not the lines on what came from the others.
+    let why = lines.iter().find(|line| !line.starts_with("From ") && !line.contains(" -> ")).map_or("", |line| line.trim_start_matches("fatal: ").trim_start_matches("error: "));
+    if remotes.is_empty() {
+        format!("Couldn't fetch: {why}")
+    } else {
+        format!("Couldn't fetch {}: {why}", remotes.join(", "))
+    }
+}
+
 fn error_text(output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let text = if stderr.trim().is_empty() {
@@ -744,5 +841,30 @@ mod tests {
 
         repo.fetch().unwrap();
         assert!(repo.pull().is_ok());
+
+        // Someone else pushes two commits, one on a new branch, and a tag.
+        assert_eq!(repo.fetch_all().unwrap(), "Fetched: nothing new");
+        git(remote.path(), &["clone", "-q", "remote.git", "other"]);
+        let other = remote.path().join("other");
+        let commit = |name: &str| {
+            git(&other, &["-c", "user.name=T", "-c", "user.email=t@x", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", name]);
+        };
+        let branch = repo.branch();
+        commit("third");
+        git(&other, &["push", "-q", "origin", "HEAD"]);
+        git(&other, &["checkout", "-q", "-b", "fix"]);
+        commit("fourth");
+        git(&other, &["push", "-q", "origin", "fix"]);
+        git(&other, &["tag", "v1"]);
+        git(&other, &["push", "-q", "origin", "v1"]);
+        assert_eq!(repo.fetch_all().unwrap(), format!("2 new commits: origin/fix (new), origin/{branch}, tag v1 (new)"));
+        assert_eq!(repo.ahead_behind(), Some((0, 1)));
+
+        // A remote that isn't there doesn't stop the other.
+        git(folder.path(), &["remote", "add", "bad", "/no/such/repository"]);
+        git(&other, &["push", "-q", "origin", "--delete", "fix"]);
+        let error = format!("{:#}", repo.fetch_all().unwrap_err());
+        assert!(error.starts_with("Couldn't fetch bad: ") && error.ends_with(" · Fetched: origin/fix (gone)"), "{error}");
+        assert!(!error.contains('\n') && !error.contains("From "), "{error}");
     }
 }

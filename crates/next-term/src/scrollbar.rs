@@ -1,5 +1,6 @@
 //! Scrollbars. [`scrollbar`]: a vertical one for a `uniform_list`, laid
-//! over its right edge. [`horizontal_scrollbar`]: one along the bottom for
+//! over its right edge; [`view_scrollbar`]: the same for anything else that
+//! scrolls (Notes). [`horizontal_scrollbar`]: one along the bottom for
 //! content scrolled sideways by the view itself ([`HScroll`]).
 //! [`line_scrollbar`]: a vertical one for a terminal's history, which
 //! scrolls by whole lines.
@@ -10,8 +11,8 @@
 //! track (changed lines, the cursor, ...) show where things are in the
 //! whole file, as VS Code's overview ruler does.
 //!
-//! The bar reads and sets the list's scroll position through its
-//! `UniformListScrollHandle`, so it needs no state of its own besides
+//! The bar reads and sets the list's scroll position through its scroll
+//! handle, so it needs no state of its own besides
 //! where on the thumb the mouse grabbed it.
 
 use std::cell::Cell;
@@ -19,7 +20,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Pixels, Rgba, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
+    Pixels, Rgba, ScrollHandle, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
     canvas, div, fill, point, px, size,
 };
 
@@ -54,12 +55,10 @@ pub struct Grab(Rc<Cell<f32>>);
 
 /// The list's scroll geometry: viewport height, the most it scrolls, and
 /// how far it's scrolled (all positive).
-fn geometry(handle: &UniformListScrollHandle) -> (f32, f32, f32) {
-    let state = handle.0.borrow();
-    let base = &state.base_handle;
-    let viewport = f32::from(base.bounds().size.height);
-    let max = f32::from(base.max_offset().y).max(0.0);
-    let scrolled = (-f32::from(base.offset().y)).clamp(0.0, max);
+fn geometry(handle: &ScrollHandle) -> (f32, f32, f32) {
+    let viewport = f32::from(handle.bounds().size.height);
+    let max = f32::from(handle.max_offset().y).max(0.0);
+    let scrolled = (-f32::from(handle.offset().y)).clamp(0.0, max);
     (viewport, max, scrolled)
 }
 
@@ -72,19 +71,19 @@ fn thumb(viewport: f32, max: f32, scrolled: f32) -> (f32, f32) {
 }
 
 /// Scrolls so the thumb's top is at `top` pixels down the track.
-fn scroll_thumb_to(handle: &UniformListScrollHandle, top: f32) {
+fn scroll_thumb_to(handle: &ScrollHandle, top: f32) {
     let (viewport, max, scrolled) = geometry(handle);
     let (height, _) = thumb(viewport, max, scrolled);
     let room = (viewport - height).max(1.0);
     let offset = (top / room).clamp(0.0, 1.0) * max;
-    handle.0.borrow().base_handle.set_offset(point(px(0.0), px(-offset)));
+    handle.set_offset(point(handle.offset().x, px(-offset)));
 }
 
 /// What fraction of the content is scrolled past and visible: (start,
 /// end), for a "you are here" in a status line. `None` before the list
 /// was laid out.
 pub fn visible_range(handle: &UniformListScrollHandle) -> Option<(f32, f32)> {
-    let (viewport, max, scrolled) = geometry(handle);
+    let (viewport, max, scrolled) = geometry(&handle.0.borrow().base_handle);
     if viewport <= 0.0 {
         return None;
     }
@@ -100,12 +99,50 @@ pub fn scrollbar(
     grab: &Grab,
     marks: Vec<Mark>,
 ) -> Option<AnyElement> {
-    let (viewport, max, scrolled) = geometry(handle);
-    if max <= 0.5 || viewport <= 0.0 {
+    let base = handle.0.borrow().base_handle.clone();
+    bar(id, &base, grab, marks)
+}
+
+/// The same for anything that scrolls with `overflow_y_scroll` and tracks
+/// `handle`. Put it after what scrolls, in a `relative()` parent around
+/// both: it checks the sizes just laid out, and draws once more if they
+/// aren't the ones drawn with (new content, another window size).
+pub fn view_scrollbar(id: &'static str, handle: &ScrollHandle, grab: &Grab) -> AnyElement {
+    let shown = geometry(handle);
+    let width = handle.bounds().size.width;
+    let laid_out = handle.clone();
+    let check = canvas(
+        move |_, window, _| {
+            if geometry(&laid_out) != shown || laid_out.bounds().size.width != width {
+                window.on_next_frame(|window, _| window.refresh());
+            }
+        },
+        |_, _, _, _| {},
+    );
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .w(px(WIDTH))
+        .children(bar(id, handle, grab, Vec::new()))
+        .child(check.absolute().size_0())
+        .into_any_element()
+}
+
+/// Whether there's more than fits, so that a bar is shown.
+pub fn scrolls(handle: &ScrollHandle) -> bool {
+    let (viewport, max, _) = geometry(handle);
+    max > 0.5 && viewport > 0.0
+}
+
+fn bar(id: &'static str, handle: &ScrollHandle, grab: &Grab, marks: Vec<Mark>) -> Option<AnyElement> {
+    if !scrolls(handle) {
         return None;
     }
+    let (viewport, max, scrolled) = geometry(handle);
     let (thumb_height, thumb_top) = thumb(viewport, max, scrolled);
-    let key = Rc::as_ptr(&handle.0) as usize;
+    let key = Rc::as_ptr(&grab.0) as usize;
 
     let marks_layer = canvas(
         |_, _, _| {},
@@ -160,15 +197,14 @@ pub fn scrollbar(
             .bottom_0()
             .w(px(WIDTH))
             .bg(track_color())
+            .cursor_default()
             // A click on the track (not the thumb) jumps there, centring
             // the thumb on the mouse.
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 cx.stop_propagation();
                 let (viewport, max, scrolled) = geometry(&click_handle);
                 let (height, top) = thumb(viewport, max, scrolled);
-                let state = click_handle.0.borrow();
-                let y = f32::from(event.position.y - state.base_handle.bounds().origin.y);
-                drop(state);
+                let y = f32::from(event.position.y - click_handle.bounds().origin.y);
                 if y < top || y > top + height {
                     scroll_thumb_to(&click_handle, y - height / 2.0);
                     window.refresh();
@@ -288,6 +324,8 @@ pub fn line_scrollbar(
     )
 }
 
+/// How far a key scrolls sideways (History, Changes).
+pub const SIDEWAYS_STEP: f32 = 60.0;
 /// Height of the horizontal track.
 pub const HEIGHT: f32 = 12.0;
 
@@ -312,6 +350,11 @@ impl HScroll {
     /// How far it's scrolled right, in pixels.
     pub fn offset(&self) -> f32 {
         self.0.offset.get()
+    }
+
+    /// How wide the content is.
+    pub fn content(&self) -> f32 {
+        self.0.content.get()
     }
 
     fn max(&self) -> f32 {

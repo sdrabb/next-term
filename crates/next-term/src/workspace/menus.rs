@@ -107,7 +107,7 @@ impl Workspace {
             MenuEntry::item("Copy", key("Mod+C", "y (Visual)"), Copy),
             MenuEntry::item("Paste", key("Mod+V", "Ctrl+Shift+V"), Paste),
             MenuEntry::item("Select all", key("Mod+A", ""), SelectAll),
-            MenuEntry::item("Give to the AI agent", "Ctrl+Shift+L", SendToAgent),
+            MenuEntry::item("Ask the AI agent…", "Ctrl+Shift+L", SendToAgent),
             MenuEntry::item("Add to notes", "SPC n a", AddToNotes),
             MenuEntry::Separator,
             MenuEntry::item("Undo", key("Mod+Z", "u"), Undo),
@@ -301,11 +301,11 @@ impl Workspace {
         self.show_menu(None, entries, position, window, cx);
     }
 
-    /// Ctrl+Alt+O (or the "Open" button): the "Open" menu, under the
-    /// button at the left end of the bar.
+    /// Ctrl+Alt+O (or the "Open" button): the "Open" menu, beside the
+    /// button at the bottom of the bar.
     pub(super) fn open_menu(&mut self, _: &OpenMenu, window: &mut Window, cx: &mut Context<Self>) {
         let entries = self.open_menu_entries();
-        let position = point(px(0.0), chrome::TAB_BAR_HEIGHT);
+        let position = point(chrome::view_bar_width(self.config.appearance.view_names), window.viewport_size().height - px(60.0));
         self.show_menu(None, entries, position, window, cx);
     }
 
@@ -332,7 +332,7 @@ impl Workspace {
             if let Some(pane) = pane {
                 this.on_pane_clicked(pane, cx);
             }
-            this.focus_active_pane(window, cx);
+            this.focus_after_menu(pane, window, cx);
             if let ContextMenuEvent::Chosen(action) = event {
                 window.dispatch_action(action.boxed_clone(), cx);
             }
@@ -346,6 +346,15 @@ impl Workspace {
 
     /// Closes the open menu, if any, forgetting the tab it was for (so a
     /// later `SPC l x` acts on the shown one). Returns the menu's pane.
+    /// Gives the keys back to the pane a menu was opened for.
+    pub(super) fn focus_after_menu(&mut self, pane: Option<PaneId>, window: &mut Window, cx: &mut Context<Self>) {
+        if pane.is_some() && pane == self.panel_agent() {
+            self.focus_panel(window, cx);
+        } else {
+            self.focus_active_pane(window, cx);
+        }
+    }
+
     pub(super) fn take_menu(&mut self) -> Option<Option<PaneId>> {
         let (_, _, pane, _) = self.context_menu.take()?;
         self.tab_menu_target = None;
@@ -362,10 +371,11 @@ impl Workspace {
     ) -> AnyElement {
         // Any click outside the menu closes it and returns to the pane.
         let close = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            if let Some(Some(pane)) = this.take_menu() {
+            let pane = this.take_menu().flatten();
+            if let Some(pane) = pane {
                 this.on_pane_clicked(pane, cx);
             }
-            this.focus_active_pane(window, cx);
+            this.focus_after_menu(pane, window, cx);
         };
         div()
             .absolute()

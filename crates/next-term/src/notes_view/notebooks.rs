@@ -1,15 +1,12 @@
-//! Which notebook the Notes view shows, and the tabs of its pages.
+//! Which notebook the Notes view shows, and what's kept of each: its
+//! pinned pages, its unfolded folders, and the page open.
 //!
-//! - The sidebar's title is the notebook's name: a click lists the
-//!   notebooks (the ones chosen here before and Zim's), and has **New
-//!   notebook…** (a folder made where you choose) and **Open a folder…**.
-//!   The choice is kept for every project and window (in the state
-//!   folder, `next-term/notebooks.json`), with each notebook's tabs.
+//! - The notebook's name, at the top, lists the notebooks (the ones chosen
+//!   here before and Zim's), and has **New notebook…** (a folder made where
+//!   you choose) and **Open a folder…**. The choice is kept for every
+//!   project and window (in the state folder, `next-term/notebooks.json`).
 //! - A notebook whose folder isn't there yet (a clean install, with no
 //!   Zim) shows a page that makes it, or another, or opens one.
-//! - Pages opened get a tab above the page, as Zim's path bar of recent
-//!   pages: a click goes back to one, × (or a middle click) closes it,
-//!   Ctrl+PageDown / Ctrl+PageUp go to the next / previous.
 
 use std::path::{Path, PathBuf};
 
@@ -22,11 +19,9 @@ use gpui::{
 use super::{NotesEvent, NotesView};
 use crate::context_menu::MenuEntry;
 use crate::notebook::Notebook;
+use crate::icons::Icon;
 use crate::toast::Toast;
 use crate::{chrome, syntax_theme};
-
-/// The most tabs kept: past this the first one (not the open page) goes.
-const MAX_TABS: usize = 12;
 
 /// A command of the notebooks' menu.
 #[derive(Debug, Clone, PartialEq, gpui::Action)]
@@ -65,7 +60,7 @@ pub fn starting_root(setting: Option<&str>) -> PathBuf {
 
 impl NotesView {
     /// The saved notebooks, changed (and saved) by `change`.
-    fn update_state(&self, change: impl FnOnce(&mut nt_session::Notebooks)) -> nt_session::Notebooks {
+    pub(super) fn update_state(&self, change: impl FnOnce(&mut nt_session::Notebooks)) -> nt_session::Notebooks {
         let Some(path) = &self.state_path else { return nt_session::Notebooks::default() };
         nt_session::update_notebooks(path, change).unwrap_or_else(|error| {
             log::warn!("couldn't save the notebooks: {error:#}");
@@ -73,20 +68,38 @@ impl NotesView {
         })
     }
 
-    /// This notebook's tabs, as saved.
-    pub(super) fn saved_tabs(&self) -> Vec<String> {
-        let Some(path) = &self.state_path else { return Vec::new() };
-        nt_session::load_notebooks(path).tabs.get(self.notebook.root()).cloned().unwrap_or_default()
+    pub(super) fn saved_state(&self) -> nt_session::Notebooks {
+        self.state_path.as_ref().map(|path| nt_session::load_notebooks(path)).unwrap_or_default()
     }
 
-    /// Saves the tabs, and which page is open.
-    fn save_tabs(&self) {
-        let (root, tabs, page) = (self.notebook.root().to_path_buf(), self.tabs.clone(), self.page.clone());
+    /// This notebook's pinned pages, as saved.
+    pub(super) fn saved_pins(&self) -> Vec<String> {
+        self.saved_state().pinned.remove(self.notebook.root()).unwrap_or_default()
+    }
+
+    /// Which of its folders were unfolded, and whether folders are shown.
+    pub(super) fn saved_folders(&self) -> (std::collections::HashSet<String>, bool) {
+        let mut state = self.saved_state();
+        (state.unfolded.remove(self.notebook.root()).unwrap_or_default().into_iter().collect(), !state.recent_notes)
+    }
+
+    /// The page that was open last time in this notebook.
+    pub(super) fn saved_open_page(&self) -> Option<String> {
+        self.saved_state().open.remove(self.notebook.root())
+    }
+
+    /// Saves which pages are pinned, and which is open.
+    pub(super) fn save_state(&self) {
+        let (root, pins, page) = (self.notebook.root().to_path_buf(), self.pinned.clone(), self.page().map(str::to_string));
+        let mut unfolded: Vec<String> = self.unfolded.iter().cloned().collect();
+        unfolded.sort();
         self.update_state(|state| {
-            if tabs.is_empty() {
-                state.tabs.remove(&root);
+            state.recent_notes = !self.folders;
+            state.unfolded.insert(root.clone(), unfolded);
+            if pins.is_empty() {
+                state.pinned.remove(&root);
             } else {
-                state.tabs.insert(root.clone(), tabs);
+                state.pinned.insert(root.clone(), pins);
             }
             match page {
                 Some(page) => state.open.insert(root, page),
@@ -95,93 +108,31 @@ impl NotesView {
         });
     }
 
-    /// The page that was open last time in this notebook, if it's there.
-    pub(super) fn saved_open_page(&self) -> Option<String> {
-        let state = nt_session::load_notebooks(self.state_path.as_ref()?);
-        let page = state.open.get(self.notebook.root())?;
-        self.pages.iter().any(|entry| &entry.name == page).then(|| page.clone())
-    }
-
-    /// Page `name` was opened: it gets a tab (at the end, if it had none).
-    pub(super) fn add_tab(&mut self, name: &str) {
-        if !self.tabs.iter().any(|tab| tab == name) {
-            self.tabs.push(name.to_string());
-            if self.tabs.len() > MAX_TABS
-                && let Some(index) = self.tabs.iter().position(|tab| tab != name)
-            {
-                self.tabs.remove(index);
-            }
-        }
-        self.save_tabs();
-    }
-
-    /// The pages were read again: tabs of pages that are gone go.
-    pub(super) fn drop_missing_tabs(&mut self) {
-        if !self.notebook.root().is_dir() {
-            return; // Not there (a drive not mounted?): keep them.
-        }
-        let before = self.tabs.len();
-        let pages = &self.pages;
-        self.tabs.retain(|tab| pages.iter().any(|page| &page.name == tab));
-        if self.tabs.len() != before {
-            self.save_tabs();
-        }
-    }
-
-    /// Page `old` became `new`: so do its tabs (and its sub-pages').
-    pub(super) fn rename_tabs(&mut self, old: &str, new: &str) {
-        for tab in &mut self.tabs {
-            if tab == old {
-                *tab = new.to_string();
-            } else if let Some(rest) = tab.strip_prefix(&format!("{old}:")) {
-                *tab = format!("{new}:{rest}");
-            }
-        }
-        self.save_tabs();
-    }
-
-    /// Closes the tab of `name`; if it's the open page, the tab beside it
-    /// is opened (or nothing, if it was the last).
-    pub fn close_tab(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.iter().position(|tab| tab == name) else { return };
-        self.tabs.remove(index);
-        self.save_tabs();
-        if self.page.as_deref() == Some(name) {
-            match self.tabs.get(index).or_else(|| self.tabs.last()).cloned() {
-                Some(next) => self.open_page(&next, None, window, cx),
-                None => {
-                    self.save(cx);
-                    self.close_page();
-                    self.save_tabs();
-                    self.focus_sidebar(window, cx);
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    /// Ctrl+PageDown / Ctrl+PageUp: the next / previous tab.
-    pub fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
+    /// The tasks of the TODO view there was, once: they go to the note
+    /// "To do", pinned. Their file stays as it is.
+    pub(super) fn copy_old_tasks(&mut self, cx: &mut Context<Self>) {
+        if self.state_path.is_none() || self.saved_state().tasks_copied || !self.notebook.root().is_dir() {
             return;
         }
-        let count = self.tabs.len() as isize;
-        let next = match self.page.as_ref().and_then(|page| self.tabs.iter().position(|tab| tab == page)) {
-            Some(index) => (index as isize + delta).rem_euclid(count),
-            None => 0,
+        let tasks = match super::old_tasks::path().map(std::fs::read_to_string) {
+            Some(Ok(text)) => super::old_tasks::read(&text),
+            _ => Vec::new(),
         };
-        let name = self.tabs[next as usize].clone();
-        self.open_page(&name, None, window, cx);
-    }
-
-    pub fn tabs(&self) -> &[String] {
-        &self.tabs
+        if !tasks.is_empty() {
+            if let Err(error) = self.add_to_do(&tasks, cx) {
+                let toast = Toast::failed(format!("Could not copy your tasks to the notes: {error:#}"));
+                return cx.emit(NotesEvent::Toast(toast));
+            }
+            let count = if tasks.len() == 1 { "your task".to_string() } else { format!("your {} tasks", tasks.len()) };
+            cx.emit(NotesEvent::Toast(Toast::done(format!("Copied {count} to the note “{}”", super::TODO))));
+        }
+        self.update_state(|state| state.tasks_copied = true);
     }
 
     /// The notebooks to choose from: the shown one, the ones chosen
     /// before, and Zim's (whose folders are there).
     pub fn notebooks(&self) -> Vec<PathBuf> {
-        let saved = self.state_path.as_ref().map(|path| nt_session::load_notebooks(path).known).unwrap_or_default();
+        let saved = self.saved_state().known;
         let mut all = vec![self.notebook.root().to_path_buf()];
         for root in saved.into_iter().chain(Notebook::zims().into_iter().filter(|root| root.is_dir())) {
             if !all.contains(&root) {
@@ -191,7 +142,7 @@ impl NotesView {
         all
     }
 
-    /// The menu of the sidebar's title.
+    /// The menu of the view's title.
     pub fn notebook_menu(&self) -> Vec<MenuEntry> {
         let current = self.notebook.root().to_path_buf();
         let notebooks = self.notebooks();
@@ -233,7 +184,8 @@ impl NotesView {
                 let gone = self.notebook.root().to_path_buf();
                 self.update_state(|state| {
                     state.known.retain(|root| *root != gone);
-                    state.tabs.remove(&gone);
+                    state.pinned.remove(&gone);
+                    state.unfolded.remove(&gone);
                 });
                 let name = self.notebook.name();
                 self.switch_notebook(next, window, cx);
@@ -247,28 +199,23 @@ impl NotesView {
     /// see [`Self::make_notebook`]).
     pub fn switch_notebook(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if root.as_path() != self.notebook.root() {
-            self.save(cx);
-            self.close_page();
+            self.leave_page(cx);
             self.notebook = Notebook::new(root.clone());
-            self.expanded.clear();
-            self.search = crate::line_input::LineInput::default();
-            self.searching = false;
-            self.hits.clear();
+            self.notes.clear();
+            self.clear_search();
             self.input = None;
             self.confirm_delete = None;
-            self.selected = 0;
         }
-        let state = self.update_state(|state| {
+        self.update_state(|state| {
             state.current = Some(root.clone());
             if !state.known.contains(&root) {
                 state.known.push(root.clone());
             }
         });
-        self.tabs = state.tabs.get(&root).cloned().unwrap_or_default();
+        self.pinned = self.saved_pins();
+        (self.unfolded, self.folders) = self.saved_folders();
         self.shown(window, cx);
-        if self.page.is_none() {
-            self.focus_sidebar(window, cx);
-        }
+        self.focus_box(window, cx);
         cx.notify();
     }
 
@@ -279,7 +226,7 @@ impl NotesView {
             Ok(()) => {
                 self.switch_notebook(root.clone(), window, cx);
                 cx.emit(NotesEvent::Toast(Toast::done(format!(
-                    "Notebook {} is ready: press n for its first page",
+                    "Notebook {} is ready",
                     tilde(&root)
                 ))));
             }
@@ -316,116 +263,37 @@ impl NotesView {
         .detach();
     }
 
-    /// The sidebar's title: the notebook's name, a click lists them all.
+    /// The view's title: the notebook's name, a click lists them all.
     pub(super) fn render_notebook_title(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("notes-notebook")
             .flex()
-            .flex_1()
             .min_w_0()
-            .gap_1()
+            .h(px(28.0))
+            .px_2()
+            .gap_1p5()
             .items_center()
+            .rounded_md()
             .cursor_pointer()
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(chrome::bar_text())
+            .hover(|name| name.bg(chrome::divider()))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(chrome::text())
             .child(div().min_w_0().truncate().child(self.notebook.name()))
-            .child(div().text_color(chrome::hint_text()).child("▾"))
+            .child(Icon::ChevronDown.draw_sized(chrome::hint_text(), 12.0))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.focus_sidebar(window, cx);
+                    this.focus_box(window, cx);
                     cx.emit(NotesEvent::NotebookMenu(event.position));
                 }),
             )
             .into_any_element()
     }
 
-    /// The tabs of the pages opened, above the page.
-    pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.tabs.is_empty() {
-            return None;
-        }
-        let tabs = self.tabs.iter().enumerate().map(|(index, name)| {
-            let open = self.page.as_deref() == Some(name.as_str());
-            // The page's own name; the full one if another tab has it too.
-            let short = name.rsplit(':').next().unwrap_or(name);
-            let clash = self.tabs.iter().filter(|tab| tab.rsplit(':').next() == Some(short)).count() > 1;
-            let label = if clash { name.replace(':', " › ") } else { short.to_string() };
-            let (open_name, close_name, middle_name) = (name.clone(), name.clone(), name.clone());
-            div()
-                .id(("notes-tab", index))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_1()
-                .pl_3()
-                .pr_1()
-                .h_full()
-                .max_w(px(220.0))
-                .border_r_1()
-                .border_color(chrome::divider())
-                .cursor_pointer()
-                .when(open, |tab| tab.bg(chrome::window_background()).text_color(syntax_theme::text()))
-                .when(!open, |tab| tab.text_color(chrome::hint_text()))
-                .child(div().min_w_0().truncate().child(label))
-                .child(
-                    div()
-                        .id(("notes-tab-close", index))
-                        .px_1()
-                        .rounded_sm()
-                        .text_color(chrome::hint_text())
-                        .hover(|close| close.bg(chrome::divider()))
-                        .child("×")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(&close_name, window, cx);
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.page.as_deref() == Some(open_name.as_str()) {
-                        this.focus_page(window, cx);
-                    } else {
-                        this.open_page(&open_name, None, window, cx);
-                    }
-                }))
-                .on_mouse_down(
-                    gpui::MouseButton::Middle,
-                    cx.listener(move |this, _, window, cx| this.close_tab(&middle_name, window, cx)),
-                )
-        });
-        Some(
-            div()
-                .id("notes-tabs")
-                .flex()
-                .flex_shrink_0()
-                .h(px(30.0))
-                .overflow_x_scroll()
-                .border_b_1()
-                .border_color(chrome::divider())
-                .bg(chrome::bar_background())
-                .text_sm()
-                .children(tabs)
-                .into_any_element(),
-        )
-    }
-
     /// A notebook whose folder isn't there yet: make it, or choose another.
     pub(super) fn render_no_notebook(&self, cx: &mut Context<Self>) -> AnyElement {
         let root = self.notebook.root().to_path_buf();
-        let button = |id: &'static str, label: String, primary: bool| {
-            div()
-                .id(id)
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(chrome::divider())
-                .cursor_pointer()
-                .when(primary, |button| button.bg(chrome::view_active()).text_color(chrome::text_on_accent()))
-                .when(!primary, |button| button.text_color(chrome::bar_text()))
-                .child(label)
-        };
         let others: Vec<PathBuf> = self.notebooks().into_iter().filter(|other| *other != root && other.is_dir()).collect();
         div()
             .flex()
@@ -444,16 +312,16 @@ impl NotesView {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(button("notes-make-here", format!("Make {}", tilde(&root)), true).on_click(cx.listener({
+                    .child(chrome::primary_button("notes-make-here", format!("Make {}", tilde(&root))).h(px(32.0)).on_click(cx.listener({
                         let root = root.clone();
                         move |this, _, window, cx| this.make_notebook(root.clone(), window, cx)
                     })))
                     .child(
-                        button("notes-make-elsewhere", "New notebook somewhere else…".into(), false)
+                        chrome::button("notes-make-elsewhere", "New notebook somewhere else…").h(px(32.0))
                             .on_click(cx.listener(|this, _, window, cx| this.new_notebook(window, cx))),
                     )
                     .child(
-                        button("notes-open-folder", "Open a folder…".into(), false)
+                        chrome::button("notes-open-folder", "Open a folder…").h(px(32.0))
                             .on_click(cx.listener(|this, _, window, cx| this.open_notebook_folder(window, cx))),
                     ),
             )

@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, ElementId, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, Bounds, ClickEvent, Context, EventEmitter, FocusHandle, Focusable,
     FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathBuilder,
     Pixels, Render, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window,
     canvas, div, point, px, relative,
@@ -499,25 +499,25 @@ impl InvestView {
             .items_center()
             .gap_2()
             .flex_shrink_0()
-            .h(chrome::TITLE_BAR_HEIGHT)
+            // The surface's own background: a header is part of it.
+            .h(px(36.0))
             .px_2()
-            .bg(chrome::bar_background())
             .text_color(chrome::bar_text())
             .child(div().font_weight(FontWeight::BOLD).child("Investments"))
             .child(div().text_color(chrome::hint_text()).child(updated))
             .child(div().flex_1())
             .child(
-                button("invest-hide", if self.hide_amounts { "Show amounts (H)" } else { "Hide amounts (H)" })
+                chrome::button("invest-hide", if self.hide_amounts { "Show amounts (H)" } else { "Hide amounts (H)" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.hide_amounts = !this.hide_amounts;
                         cx.notify();
                     })),
             )
-            .child(button("invest-refresh", "Refresh (r)").on_click(cx.listener(|this, _, _, cx| {
+            .child(chrome::button("invest-refresh", "Refresh (r)").on_click(cx.listener(|this, _, _, cx| {
                 this.reload_file();
                 this.fetch_with(true, cx);
             })))
-            .child(button("invest-import", "Import statement (i)").on_click(cx.listener(|this, _, window, cx| {
+            .child(chrome::button("invest-import", "Import statement (i)").on_click(cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus_handle, cx);
                 let newest = dirs::download_dir()
                     .and_then(|folder| nt_invest::statement::newest_statement(&folder))
@@ -526,11 +526,9 @@ impl InvestView {
                 this.input = Some((InputKind::Import, LineInput::new(newest)));
                 cx.notify();
             })))
-            .child(button("invest-edit", "Edit file (e)").on_click(cx.listener(|this, _, _, cx| this.open_file(cx))))
+            .child(chrome::button("invest-edit", "Edit file (e)").on_click(cx.listener(|this, _, _, cx| this.open_file(cx))))
             .child(
-                button("invest-add", "+ Buy (a)")
-                    .bg(chrome::accent())
-                    .text_color(chrome::text_on_accent())
+                chrome::primary_button("invest-add", "+ Buy (a)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         window.focus(&this.focus_handle, cx);
                         this.input = Some((InputKind::Entry(EntryKind::Buy), LineInput::default()));
@@ -1037,16 +1035,3 @@ fn line_chart(values: Vec<f64>, color: Rgba, width: f32) -> impl IntoElement {
     .size_full()
 }
 
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .flex_shrink_0()
-        .px_2()
-        .rounded_sm()
-        .border_1()
-        .border_color(chrome::divider())
-        .bg(chrome::bar_background())
-        .text_color(chrome::bar_text())
-        .cursor_pointer()
-        .child(label.into())
-}

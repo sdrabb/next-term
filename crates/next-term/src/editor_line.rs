@@ -53,6 +53,34 @@ pub struct DisplayLine {
 }
 
 impl DisplayLine {
+    /// Draws the comments within `words` (ranges of chars) like other text:
+    /// changed words have a stronger ground, faint text is lost on it.
+    pub fn brighten_comments(&mut self, words: &[Range<usize>]) {
+        // Every column is one char of the text.
+        let byte = |index: usize| {
+            self.text.char_indices().nth(self.column_of(index)).map_or(self.text.len(), |(byte, _)| byte)
+        };
+        let words: Vec<_> = words.iter().map(|word| byte(word.start)..byte(word.end)).collect();
+        for word in words {
+            let mut split = Vec::with_capacity(self.segments.len() + 2);
+            for segment in self.segments.drain(..) {
+                let (start, end) = (segment.range.start.max(word.start), segment.range.end.min(word.end));
+                if segment.kind != Some(HighlightKind::Comment) || start >= end {
+                    split.push(segment);
+                    continue;
+                }
+                let parts = [(segment.range.start..start, segment.kind), (start..end, None), (end..segment.range.end, segment.kind)];
+                split.extend(
+                    parts
+                        .into_iter()
+                        .filter(|(range, _)| !range.is_empty())
+                        .map(|(range, kind)| Segment { range, kind, ..segment.clone() }),
+                );
+            }
+            self.segments = split;
+        }
+    }
+
     /// The display column of original char `index` (clamped to line end).
     pub fn column_of(&self, index: usize) -> usize {
         self.columns[index.min(self.columns.len() - 1)]
@@ -172,6 +200,16 @@ mod tests {
         // Clicking in the middle of the tab lands on the tab.
         assert_eq!(line.index_at(2), 1);
         assert_eq!(line.column_of(2), 4);
+    }
+
+    #[test]
+    fn changed_words_of_a_comment_are_plain_text() {
+        let spans = [LineSpan { range: 0..11, kind: HighlightKind::Comment }];
+        let mut line = layout_line("// old word", &spans, None, None, false);
+        line.brighten_comments(&[3..6]);
+        let shown: Vec<_> = line.segments.iter().map(|s| (&line.text[s.range.clone()], s.kind)).collect();
+        let comment = Some(HighlightKind::Comment);
+        assert_eq!(shown, vec![("// ", comment), ("old", None), (" word", comment)]);
     }
 
     #[test]

@@ -101,7 +101,8 @@ impl Workspace {
     }
 }
 
-/// Where the menu opens when it isn't clicked: under the bar's route item.
+/// Where the menu opens when it isn't clicked: above the status bar's route item.
 fn route_corner(window: &Window) -> Point<Pixels> {
-    point(window.viewport_size().width - px(420.0), chrome::TAB_BAR_HEIGHT)
+    let size = window.viewport_size();
+    point(size.width - px(420.0), size.height - chrome::STATUS_BAR_HEIGHT)
 }

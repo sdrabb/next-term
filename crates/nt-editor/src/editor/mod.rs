@@ -34,6 +34,7 @@
 
 use ropey::Rope;
 
+use crate::reload::{DiskStamp, Reload};
 use crate::buffer::Buffer;
 use crate::line_edit::LineEdit;
 use crate::motion::{self, Position};
@@ -265,6 +266,9 @@ pub struct Editor {
     indent_unit: String,
     /// Requests for the app, collected until it asks for them.
     events: Vec<EditorEvent>,
+    /// The version on disk, written by another program, that a save was
+    /// told may be overwritten (see [`Editor::save`]).
+    may_overwrite: Option<DiskStamp>,
 }
 
 impl Editor {
@@ -296,6 +300,7 @@ impl Editor {
             viewport_lines: 30,
             indent_unit,
             events: Vec::new(),
+            may_overwrite: None,
         }
     }
 
@@ -434,8 +439,45 @@ impl Editor {
         self.clamp_cursor();
     }
 
-    /// Saves the buffer, reporting the result on the status line.
+    /// Takes in the file's new version: the cursor and the selection stay
+    /// with their lines, and undo brings the old text back.
+    pub fn reload(&mut self, reload: Reload) {
+        if !reload.same {
+            self.checkpoint();
+            self.last_edit = None;
+            let shift = reload.shift;
+            for position in [&mut self.cursor, &mut self.anchor].into_iter().chain(&mut self.selection_anchor) {
+                position.line = shift.apply(position.line);
+            }
+        }
+        self.buffer.take_from_disk(reload.buffer);
+        self.may_overwrite = None;
+        if !reload.same {
+            for position in std::iter::once(&mut self.anchor).chain(&mut self.selection_anchor) {
+                position.line = position.line.min(self.buffer.line_count().saturating_sub(1));
+                position.column = position.column.min(self.buffer.line_len(position.line));
+            }
+            self.clamp_cursor();
+        }
+    }
+
+    /// Lets the next save overwrite the version on disk now.
+    pub fn allow_overwrite(&mut self) {
+        self.may_overwrite = DiskStamp::of(self.buffer.path());
+    }
+
+    /// Saves the buffer, reporting the result on the status line. If
+    /// another program changed the file meanwhile, the first try only says
+    /// so; saving again overwrites it.
     pub fn save(&mut self) -> bool {
+        let allowed = self.may_overwrite.is_some() && self.may_overwrite == DiskStamp::of(self.buffer.path());
+        if !allowed && self.buffer.changed_on_disk() {
+            self.allow_overwrite();
+            let warning = "the file changed on disk; save again to overwrite it";
+            self.message = Some(format!("Not saved: {warning}"));
+            self.events.push(EditorEvent::SaveFailed(warning.into()));
+            return false;
+        }
         match self.buffer.save() {
             Ok(()) => {
                 self.message = Some(format!(

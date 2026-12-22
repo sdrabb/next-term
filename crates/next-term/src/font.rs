@@ -16,6 +16,20 @@ pub struct FontSettings {
     pub line_height: f32,
 }
 
+/// The font of the interface by its name, for text that's bold or italic.
+/// On Linux, GPUI's own name for it (`.SystemUIFont`) gives the first of
+/// these there is, but always upright and plain.
+pub fn interface_family(cx: &gpui::App) -> Option<SharedString> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let there = cx.text_system().all_font_names();
+    ["Helvetica", "Segoe UI", "Ubuntu", "Adwaita Sans", "Cantarell", "Noto Sans", "DejaVu Sans", "Arial"]
+        .into_iter()
+        .find(|name| there.iter().any(|other| other == name))
+        .map(SharedString::from)
+}
+
 impl FontSettings {
     /// The font from the user's settings.
     pub fn from_config(config: &Config) -> Self {

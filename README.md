@@ -14,17 +14,31 @@ agents run side by side, and their sessions resume where you left them.
 
 ![Code view: file tree and editor](docs/screenshots/code.png)
 
-**Code.** A file tree and an editor with Vim or VS Code keys, tree-sitter
-highlighting (including Yocto/BitBake, device trees and logs), git change
-marks, project search and a file finder.
+**Code.** A file tree and an editor with Vim or VS Code keys, highlighting
+for about 200 languages (Yocto/BitBake, device trees and logs too), project
+search and a file finder. Click a git mark to see the change in the text
+itself. Files changed by other programs are shown in their new version.
+
+![An AI agent beside the code, asked about the selected lines](docs/screenshots/agent.png)
+
+**An AI agent beside the code.** Select some lines and ask about them: the
+question goes to your agent, and you read the answer next to the file.
+Ctrl+click a file name in the answer to go there.
 
 ![Changes view: staging lines and committing](docs/screenshots/changes.png)
 
-**Git.** A Changes view like git-cola (stage single lines, commit, pull,
-push) and a History view like gitk.
+![History view: a pull request, and an AI agent that reviews it](docs/screenshots/history.png)
 
-**And more.** Analyze mode to grep big log files, a TODO list, Zim notes,
-a system and network monitor, Spacemacs-style leader keys, over 50 themes.
+**Git.** A Changes view like git-cola (stage single lines, commit, pull,
+push) and a History view like gitk. Type a pull request's number to review
+it there, without checking it out, with an AI agent beside it.
+
+![Notes view: folders of notes, and a page with a to-do list](docs/screenshots/notes.png)
+
+**Notes.** One box to find or write a note, folders, to-do lists and code
+blocks. They're plain files that Zim can open too.
+
+**And more.** Analyze mode to grep big log files, a system and network monitor, Spacemacs-style leader keys, over 50 themes.
 
 Every view and shortcut is described in the [guide](docs/GUIDE.md).
 

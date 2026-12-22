@@ -127,6 +127,16 @@ impl LineChanges {
         self.hunks.iter().position(|hunk| hunk.touches(line))
     }
 
+    /// The change of git lines `old_start..old_start + old_len`, or what
+    /// became of it: these lines stay the same while the buffer is edited.
+    pub fn hunk_of(&self, old_start: usize, old_len: usize) -> Option<usize> {
+        let same = |hunk: &ChangeHunk| hunk.old_start == old_start && hunk.old_lines.len() == old_len;
+        let meets = |hunk: &ChangeHunk| {
+            hunk.old_start <= old_start + old_len && old_start <= hunk.old_start + hunk.old_lines.len()
+        };
+        self.hunks.iter().position(same).or_else(|| self.hunks.iter().position(meets))
+    }
+
     /// Status of buffer line `line` (unchanged if out of range).
     pub fn status(&self, line: usize) -> LineStatus {
         self.statuses
@@ -243,6 +253,20 @@ fn committed_text(folder: &Path, file_name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_is_found_again_after_edits() {
+        let base = "a\nb\nc\nd\ne\n";
+        let before = LineChanges::compute(base, "a\nB\nc\nd\nE\n");
+        let (start, len) = (before.hunks[1].old_start, before.hunks[1].old_lines.len());
+        // A line added above it, and the other change undone.
+        let after = LineChanges::compute(base, "new\na\nb\nc\nd\nE\n");
+        assert_eq!(after.hunk_of(start, len), Some(1));
+        assert_eq!(after.hunks[1].new_start, 5);
+        // It grew, then it was undone.
+        assert_eq!(LineChanges::compute(base, "a\nb\nc\nD\nE\n").hunk_of(start, len), Some(0));
+        assert_eq!(LineChanges::compute(base, "A\nb\nc\nd\ne\n").hunk_of(start, len), None);
+    }
 
     #[test]
     fn line_changes_mark_added_modified_and_deleted() {

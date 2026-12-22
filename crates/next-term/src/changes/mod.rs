@@ -1,16 +1,21 @@
 //! The Changes view: review, stage and commit, like git-cola.
 //!
 //! ```text
-//! ┌ Changes on main ↑1 ↓0                  [Fetch] [Pull] [Push] [Refresh] ┐
-//! ├ Unstaged ────────┬ src/main.rs   [Stage hunk] [Discard hunk]           │
-//! │ M src/main.rs    │ @@ -10,6 +10,8 @@                [Stage hunk]       │
-//! │ ? notes.md       │ - old line                                          │
-//! ├ Staged ──────────┤ + new line                                          │
-//! │ A crates/new.rs  │                                                     │
-//! ├──────────────────┴─────────────────────────────────────────────────────┤
-//! │ Commit message…                               [ ] Amend   [Commit]      │
-//! └────────────────────────────────────────────────────────────────────────┘
+//!   next-term ▾  main                       [Fetch] [Pull] [Push 1]  ⋯
+//! ┌ Not staged, 2 ───┐  src/main.rs                       [Open in Code]
+//! │ M main.rs  src   │ ┌ @@ -10,6 +10,8 @@       Discard  [Stage hunk] ┐
+//! │ ? notes.md       │ │ - old line                                    │
+//! └──────────────────┘ │ + new line                                    │
+//! ┌ Next commit, 1 ──┐ └───────────────────────────────────────────────┘
+//! │ A new.rs  crates │ ┌ @@ -40,2 +42,3 @@       Discard  [Stage hunk] ┐
+//! │ Commit message…  │ │ ...                                           │
+//! │ [ ] Amend        │ └───────────────────────────────────────────────┘
+//! │ [ Commit 1 file ]│
+//! └──────────────────┘
 //! ```
+//!
+//! What goes in the commit, its message and the button that makes it are one
+//! block, as they're one task. `?` shows every key.
 //!
 //! Keys, in the file lists (git-cola's, plus Vim's and magit's):
 //! - `j` / `k` or arrows: select a file (its diff shows on the right);
@@ -37,7 +42,9 @@
 
 mod render;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -47,6 +54,7 @@ use gpui::{
 use nt_git::{ChangeKind, FileEntry, LineKind, Repository, Status};
 
 use crate::font::FontSettings;
+use crate::scrollbar::{HScroll, SIDEWAYS_STEP};
 use crate::text_area::{TextArea, TextAreaEvent};
 
 /// How often the view refreshes itself while shown.
@@ -81,6 +89,8 @@ struct ShownDiff {
     /// Untracked files can only be staged whole.
     untracked: bool,
     diff: nt_git::FileDiff,
+    /// Its longest line, in columns.
+    widest: usize,
 }
 
 /// A git command that runs in the background (see [`ChangesView::run_git`]).
@@ -128,14 +138,14 @@ pub struct ChangesView {
     /// Where a line selection started, if one is being made: the selected
     /// rows go from here to `cursor`.
     anchor: Option<usize>,
+    /// `v` was pressed: moving the cursor selects, without Shift.
+    selecting: bool,
     /// The mouse is selecting diff lines (button held since a click).
     dragging: bool,
     /// Width of the file lists column, and height of the commit area, in
     /// pixels (their edges can be dragged; see `render.rs`).
     list_width: f32,
     commit_height: f32,
-    /// The height before the commit area was collapsed (to restore it).
-    commit_restore: Option<f32>,
     /// The Unstaged list's share of the lists' height (the line between
     /// them can be dragged).
     unstaged_share: f32,
@@ -152,6 +162,10 @@ pub struct ChangesView {
     visible: bool,
     focus_handle: FocusHandle,
     diff_scroll: UniformListScrollHandle,
+    /// The diff's sideways scroll, for lines wider than the panel, and
+    /// how wide the panel is.
+    hscroll: HScroll,
+    diff_width: Rc<Cell<f32>>,
     /// The refresh in progress, if any.
     refresh_task: Option<Task<()>>,
     /// Repositories to switch to (where you are, the project, other open
@@ -159,6 +173,9 @@ pub struct ChangesView {
     /// open.
     candidates: Vec<PathBuf>,
     repo_menu: bool,
+    /// The `⋯` menu (force push, refresh), and the list of keys (`?`).
+    more_menu: bool,
+    show_keys: bool,
     /// A git command in progress, if any.
     git_task: Option<Task<()>>,
     _poll: Task<()>,
@@ -201,10 +218,10 @@ impl ChangesView {
             shown: None,
             cursor: 0,
             anchor: None,
+            selecting: false,
             dragging: false,
             list_width: render::LIST_WIDTH,
             commit_height: render::COMMIT_HEIGHT,
-            commit_restore: None,
             unstaged_share: 0.5,
             focus: Focus::Files,
             message: None,
@@ -215,9 +232,13 @@ impl ChangesView {
             visible: false,
             focus_handle: cx.focus_handle(),
             diff_scroll: UniformListScrollHandle::new(),
+            hscroll: HScroll::default(),
+            diff_width: Rc::default(),
             refresh_task: None,
             candidates: Vec::new(),
             repo_menu: false,
+            more_menu: false,
+            show_keys: false,
             git_task: None,
             _poll: Self::poll(cx),
             _commit_box_subscription: subscription,
@@ -378,11 +399,13 @@ impl ChangesView {
                         } else {
                             this.cursor = 0;
                             this.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            this.hscroll.set_offset(0.0);
                         }
                         this.anchor = None;
                         this.shown = Some(ShownDiff {
                             selection,
                             untracked: entry.kind == ChangeKind::Untracked,
+                            widest: render::widest_line(&diff),
                             diff,
                         });
                     }
@@ -501,6 +524,7 @@ impl ChangesView {
             self.anchor.get_or_insert(self.cursor);
         } else {
             self.anchor = None;
+            self.selecting = false;
         }
         self.cursor = row.min(rows - 1);
         self.diff_scroll
@@ -742,6 +766,15 @@ impl ChangesView {
         }
     }
 
+    /// The buttons of the hunk whose header is at `row`: acts on all of it.
+    fn act_on_hunk(&mut self, row: usize, action: DiffAction, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.focus = Focus::Diff;
+        // The cursor on it, with nothing selected.
+        self.move_cursor(row, false);
+        self.act_on_diff(action, cx);
+    }
+
     /// Fetches, pulls or pushes.
     fn remote(&mut self, remote: Remote, cx: &mut Context<Self>) {
         if self.repo.is_none() || self.git_task.is_some() {
@@ -901,6 +934,16 @@ impl ChangesView {
                 .as_deref()
                 .unwrap_or(keystroke.key.as_str())
         };
+        // The list of keys closes with any key.
+        if std::mem::take(&mut self.show_keys) {
+            cx.stop_propagation();
+            return cx.notify();
+        }
+        if self.more_menu && key == "escape" {
+            self.more_menu = false;
+            cx.stop_propagation();
+            return cx.notify();
+        }
         // Escape closes the repository menu first.
         if self.repo_menu && key == "escape" {
             self.repo_menu = false;
@@ -916,10 +959,11 @@ impl ChangesView {
             .shown
             .as_ref()
             .is_some_and(|shown| !shown.diff.is_empty());
-        let shift = modifiers.shift;
+        let extend = modifiers.shift || (self.selecting && self.anchor.is_some());
         match (self.focus, key) {
             // Anywhere in the lists and diff.
             (_, "r") | (_, "f5") => self.refresh(cx),
+            (_, "?") => self.show_keys = true,
             (_, "R") => self.repo_menu = !self.repo_menu,
             (_, "c") => window.focus(&self.commit_box.focus_handle(cx), cx),
             (_, "o") | (_, "e") => self.open_selected(cx),
@@ -950,9 +994,9 @@ impl ChangesView {
             }
 
             // The diff: a cursor line, and a selection of lines.
-            (Focus::Diff, "j") | (Focus::Diff, "down") => self.move_cursor(self.cursor + 1, shift),
+            (Focus::Diff, "j") | (Focus::Diff, "down") => self.move_cursor(self.cursor + 1, extend),
             (Focus::Diff, "k") | (Focus::Diff, "up") => {
-                self.move_cursor(self.cursor.saturating_sub(1), shift)
+                self.move_cursor(self.cursor.saturating_sub(1), extend)
             }
             (Focus::Diff, "J") => self.move_cursor(self.cursor + 1, true),
             (Focus::Diff, "K") => self.move_cursor(self.cursor.saturating_sub(1), true),
@@ -962,11 +1006,17 @@ impl ChangesView {
                 self.anchor = match self.anchor {
                     Some(_) => None,
                     None => Some(self.cursor),
-                }
+                };
+                self.selecting = self.anchor.is_some();
             }
             (Focus::Diff, "s") | (Focus::Diff, "enter") => self.act_on_diff(DiffAction::Toggle, cx),
             (Focus::Diff, "d") => self.act_on_diff(DiffAction::Discard, cx),
             (Focus::Diff, "escape") if self.anchor.is_some() => self.anchor = None,
+            // Sideways; at the left edge, back to the lists.
+            (Focus::Diff, "l") | (Focus::Diff, "right") => self.hscroll.scroll_by(SIDEWAYS_STEP),
+            (Focus::Diff, "h") | (Focus::Diff, "left") if self.hscroll.offset() > 0.0 => {
+                self.hscroll.scroll_by(-SIDEWAYS_STEP);
+            }
             (Focus::Diff, "tab")
             | (Focus::Diff, "h")
             | (Focus::Diff, "left")

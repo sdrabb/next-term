@@ -168,11 +168,20 @@ impl SyntaxSet {
             }
             return crate::zim::highlight(source);
         }
+        if let Grammar::Asm = language.grammar {
+            if source.len() > MAX_HIGHLIGHT_BYTES {
+                return Vec::new();
+            }
+            return crate::asm::highlight(source);
+        }
         if let Grammar::Log = language.grammar {
             if source.len() > MAX_LOG_HIGHLIGHT_BYTES {
                 return Vec::new();
             }
             return crate::log::highlight(source);
+        }
+        if let Grammar::Patterns(syntax) = language.grammar {
+            return crate::more::highlight(syntax, source);
         }
         if source.len() > MAX_HIGHLIGHT_BYTES {
             return Vec::new();
@@ -183,7 +192,10 @@ impl SyntaxSet {
 
         let mut highlighter = Highlighter::new();
         // Embedded languages (e.g. Bash inside BitBake) are looked up by name.
-        let injection = |name: &str| by_name(name).and_then(|language| self.config(language));
+        let injection = |name: &str| {
+            let language = by_name(name).filter(|language| matches!(language.grammar, Grammar::TreeSitter(_)))?;
+            self.config(language)
+        };
         let events = match highlighter.highlight(config, source.as_bytes(), None, None, injection) {
             Ok(events) => events,
             Err(error) => {
@@ -345,6 +357,41 @@ mod tests {
             kind_of(&spans, source, "\"hi\""),
             Some(HighlightKind::String)
         );
+    }
+
+    #[test]
+    fn bash_scripts() {
+        let syntax = SyntaxSet::new();
+        let source = "#!/bin/bash\nset -e\nlocal n=5\nif [[ -f \"$HOME/a\" ]] || [ $# -gt 1 ]; then\n  echo \"hi ${name}\" 'raw' $1\n  exit 3\nfi\n";
+        let spans = syntax.highlight(by_name("bash").unwrap(), source);
+        for (needle, kind) in [
+            ("#!/bin", HighlightKind::Comment),
+            ("set", HighlightKind::Keyword),
+            ("local", HighlightKind::Keyword),
+            ("if", HighlightKind::Keyword),
+            ("-f", HighlightKind::Operator),
+            ("HOME", HighlightKind::Property),
+            ("/a", HighlightKind::String),
+            ("||", HighlightKind::Operator),
+            ("# -gt", HighlightKind::BuiltinVariable),
+            ("-gt", HighlightKind::Operator),
+            ("echo", HighlightKind::Function),
+            ("name}", HighlightKind::Property),
+            ("'raw'", HighlightKind::String),
+            ("1\n  exit", HighlightKind::BuiltinVariable),
+            ("exit", HighlightKind::Keyword),
+            ("3", HighlightKind::Number),
+        ] {
+            assert_eq!(kind_of(&spans, source, needle), Some(kind), "{needle}");
+        }
+    }
+
+    #[test]
+    fn code_in_markdown() {
+        let syntax = SyntaxSet::new();
+        let source = "# Title\n\n```sh\nif true; then ls; fi\n```\n\n```java\nint a;\n```\n";
+        let spans = syntax.highlight(by_name("markdown").unwrap(), source);
+        assert_eq!(kind_of(&spans, source, "if true"), Some(HighlightKind::Keyword));
     }
 
     #[test]

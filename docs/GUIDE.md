@@ -13,53 +13,57 @@ The window has two views, each with its own tabs and splits:
 
 **Ctrl+Shift+Space** switches between them on any keyboard. Also:
 Ctrl+` (on layouts with a backtick key), Cmd+1 / Cmd+2 on macOS, `SPC '` in the editor or
-file tree, or a click on the view's icon in the bar at the top.
+file tree, or a click on the view's icon in the bar at the left.
 Each view keeps its tabs, splits and focus while you're in the other.
 Opening a file from the tree goes to the Code view.
 
-**The bar at the top**, from the left: open a folder or file; the views
-(Terminals, Code, Changes, History, TODO) as icons, the shown one with its
-name, and badges for changed files and overdue tasks; the file tree's
-button (in the Code view); the tabs; the network and system monitor. Hover
-anything for its name and shortcut. When the tabs don't fit, scroll them
-with the mouse wheel, or click **▾** for a list to pick from. **+** opens
-a terminal, or in the Code view a file of the project.
+![Terminals: splits with a shell, a diff and an agent](screenshots/terminals.png)
+
+**The bar at the left** has the views, in three groups: where you work
+(Terminals, Code), the repository (Changes, History), and what's yours
+(Notes, Invest). Changes counts the changed files, and an amber dot on
+Terminals means one is waiting for you.
+**Open**, at the bottom, opens a folder or file. Hover anything for its
+shortcut. For a narrower bar without the names, set `view_names = false`
+under `[appearance]` in the settings.
+
+**The tabs** are above the panes, after the file tree's button (in the Code
+view). When they don't fit, scroll them with the mouse wheel, or click
+**▾** for a list to pick from. **+** opens a terminal, or in the Code view
+a file of the project.
+
+**The status bar** at the bottom says what matters now (typing goes to
+several terminals; an agent is waiting; the keys of the Changes view) or
+how to get all commands. The network and the system monitor are at its
+right end.
+
+**The focused pane** is the lighter one with a thin coloured ring. While
+you broadcast, every terminal that gets what you type has a red ring and
+says "Receiving".
+
+**When an agent waits for you:** a terminal that rings the bell while
+you're looking elsewhere says "Waiting for you", with an amber dot on its
+tab and on Terminals. `SPC a n` (Ctrl+Space `a` `n` from anywhere), or a
+click on the status bar, goes to it; looking at it clears the mark. If
+next-term isn't the window in front, you also get a desktop notification
+(`notify = false` under `[terminal]` turns that off). It works with any
+program that rings the terminal bell; some agents only do so after a
+setting of theirs is changed.
+
+**An empty Code view** offers what to start with: a terminal, a file, a
+folder, or the last conversation of each agent that's installed.
+
+![Code: a change shown in the text itself](screenshots/code.png)
+
 **Click a git mark** (the coloured bar left of the line numbers) to see
-the change, as in VS Code: what the lines were (red) and are now
-(green), with **Revert** (puts the committed lines back; undo with `u`
-/ Ctrl+Z), **Stage** (saves, then stages just this change), **Commit…**
-(opens Changes), ↑ / ↓ for the previous / next change, and × or Escape
-to close.
-
-**TODO view** (F12, Alt+4 / Cmd+4, `SPC t t`, or "TODO" in the bar; the
-bar shows how many are overdue, in red). Two tabs, Tab switches:
-
-- **Tasks**: your tasks, one list for every project, kept in
-  `~/.config/next-term/TODO.md` (created on the first task), by due date: Overdue, Today, This week, Later, No
-  date, Done. `a` adds a task: write `due:fri`, `due:tomorrow`,
-  `due:+3d`, `due:2w` or `due:2026-12-20` in it for a date, `#tags` for
-  tags. Each task records the day it was added (`created:`) and shows it:
-  "added 2026-12-16 · 3 days ago". `x` (or Space, or a click on its box) marks it done (with the
-  date), `e` edits it, `d` deletes it (asks first), Enter opens
-  `TODO.md` at that line. It's plain Markdown, so editing it by hand
-  works too:
-
-  ```text
-  - [ ] flash the new image #yocto  due:2026-12-19  created:2026-12-16
-  - [x] answer the review  created:2026-12-10  done:2026-12-16
-  ```
-
-- **In the code** (of the current project): every `TODO`, `FIXME`, `HACK`, `XXX` and `BUG` comment,
-  with who wrote it and how long ago (git blame), oldest first; a date
-  in the comment (`TODO(2026-12-20): …` or `… due:fri`) makes it due like
-  a task. `m` shows only yours, Enter opens the line.
-
-In both, `/` filters, `h` hides done tasks, `r` re-reads, `q` or Escape
-leaves.
-
-Typing a task, an edit or a filter works like a normal text field: ←/→,
-Home/End, Ctrl+←/→ by word, Delete, Ctrl+Backspace, Ctrl+A/E/U/W as in
-the shell, Ctrl+V to paste and Ctrl+C to copy (Cmd on macOS).
+the change in the text itself: the lines as they were at the last commit
+(red) open right above the ones that replaced them (green), and the rest
+of the file moves down. In a line that was only edited, the words that
+differ are marked stronger. You can go on editing the new lines. Of a long
+deletion the first lines are shown, with the rest a click away. Beside it:
+**↑** / **↓** for the previous / next change, **Revert** (puts the
+committed lines back; undo with `u` / Ctrl+Z) and **Stage** (saves, then
+stages just this change). Click the mark again, or press Escape, to close.
 
 **Investments view** (optional, off by default: no view and no network
 requests until you turn it on). Turn the tab on or off with `SPC t I`,
@@ -162,14 +166,39 @@ you're on (a permalink) when it's pushed, else to the branch; the status
 line says so, and warns when the file has uncommitted changes (the
 website's lines may differ).
 
-**Give lines to an AI agent:** select part of a file and press Ctrl+Shift+L
-(or `SPC a a`, or **Give to the AI agent** in the right-click menu). Where
-the lines are (`src/main.rs:10-20`) and their text go into the prompt of the
-agent running in a terminal, and you're taken there to type your question:
-nothing is sent until you press Enter. With several agents running, you
-choose one from a list; with nothing selected, it's the cursor's line. Text
-over 50 kB isn't pasted, only where it is. The agents it looks for are
-those of `[[agents]]` in the settings (claude, copilot and pi by default).
+**An AI agent beside the code:** press Ctrl+Shift+J (or **Agent** at the end
+of the tabs, or `SPC a s`) for a panel at the right with your agent, so that
+you see the code and the conversation at once. With no agent running, it
+offers to start one, or to go on with the last conversation. Ctrl+Shift+J
+goes back and forth between the code and the agent, and so do Alt+arrows.
+The panel stays while you change file or tab. It has a tab for each agent,
+with an amber dot when one waits for you, and **+** starts another. The
+button beside **×** puts it under the code; drag its edge to resize it
+(double-click: the usual size). They're the same sessions as in Terminals:
+**×** or Ctrl+Shift+W only hides the panel, and the agent goes on there.
+
+![The agent beside the code, asked about the selected lines](screenshots/agent.png)
+
+**Ask about some lines:** select part of a file and press Ctrl+Shift+L (or
+`SPC a a`, or **Ask the AI agent…** in the right-click menu). Type your
+question in the box under the lines and press Enter (Shift+Enter: a new
+line; Esc: close). The place (`src/main.rs:10-20`), the text and your
+question go to the agent in the panel, and the answer appears there, while
+you stay in the file. With nothing selected, it's the cursor's line; with no
+question, the lines go in the agent's prompt and you go on typing there.
+If the agent is asking you something itself (a permission, for example),
+your question isn't sent, and stays in the box: answer the agent first. Text
+over 50 kB isn't pasted, only where it is. The agents it looks for are those
+of `[[agents]]` in the settings (claude, copilot and pi by default).
+
+**From the answer to the code:** Ctrl+click on a file's name in a terminal
+(`tabs.rs:91`, `src/main.rs:10:5`) opens it at that line.
+
+**Files changed by other programs** (an agent, `git checkout`, a formatter)
+are shown in their new version within a second or two; the cursor and the
+scroll stay with their lines, and undo brings the old text back. With
+unsaved changes your text is left alone, and a bar asks which version to
+keep. Saving doesn't overwrite the other version unless you save twice.
 
 **Search in the project** (`SPC /`, Ctrl+Shift+F) has **files to
 include** and **files to exclude** lines, as in VS Code: Tab moves
@@ -257,12 +286,13 @@ It runs your system's `grep`, so all of its options work.
 
 ## Split panes and the system monitor
 
-Drag the line between two split panes (terminals or editors) to give one
+Drag the gap between two split panes (terminals or editors) to give one
 more room; double-click it to share the space equally again. The sizes
-are saved with the session. Ctrl+Shift+arrows still resize from the
+are saved with the session. `pane_gap` under `[appearance]` sets how wide
+the gap is. Ctrl+Shift+arrows still resize from the
 keyboard.
 
-The right end of the bar always shows CPU and memory use; above 85% they
+The right end of the status bar always shows CPU and memory use; above 85% they
 turn red. Hover it for the memory in GB, the network traffic (↓ received,
 ↑ sent per second) and the main interface with its IPv4 address. Click it
 for the details: host and uptime, load, swap, the default gateway, DNS servers,
@@ -288,6 +318,8 @@ loopback), have no switch.
 
 ## Changes view (git, like git-cola)
 
+![Changes: one hunk staged, and the commit message](screenshots/changes.png)
+
 **F9** (Cmd+3 on macOS, `SPC g s`, Ctrl/Cmd+Shift+G in VS Code mode, or
 "Changes" in the bar, which also shows how many files changed) opens the
 Changes view; F9 or `q` goes back.
@@ -299,12 +331,14 @@ Changes view; F9 or `q` goes back.
   repository (hover: its full path); click it, or press `R`, to switch to
   another one you have open (other terminals' and files' repositories,
   recent projects). History picks its repository the same way.
-- Left: the **Unstaged** files (including new ones) and the **Staged**
-  ones. Right: the diff of the selected file. The header shows the branch
-  and how many commits are to push (↑) and to pull (↓). Drag the edge
-  between the lists and the diff, or the top edge of the commit area, to
-  resize them (double-click an edge for the default size); the line
-  between Unstaged and Staged drags too.
+- Left: the files **Not staged** (including new ones), and under them the
+  **Next commit**: the staged files, the message and the Commit button.
+  Right: the diff of the selected file, each hunk with its own **Stage**
+  and **Discard** buttons. The Push and Pull buttons count the commits to
+  push and to pull (as of the last fetch). Drag the gaps between the lists
+  and the diff, or the grip over the commit message, to resize them
+  (double-click for the default size).
+- `?` shows every key of the view.
 - **Files:** `j` / `k` (or arrows) select a file; `s` or Enter stages it
   (in the staged list: unstages it); double-click does the same. `S`
   stages everything, `U` unstages everything.
@@ -314,28 +348,30 @@ Changes view; F9 or `q` goes back.
   select them first: `v` then `j` / `k`, or Shift+arrows, `J` / `K`,
   Shift+click, or drag with the mouse; then `s`. In a staged file's diff,
   `s` unstages instead. Tab, `h` or Escape go back to the lists.
+- Lines wider than the diff: the bar under it, a sideways swipe, Shift +
+  the wheel, or `l` / `h` (→ / ←) scroll sideways; at the left edge `h`
+  goes back to the lists.
 - **Throwing changes away** (always asks first; `y` or Enter = yes):
   - `d` in the diff discards the selected lines (or the hunk) from the
     working tree;
-  - `d` on a file in the Unstaged list discards its unstaged changes, and
+  - `d` on a file that's not staged discards its unstaged changes, and
     keeps the staged ones (a new, untracked file is deleted);
-  - `d` on a file in the Staged list resets it to the last commit, losing
+  - `d` on a staged file resets it to the last commit, losing
     both staged and unstaged changes.
 
-  The buttons above the diff do the same.
+  The buttons on each hunk and above the diff do the same.
 - **Remote:** `f` fetch, `F` pull, `P` push (magit's keys), or the Fetch,
   Pull and Push buttons. A branch with no upstream is pushed to `origin`
   and tracks it. There's no terminal to type a password into, so use an
   SSH agent (`ssh-add`) or a git credential helper.
 - **Force push:** after an amend or a rebase a push is rejected; the view
-  then offers to force push (`y` / Enter), or use the **Force push…**
-  button. It uses `--force-with-lease`: refused if someone else pushed
+  then offers to force push (`y` / Enter), or use **Force push…**
+  in the `⋯` menu. It uses `--force-with-lease`: refused if someone else pushed
   to the branch since your last fetch, so their commits aren't lost.
 - **Commit:** `c` (or a click) goes to the commit message, and Ctrl+Enter
   (Cmd+Enter) commits. `a` or the Amend box amends the last commit (its
-  message is loaded to edit). The message area can be made **Smaller** (to one
-  line; again to restore) or **Bigger** with its buttons, or resized by
-  dragging the grip on its top edge.
+  message is loaded to edit). Commit is available once something is
+  staged, or when amending.
 - **Edit a changed file:** `o` or `e`, the **Open in Code** button over
   the diff, or a double-click on a diff line opens the file in the Code
   view, with the cursor on that change (on the first change if you
@@ -363,11 +399,19 @@ Changes view does); F10, `q` or Escape go back.
 - Keys: `j` / `k`, PgUp / PgDn, `g` / `G` move through the commits; Tab
   (or Enter) goes to the files, then the diff, where `j` / `k`, `d` /
   `u` scroll and `J` / `K` change file; `h` or Escape come back.
+- Lines wider than the panel: the bar under the text, a sideways swipe,
+  Shift + the wheel, or `l` / `h` (→ / ←) in the diff scroll sideways. The
+  line numbers stay in place; at the left edge `h` goes back to the files.
 - `/` finds text in the messages, authors, ids and branch names; `S`
   finds the commits that add or remove some text (`git log -S`, gitk's
   "containing"). `n` / `N` go to the next / previous match.
 - `y` copies the commit id; `o` (or a double-click on a file) opens the
   file in the editor; `r` refreshes.
+- **Fetch all** (the button, or `U`) fetches every remote, with their tags,
+  and drops the remote branches that are gone. It says what came ("3 new
+  commits: origin/main, origin/fix (new)"); the new commits are in the list
+  with **All branches** on. Your own branches and files don't change. A
+  remote that can't be reached is named, and the others are still fetched.
 - **Filter (`f`):** type what to keep, like `author:alberto since:2w
   fix crash`. Plain words (or `message:` / `m:`) are looked for in the
   message, all of them, in any case; `author:` / `a:` and `committer:` /
@@ -376,11 +420,12 @@ Changes view does); F10, `q` or Escape go back.
   `changes:` / `s:` keeps commits adding or removing that text; `path:`
   limits to a file or folder; `merges:no` / `merges:only`. `pr` keeps
   only merged pull requests and `pr:1234` that one, as Azure DevOps and
-  GitHub name them in the message (open ones aren't in the history; to
-  look for the word itself: `m:pr`). Quotes keep
+  GitHub name them in the message (for open ones, see below; to look for
+  the word itself: `m:pr`). Quotes keep
   spaces (`a:"Ann Lee"`). The header shows the filter; click it or press
   `F` to remove it. Right-click a commit → "Only commits by …"; on
-  a merged pull request also "Open PR … in the browser". While
+  a merged pull request also "Review PR … here" and "Open PR … in the
+  browser". While
   filtering, commits are listed without the graph.
 - **Select and copy:** drag over the details, message or diff to select
   text (double-click: a word, triple-click: a line, Shift+click extends);
@@ -399,6 +444,43 @@ Changes view does); F10, `q` or Escape go back.
   right-click menu) shows only the commits that changed the focused
   file (under its current name). Click the `file: …` button (or `F`) to see the
   whole history again.
+
+### Reviewing a pull request
+
+Press `p` (or **Review PR…**) and type its number, like `12`, or paste its
+web page. It's fetched from the remote and shown here, open or merged: no
+branch is made, and your files and branches don't change.
+
+![History: pull request 24, and the agent's review beside it](screenshots/history.png)
+
+- The list has only its commits. The bar above them, **PR 12 · All changes**,
+  shows everything it changes as one diff, with all its files at the right;
+  a commit shows only what that one changes. `k` on the first commit goes
+  back up to the bar.
+- `r` (or **Refresh**) fetches it again, for commits pushed since. **Web
+  page** opens it in the browser. **Close PR** (or `F`) goes back to the
+  whole history.
+- It's compared with the branch it goes to. If git can't tell which one,
+  the remote's main branch is used: the bar says which ("into
+  origin/main"). To choose it, write it after the number: `12 develop`.
+- This works with GitHub, GitLab (merge requests), Azure DevOps, Gitea /
+  Forgejo and Bitbucket Server, with the access that `git fetch` has.
+  Bitbucket Cloud doesn't offer pull requests to git: there, only merged
+  ones are found, in the history. Comments and approvals stay on the
+  website.
+
+**With an AI agent beside it:** **Agent** (or Ctrl+Shift+J) shows the same
+panel as in the Code view, next to the history.
+
+- **Review with the agent** opens a box with a question ready: change it, or
+  press Enter to send it. The agent is told which commits to read; it uses
+  git for that, in its own terminal.
+- Ctrl+Shift+L (or **Ask the AI agent…** in the right-click menu) asks about
+  the lines you selected in the diff, or else about the commit or pull
+  request shown. This works for any commit, not only in a pull request.
+- Ctrl+click on a place in its answer (`src/main.rs:12`) shows that line in
+  the diff here, selected: Ctrl+Shift+L then asks about it. A file that isn't
+  among the changed ones opens in the Code view.
 
 ## Sessions
 
@@ -489,7 +571,10 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC p I` | Re-read the project's folders |
 | `SPC /` / `SPC s p` | Search text in the project (regex, smart case; Tab: files to include / exclude) — also Cmd+Shift+F |
 | `SPC s s` | Search lines in the current file |
-| `SPC a a` | Give the selected lines to the AI agent (also Ctrl+Shift+L) |
+| `SPC a a` | Ask the AI agent about the selected lines, or what History shows (also Ctrl+Shift+L) |
+| `SPC a s` | Show or hide the AI agent beside the code or the history |
+| `SPC a j` | From the code to the AI agent, and back (also Ctrl+Shift+J) |
+| `SPC a n` | Go to the terminal waiting for you |
 | `SPC b b` | Jump to an open file |
 | `SPC TAB` | Back to the previous file; again to come back (reopens it if it was closed) |
 | `SPC b d` | Close the file |
@@ -497,7 +582,7 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC f y` | Copy the file's full path (also Alt+Shift+C) |
 | `SPC f Y` | Copy the file's path from the project folder (also Ctrl+Alt+Shift+C) |
 | `SPC f e d` | Open the settings file |
-| `SPC f t` | Show/hide the file tree (also its button in the bar) |
+| `SPC f t` | Show/hide the file tree (also its button left of the tabs) |
 | `SPC t v` | Switch the editor between Vim and VS Code keys |
 | `SPC l x` / `o` / `r` / `a` | Close the tab / the others / those to its right / all |
 | `SPC g c` | Changed files in the sidebar (also Ctrl+Shift+G) |
@@ -523,7 +608,7 @@ Terminator's defaults, on macOS and Linux alike.
 |---|---|
 | Switch Terminals / Code view | Ctrl+Shift+Space, Ctrl+` (not Terminator keys) |
 | Go to Terminals / Code / Changes | Alt+1 / Alt+2 / Alt+3 (Cmd+1/2/3 on macOS) |
-| Open a folder or file | Ctrl+Alt+O (also Cmd+O on macOS, Ctrl+O in VS Code mode), or the folder button at the left of the bar |
+| Open a folder or file | Ctrl+Alt+O (also Cmd+O on macOS, Ctrl+O in VS Code mode), or **Open** at the bottom left |
 | Close the finder or a menu | Escape, wherever the focus is |
 | Split top/bottom | Ctrl+Shift+O |
 | Split left/right | Ctrl+Shift+E |
@@ -542,7 +627,7 @@ Terminator's defaults, on macOS and Linux alike.
 | Quit | Ctrl+Shift+Q (also Cmd+Q on macOS) |
 
 **File tree** (Ctrl+Shift+B, Cmd+B on macOS, Ctrl+B in VS Code mode, or its
-button in the bar at the top: show it, again: hide it):
+button left of the tabs: show it, again: hide it):
 `j`/`k` or arrows move, `l`/`h` expand/collapse, Enter opens, Escape returns
 to the panes. As in VS Code, the tree follows the file you're on: opening a
 file, switching tabs or panes selects it there, expanding its folders and
@@ -617,7 +702,7 @@ change too. To stage and commit, use the Changes view (F9).
 **Project header:** the top of the Code view's file tree shows the
 project's name and git branch (`next-term ⎇ main ▾`; hover for the full
 folder). Click it for your recent projects, the current one ticked: type
-to filter, Enter switches (the tree, TODO, project search and Ctrl+P
+to filter, Enter switches (the tree, project search and Ctrl+P
 follow; open files stay open). "Open folder…" at the bottom opens any
 other folder as the project.
 
@@ -628,62 +713,72 @@ also `c` / `C`). Also `SPC f y` / `SPC f Y`, the editor's right-click
 menu and the command palette. For just the file's name, right-click it in
 the file tree, or its tab, and choose **Copy file name**.
 
-**Notes (a Zim notebook):** **Notes** in the bar (`SPC n n`) shows your
-notebook: its pages as a tree on the left, the open page on the right.
-Pages are plain text in [Zim](https://zim-wiki.org)'s own format, one file
-each in a notebook folder, so Zim and next-term share the same pages. Page
-`Projects:Next Term` is `Projects/Next_Term.txt`. Changes are saved by
-themselves as you type, as in Zim.
+![Notes: folders at the left, and a page with a to-do list](screenshots/notes.png)
 
-- **Notebooks:** the notebook's name at the top of the tree lists your
-  notebooks (the ones you chose before and Zim's), with **New notebook…**
-  (a folder made where you choose, which Zim can open too), **Open a
-  folder as a notebook…** and **Remove … from this list** (its files
-  stay). The one you choose is shown next time, in every project. At
-  first it's the notebook Zim opens (its default), else
-  `~/Notebooks/Notes`, or the `notebook` setting. With none there yet (no
-  Zim), Notes offers to make it, make one elsewhere, or open a folder.
-- **Tabs:** pages you open get a tab above the page, like Zim's bar of
-  recent pages: click one to go back to it, × or a middle-click closes it,
-  Ctrl+PageDown / Ctrl+PageUp go to the next / previous. Each notebook
-  keeps its tabs and its open page.
-- **Ctrl+P** (or `SPC p f`) in Notes goes to a page by name (fuzzy: `wplan`
-  finds `Work:Plan`); type a new name to make that page.
-- In the tree: sub-pages fold like Zim's (▸ / ▾, or `l` / `h`), and the
-  open page's parents are unfolded. Drag its right edge to make it wider
-  (double-click the edge: back to the default width; it's remembered).
-  Right-click a page: open, **New page here**, **New sub-page**,
-  **Duplicate** (a copy of the page beside it, `Page copy`), rename,
-  delete, copy its name or its `[[link]]`, open it in Zim; right-click
-  below the pages: new page. Keys: `N` new sub-page, `D` duplicate,
-  `n` (or **+ Page**) makes a page (`Parent:Child` makes a
-  sub-page), `r` renames one (its sub-pages move with it), `d` deletes one
-  (to the trash, after asking), Enter or a click opens one, Tab goes to the
-  page.
-- `/` (or the box at the top, or `SPC /` / Ctrl+Shift+F anywhere in the
-  notebook) searches every page, names and text; Enter or a click opens
-  the page at that line. Escape clears the search. `SPC s s` searches the
-  open page's lines (Vim's `/` and Ctrl+F work in it too).
-- **Ctrl+D** in a page puts the date and time (`2026-12-18 15:50`) at the
-  cursor, as in Zim; `SPC i d` does it in any file.
-- **Add to notes:** select text in a terminal or a file, right-click,
-  **Add to notes** (`SPC n a`), then pick the page (the open one is
-  first), or type a new name to make one. It goes at the end of the page,
-  under a heading with the time and where it came from (`path:lines`, or
-  the terminal and its folder), as Zim verbatim text. In a file with
-  nothing selected, the cursor's line is added.
-- Right-click in a page: **Export page…** (`SPC n e`) saves it as plain
-  text where you choose, and **Open in Zim** if Zim is installed.
+**Notes** (Alt+4 / Cmd+4, F12, `SPC n n`, or "Notes" in the bar) has one box
+to find or write a note, your notes, and the one that's open.
 
-Pages are shown as Zim shows them: big headings, bullets and checkboxes,
-**bold**, //italic//, __marked__ and ~~struck~~ text, verbatim blocks, and
-pictures in place. `[[links]]` open the page (found as Zim finds it: beside
-this page, then beside its parents; `+Sub` under it, `:Top` from the top),
-web addresses open in the browser, a click on a picture opens it full size.
-**Ctrl+E** (or **View / Edit** above the page) switches to the page's
-source, highlighted, in the editor, and back; `e` or a double-click on a
-line edits it there. While viewing, `j` / `k` scroll, Space a page, `g` /
-`G` top / bottom, Escape goes to the tree.
+- **Write:** Ctrl+N starts a note. Its first line is its title, and its
+  name; it's saved by itself as you type. Change the title and the note is
+  renamed, with the links to it in other notes.
+- **Find:** Ctrl+P (or Ctrl+F, `SPC /`) goes to the box. Type any words:
+  notes with all of them in their name or text are listed, with the words
+  marked. ↑ / ↓ show each one, Enter goes into it, Escape goes back to the
+  note you had open. If there's none, Enter writes a note with that title
+  (Shift+Enter does so in any case; `Folder:Title` puts it under another
+  note).
+- **Recent or Folders** (Ctrl+E, or the switch under the box; the one you
+  used last is shown next time). *Recent* has your pinned notes first, then
+  the last changed, each with the folder it's in. *Folders* is the notebook
+  as it is on disk, with the open note in its place. An arrow unfolds a
+  folder (← / → in the box do too); a folder that's also a note opens with
+  a click on its name. Ctrl+N makes the new note in the folder you're in.
+- **Move** a note, or a whole folder, by dragging it: onto a folder, or
+  onto a note to put it beside that one (the empty space at the bottom is
+  the top of the notebook). Links to it, and its own, still work.
+- **Above the note** is where it is: click a folder there for what's in it.
+- Ctrl+PageDown / Ctrl+PageUp go to the next / previous note. The list's
+  right edge can be dragged (double-click it for the default width).
+- A long list and a long note each have a scrollbar at their right: drag
+  it, or click the track to jump.
+- **⋯** above the note, or a right-click in the list: pin, rename or move,
+  duplicate, copy its `[[link]]`, export it as plain text (`SPC n e`), open
+  its file in Code or in Zim, delete (to the trash, after asking).
+- The page is as wide as the window; **⋯** → *Narrow page* makes every note
+  a column in the middle, *Full width* goes back. It's remembered. Text
+  wraps; long lines in a block of code don't, and the block has a scrollbar
+  under it (a sideways swipe or Shift + the wheel work too).
+
+The note is always ready to type in, and shows how it reads; the markup
+appears only around the cursor. At the start of a line, `[]` and a space
+makes a checkbox, `-` a bullet, `1.` a numbered item, `#` / `##` / `###` a
+heading, and `'''` a block of code. Enter goes on with the list, Enter
+again ends it; Tab / Shift+Tab move an item in or out, Alt+↑ / Alt+↓ up or
+down with what's under it. Ctrl+B and Ctrl+I make bold and italic, Ctrl+D
+puts the date and time, Ctrl+Z / Ctrl+Y undo and redo. A pasted picture is
+saved with the note and shown in it (double-click opens it). A click on a
+link follows it: to another note, a web page, or a line of a file in Code.
+
+**To-do lists** are notes with checkboxes: a click or Ctrl+Enter ticks one.
+In the note called "To do", and in any with a heading "Done", what's ticked
+moves under that heading, which stays folded until you click it. The tasks
+of the TODO view there was are copied to "To do" the first time you open
+Notes; `~/.config/next-term/TODO.md` stays as it was.
+
+**A quick note**, from anywhere: Ctrl+Alt+N (Cmd+Alt+N on macOS, `SPC n q`)
+opens a small box over what you're doing. Enter adds the text to "To do";
+Tab chooses the last note, or another. In a file, it can add a link to the
+line you're on. **Add to notes** (right-click in a terminal or a file, `SPC
+n a`) adds the selected text to a note you pick, with the time and where
+it's from.
+
+Notes are plain text in [Zim](https://zim-wiki.org)'s own format, one file
+each in a notebook folder: Zim and next-term can share them, and a note
+changed in Zim is read again. (Changed in both at once, both versions are
+kept.) The notebook's name at the top lists your notebooks, with **New
+notebook…** and **Open a folder as a notebook…**; the one you choose is
+shown next time, in every project. At first it's the one Zim opens, else
+`~/Notebooks/Notes`, or the `notebook` setting.
 
 **Pictures:** paste one (a screenshot, Ctrl+V) and it's saved in the page's
 folder as `pasted_image.png` (then `pasted_image001.png`, …) and
@@ -737,16 +832,30 @@ the file tree's new / rename / duplicate / copy / cut / paste / delete each
 show a short message in the window's bottom-right corner: green ✓ when
 done, red ✗ with the reason when not (errors stay longer).
 
-Highlighted languages: Rust, C, C++, Python, Go, JavaScript, TypeScript/TSX,
-Bash, JSON, TOML, YAML, Markdown, HTML, CSS, Make, CMake, diff/patch, and
-BitBake (`.bb`, `.bbappend`, `.bbclass`, `.inc`, and `.conf` under `conf/`),
-and device trees (`.dts`, `.dtsi`, `.dtso`, Zephyr `.overlay`: nodes,
-labels, properties, `&references`, values and the `#include` / `#define`
-preprocessor lines).
+**Highlighted languages:** some 200, among them
+
+- Rust, C, C++, Python, Go, JavaScript, TypeScript/TSX, Java, C#, PHP, Ruby,
+  Swift, Kotlin, Scala, Dart, Objective-C, Zig, Haskell, OCaml, F#, Erlang,
+  Elixir, Clojure, Lisp, Julia, R, MATLAB, Fortran, Pascal, D, Nim, SQL;
+- scripts: Bash (and sh, zsh, ksh), Fish, PowerShell, batch files, Perl, Lua,
+  Tcl, AWK, Vim, Groovy;
+- HTML, CSS, SCSS, Less, Vue, Svelte, XML, JSON, YAML, TOML, INI, Markdown
+  (and the code in its blocks), LaTeX, GraphQL, Protocol Buffers;
+- Make, CMake, Ninja, Dockerfile, Terraform, Nix, nginx, systemd units, git's
+  files, diff/patch;
+- for embedded work: BitBake (`.bb`, `.bbappend`, `.bbclass`, `.inc`, and
+  `.conf` under `conf/`), device trees (`.dts`, `.dtsi`, `.dtso`, Zephyr
+  `.overlay`), Kconfig and defconfigs, assembly (`.s`, `.S`), linker scripts,
+  Verilog, SystemVerilog and VHDL.
+
+A file's language is told from its name, else from its first lines: what runs
+a script (`#!/bin/bash`, `#!/usr/bin/env python3`), or a line for Vim or Emacs
+(`# vim: ft=sh`). The line at the bottom of the editor names it.
 
 Files up to 200 MiB open in the editor. Logs are highlighted at any of
 those sizes (a 200 MiB one takes a couple of seconds, in the background);
-other files up to 4 MiB, beyond which they're shown plain.
+other files up to 4 MiB (1 MiB for the languages without a full grammar here),
+beyond which they're shown plain.
 
 Logs too: `journalctl` output, syslog, `dmesg`, serial console captures,
 BitBake task logs (`log.do_compile`, …) and any `.log` file (also rotated
@@ -775,6 +884,11 @@ shell = "/bin/zsh"        # default: $SHELL
 scrollback_lines = 10000
 option_as_meta = false    # true: Option/Alt sends ESC+key
 highlight_logs = true     # colour log lines (journalctl, dmesg) in the output
+notify = true             # desktop notification when a terminal waits for you
+
+[appearance]
+view_names = true         # false: only icons in the bar at the left
+pane_gap = 8.0            # space between panes
 
 [editor]
 render_whitespace = true  # show spaces as · and tabs as →

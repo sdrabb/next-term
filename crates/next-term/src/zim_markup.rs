@@ -1,25 +1,17 @@
-//! Zim's wiki markup, parsed for showing a page as Zim does (see the
-//! rendered view in `notes_view.rs`).
+//! Zim's wiki markup, line by line, for the page editor (`notes_view/`).
 //!
-//! A page is lines; each becomes a [`Block`]: headings (`====== Title
-//! ======` down to `== Small ==`), bullets (`*`, `1.`, `a.`), checkboxes
-//! (`[ ]`, `[*]` done, `[x]` dropped, `[>]` moved, `[<]` scheduled), verbatim
-//! blocks between `'''` lines, pictures (`{{./a.png}}` alone on a line),
-//! horizontal lines (`-----`), and text. Inside a line ([`Inline`]):
-//! **bold**, //italic//, __marked__, ~~struck~~, ''verbatim'', [[links]]
+//! A page is lines, each of one [`Kind`]: headings (`====== Title ======`
+//! down to `== Small ==`), bullets (`*`, `1.`, `a.`), checkboxes (`[ ]`,
+//! `[*]` done, `[x]` dropped, `[>]` moved, `[<]` scheduled), verbatim blocks
+//! between `'''` lines, pictures (`{{./a.png}}` alone on a line),
+//! horizontal lines (`-----`), and text. Inside a line ([`show`]): **bold**,
+//! //italic//, __marked__, ~~struck~~, ''verbatim'', [[links]]
 //! (`[[Page|label]]`), web addresses, @tags, ^{sup} and _{sub}.
 
 use std::ops::Range;
 use std::sync::OnceLock;
 
 use regex::Regex;
-
-/// A line's text without the markup, and the styled parts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Inline {
-    pub text: String,
-    pub spans: Vec<(Range<usize>, Style)>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Style {
@@ -36,7 +28,7 @@ pub enum Style {
     Sub,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
     Open,
     Done,
@@ -53,41 +45,39 @@ pub enum Marker {
     Box(Check),
 }
 
-/// One thing shown; `line` is where it starts in the file (0-based).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Block {
+/// What a line is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Text,
     /// Level 1 (the title) to 5.
-    Heading { line: usize, level: u8, text: Inline },
-    /// "Created Friday 18 December 2026", under the title.
-    Created { line: usize, text: String },
-    Text { line: usize, indent: usize, text: Inline },
-    Item { line: usize, indent: usize, marker: Marker, text: Inline },
-    Verbatim { line: usize, text: String },
-    /// A picture: its link (`./a.png`) and the width asked for, if any.
-    Image { line: usize, link: String, width: Option<f32> },
-    Rule { line: usize },
-    Blank { line: usize },
+    Heading(u8),
+    Item(Marker),
+    /// A `'''` line, around a verbatim block.
+    Fence,
+    /// A line of a verbatim block.
+    Code,
+    /// Pictures alone on their line.
+    Images,
+    Rule,
 }
 
-impl Block {
-    pub fn line(&self) -> usize {
-        match self {
-            Block::Heading { line, .. }
-            | Block::Created { line, .. }
-            | Block::Text { line, .. }
-            | Block::Item { line, .. }
-            | Block::Verbatim { line, .. }
-            | Block::Image { line, .. }
-            | Block::Rule { line }
-            | Block::Blank { line } => *line,
-        }
+/// A line's kind, and which part of it is its text (the rest is markup or
+/// indentation), in bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub kind: Kind,
+    pub indent: usize,
+    pub text: Range<usize>,
+}
+
+impl Line {
+    pub fn is_box(&self) -> bool {
+        matches!(self.kind, Kind::Item(Marker::Box(_)))
     }
 }
 
 struct Patterns {
-    heading: Regex,
     item: Regex,
-    image: Regex,
     inline: Regex,
 }
 
@@ -96,9 +86,7 @@ fn patterns() -> &'static Patterns {
     PATTERNS.get_or_init(|| {
         let regex = |pattern: &str| Regex::new(pattern).expect("valid zim pattern");
         Patterns {
-            heading: regex(r"^(={2,6})\s+(.*?)\s+={2,6}\s*$"),
-            item: regex(r"^([\t ]*)(\*|\d+\.|[a-zA-Z]\.|\[[ *x<>]\])\s+(.*)$"),
-            image: regex(r"^\{\{([^}]+)\}\}$"),
+            item: regex(r"^([\t ]*)(\*|\d+\.|[a-zA-Z]\.|\[[ *x<>]\])[\t ]"),
             inline: regex(
                 r#"\*\*(?P<bold>.+?)\*\*|''(?P<code>.+?)''|(?P<url>\b(?:https?|ftp|file)://[^\s"'<>\]]+)|//(?P<italic>.+?)//|__(?P<mark>.+?)__|~~(?P<strike>.+?)~~|\[\[(?P<link>.+?)\]\]|\^\{(?P<sup>[^}]*)\}|_\{(?P<sub>[^}]*)\}|(?P<tag>(?:^|\s)@\w+)"#,
             ),
@@ -106,131 +94,232 @@ fn patterns() -> &'static Patterns {
     })
 }
 
-/// The blocks of a page's `text` (Zim's header left out).
-pub fn parse(text: &str) -> Vec<Block> {
-    let patterns = patterns();
-    let mut blocks = Vec::new();
-    let mut lines = text.lines().enumerate().skip(crate::notebook::body_start(text)).peekable();
-    let mut after_title = false;
-    while let Some((line, content)) = lines.next() {
-        // A verbatim block, up to its closing `'''`.
-        if content.trim() == "'''" {
-            let mut body = Vec::new();
-            for (_, inner) in lines.by_ref() {
-                if inner.trim() == "'''" {
-                    break;
-                }
-                body.push(inner);
-            }
-            blocks.push(Block::Verbatim { line, text: body.join("\n") });
-            after_title = false;
-            continue;
-        }
-        if after_title && content.starts_with("Created ") {
-            blocks.push(Block::Created { line, text: content.to_string() });
-            after_title = false;
-            continue;
-        }
-        after_title = false;
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
-            blocks.push(Block::Blank { line });
-            continue;
-        }
-        if let Some(captures) = patterns.heading.captures(content) {
-            let level = 7 - captures[1].len() as u8;
-            after_title = level == 1;
-            blocks.push(Block::Heading { line, level, text: inline(&captures[2]) });
-            continue;
-        }
-        if trimmed.len() >= 4 && trimmed.chars().all(|c| c == '-') {
-            blocks.push(Block::Rule { line });
-            continue;
-        }
-        // Pictures alone on their line (one or several).
-        let pictures: Vec<(String, Option<f32>)> = trimmed
-            .split("}}")
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(|part| format!("{part}}}}}"))
-            .map_while(|part| patterns.image.captures(&part).map(|captures| image_link(&captures[1])))
-            .collect();
-        if !pictures.is_empty() && pictures.len() == trimmed.matches("{{").count() && trimmed.starts_with("{{") {
-            for (link, width) in pictures {
-                blocks.push(Block::Image { line, link, width });
-            }
-            continue;
-        }
-        let indent_of = |space: &str| space.chars().map(|c| if c == '\t' { 1 } else { 0 }).sum::<usize>() + space.matches("  ").count() / 2;
-        if let Some(captures) = patterns.item.captures(content) {
-            let marker = match &captures[2] {
-                "*" => Marker::Bullet,
-                "[ ]" => Marker::Box(Check::Open),
-                "[*]" => Marker::Box(Check::Done),
-                "[x]" => Marker::Box(Check::Dropped),
-                "[>]" => Marker::Box(Check::Moved),
-                "[<]" => Marker::Box(Check::Scheduled),
-                number => Marker::Number(number.to_string()),
-            };
-            blocks.push(Block::Item { line, indent: indent_of(&captures[1]), marker, text: inline(&captures[3]) });
-            continue;
-        }
-        let space = &content[..content.len() - content.trim_start().len()];
-        blocks.push(Block::Text { line, indent: indent_of(space), text: inline(trimmed) });
+/// What `line` is; `verbatim`: it's in a verbatim block.
+pub fn parse_line(line: &str, verbatim: bool) -> Line {
+    let whole = |kind| Line { kind, indent: 0, text: 0..line.len() };
+    let trimmed = line.trim();
+    if trimmed == "'''" {
+        return whole(Kind::Fence);
     }
-    blocks
+    if verbatim {
+        return whole(Kind::Code);
+    }
+    if let Some((level, text)) = heading(line) {
+        return Line { kind: Kind::Heading(level), indent: 0, text };
+    }
+    if trimmed.len() >= 4 && trimmed.chars().all(|c| c == '-') {
+        return whole(Kind::Rule);
+    }
+    if !images(trimmed).is_empty() {
+        return whole(Kind::Images);
+    }
+    // A tab, or two spaces, is one step.
+    let indent_of = |space: &str| space.matches('\t').count() + space.matches(' ').count() / 2;
+    if let Some(captures) = patterns().item.captures(line) {
+        let marker = match &captures[2] {
+            "*" => Marker::Bullet,
+            "[ ]" => Marker::Box(Check::Open),
+            "[*]" => Marker::Box(Check::Done),
+            "[x]" => Marker::Box(Check::Dropped),
+            "[>]" => Marker::Box(Check::Moved),
+            "[<]" => Marker::Box(Check::Scheduled),
+            number => Marker::Number(number.to_string()),
+        };
+        return Line { kind: Kind::Item(marker), indent: indent_of(&captures[1]), text: captures[0].len()..line.len() };
+    }
+    let space = line.len() - line.trim_start_matches([' ', '\t']).len();
+    Line { kind: Kind::Text, indent: indent_of(&line[..space]), text: space..line.len() }
+}
+
+/// `=== Title ===`: its level, and where the title is.
+fn heading(line: &str) -> Option<(u8, Range<usize>)> {
+    let end = line.trim_end().len();
+    let before = line.len() - line.trim_start_matches('=').len();
+    let after = end - line[..end].trim_end_matches('=').len();
+    if !(2..=6).contains(&before) || after < 2 || before + after + 2 > end {
+        return None;
+    }
+    let middle = &line[before..end - after];
+    let spaced = middle.starts_with([' ', '\t']) && middle.ends_with([' ', '\t']);
+    spaced.then_some((7 - before as u8, before + 1..end - after - 1))
+}
+
+/// The pictures of a line that is only pictures: (link, width asked for).
+pub fn images(line: &str) -> Vec<(String, Option<f32>)> {
+    let mut found = Vec::new();
+    let mut rest = line.trim();
+    while !rest.is_empty() {
+        let Some((inside, after)) = rest.strip_prefix("{{").and_then(|rest| rest.split_once("}}")) else {
+            return Vec::new();
+        };
+        found.push(image_link(inside));
+        rest = after.trim_start();
+    }
+    found
 }
 
 /// `./a.png?width=300` → ("./a.png", Some(300)).
 fn image_link(raw: &str) -> (String, Option<f32>) {
     let (link, options) = raw.split_once('?').unwrap_or((raw, ""));
-    let width = options
-        .split('&')
-        .find_map(|option| option.strip_prefix("width="))
-        .and_then(|width| width.parse().ok());
+    let width = options.split('&').find_map(|option| option.strip_prefix("width=")).and_then(|width| width.parse().ok());
     (link.trim().to_string(), width)
 }
 
-/// A line's markup, parsed.
-pub fn inline(source: &str) -> Inline {
-    let mut text = String::new();
-    let mut spans = Vec::new();
-    let mut last = 0;
+/// A line's text as it's shown: without its markup, or with (faint, while
+/// it's being edited).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub text: String,
+    pub spans: Vec<(Range<usize>, Style)>,
+    /// The markup, if shown.
+    pub faint: Vec<Range<usize>>,
+    /// Which parts of the line are shown: (where in `text`, where in the
+    /// line, how long).
+    pieces: Vec<(usize, usize, usize)>,
+}
+
+impl Shown {
+    fn push(&mut self, line: &str, part: Range<usize>) -> Range<usize> {
+        let start = self.text.len();
+        self.text.push_str(&line[part.clone()]);
+        if !part.is_empty() {
+            self.pieces.push((start, part.start, part.len()));
+        }
+        start..self.text.len()
+    }
+
+    /// Where position `index` of the line is in the text shown.
+    pub fn from_line(&self, index: usize) -> usize {
+        for &(shown, line, length) in &self.pieces {
+            if index <= line + length {
+                return shown + index.saturating_sub(line);
+            }
+        }
+        self.text.len()
+    }
+
+    /// Where position `index` of the text shown is in the line (`end`: of
+    /// the line's text, for a line with nothing).
+    pub fn to_line(&self, index: usize, end: usize) -> usize {
+        for &(shown, line, length) in &self.pieces {
+            if index <= shown + length {
+                return line + index.saturating_sub(shown);
+            }
+        }
+        self.pieces.last().map_or(end, |&(_, line, length)| line + length)
+    }
+
+    /// The link at `index` of the text shown, unless the cursor is in it.
+    pub fn link_at(&self, index: usize, cursor: Option<usize>) -> Option<&str> {
+        let edited = |range: &Range<usize>| cursor.is_some_and(|cursor| (range.start..=range.end).contains(&cursor));
+        self.spans.iter().find_map(|(range, style)| match style {
+            Style::Link(target) | Style::Url(target) if range.contains(&index) && !edited(range) => Some(target.as_str()),
+            _ => None,
+        })
+    }
+}
+
+/// How part `text` of `line` is shown. The markup around the `cursor`, if
+/// it's in the line, is shown too.
+pub fn show(line: &str, text: Range<usize>, cursor: Option<usize>) -> Shown {
+    let mut shown = Shown::default();
+    let source = &line[text.clone()];
+    let mut last = text.start;
     for captures in patterns().inline.captures_iter(source) {
         let whole = captures.get(0).expect("the whole match");
-        text.push_str(&source[last..whole.start()]);
-        last = whole.end();
         let (name, inner) = ["bold", "code", "url", "italic", "mark", "strike", "link", "sup", "sub", "tag"]
             .into_iter()
-            .find_map(|name| captures.name(name).map(|inner| (name, inner.as_str())))
+            .find_map(|name| captures.name(name).map(|inner| (name, inner)))
             .expect("one group matched");
-        // A tag's match may start with the space before it.
-        let (shown, style) = match name {
-            "bold" => (inner.to_string(), Style::Bold),
-            "code" => (inner.to_string(), Style::Code),
-            "url" => (inner.to_string(), Style::Url(inner.to_string())),
-            "italic" => (inner.to_string(), Style::Italic),
-            "mark" => (inner.to_string(), Style::Mark),
-            "strike" => (inner.to_string(), Style::Strike),
+        let mut part = text.start + inner.start()..text.start + inner.end();
+        let whole = text.start + whole.start()..text.start + whole.end();
+        shown.push(line, last..whole.start);
+        last = whole.end;
+        let raw = inner.as_str();
+        let style = match name {
+            "bold" => Style::Bold,
+            "code" => Style::Code,
+            "url" => Style::Url(raw.to_string()),
+            "italic" => Style::Italic,
+            "mark" => Style::Mark,
+            "strike" => Style::Strike,
+            "sup" => Style::Sup,
+            "sub" => Style::Sub,
             "link" => {
-                let (target, label) = inner.split_once('|').unwrap_or((inner, inner));
-                let label = if label.trim().is_empty() { target } else { label };
-                (label.trim().to_string(), Style::Link(target.trim().to_string()))
+                // Its label, else the page's own name.
+                let (target, label) = raw.split_once('|').unwrap_or((raw, ""));
+                part.start += if label.trim().is_empty() {
+                    let page = !target.contains('/');
+                    target.rfind([':', '+']).filter(|_| page).map_or(0, |at| at + 1)
+                } else {
+                    target.len() + 1 + label.len() - label.trim_start().len()
+                };
+                part.end = part.start + line[part.clone()].trim_end().trim_end_matches('|').len();
+                Style::Link(target.trim().to_string())
             }
-            "sup" => (inner.to_string(), Style::Sup),
-            "sub" => (inner.to_string(), Style::Sub),
+            // A tag's match may start with the space before it.
             _ => {
-                let space = &inner[..inner.len() - inner.trim_start().len()];
-                text.push_str(space);
-                (inner.trim_start().to_string(), Style::Tag)
+                part.start += raw.len() - raw.trim_start().len();
+                shown.push(line, whole.start..part.start);
+                Style::Tag
             }
         };
-        let start = text.len();
-        text.push_str(&shown);
-        spans.push((start..text.len(), style));
+        let tag = style == Style::Tag;
+        let markup = cursor.is_some_and(|cursor| (whole.start..=whole.end).contains(&cursor));
+        if markup && !tag {
+            let before = shown.push(line, whole.start..part.start);
+            shown.faint.push(before);
+        }
+        let range = shown.push(line, part.clone());
+        shown.spans.push((range, style));
+        if markup && !tag {
+            let after = shown.push(line, part.end..whole.end);
+            shown.faint.push(after);
+        }
     }
-    text.push_str(&source[last..]);
-    Inline { text, spans }
+    shown.push(line, last..text.end);
+    shown.faint.retain(|range| !range.is_empty());
+    shown
+}
+
+/// A verbatim line: as it is.
+pub fn show_plain(line: &str) -> Shown {
+    let mut shown = Shown::default();
+    shown.push(line, 0..line.len());
+    shown
+}
+
+/// Where `word` (any case) is in `text`.
+pub fn find_word(text: &str, word: &str) -> Vec<Range<usize>> {
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let word: Vec<char> = word.chars().map(lower).collect();
+    let mut found: Vec<Range<usize>> = Vec::new();
+    if word.is_empty() {
+        return found;
+    }
+    for (start, _) in text.char_indices() {
+        if found.last().is_some_and(|last| start < last.end) {
+            continue;
+        }
+        let mut chars = text[start..].char_indices();
+        if word.iter().all(|expected| chars.next().is_some_and(|(_, c)| lower(c) == *expected)) {
+            let end = chars.next().map_or(text.len(), |(offset, _)| start + offset);
+            found.push(start..end);
+        }
+    }
+    found
+}
+
+/// `text` with the targets of its `[[links]]` changed: `change` gives the
+/// new one, or `None` to leave it.
+pub fn change_links(text: &str, change: impl Fn(&str) -> Option<String>) -> String {
+    static LINK: OnceLock<Regex> = OnceLock::new();
+    let link = LINK.get_or_init(|| Regex::new(r"\[\[([^\]|\n]+)(\|[^\]\n]*)?\]\]").expect("a valid pattern"));
+    link.replace_all(text, |captures: &regex::Captures| match change(&captures[1]) {
+        Some(target) => format!("[[{target}{}]]", captures.get(2).map_or("", |label| label.as_str())),
+        None => captures[0].to_string(),
+    })
+    .into_owned()
 }
 
 /// Where a link of page `page` goes.
@@ -282,11 +371,16 @@ pub fn resolve(page: &str, target: &str, pages: &[String]) -> LinkTarget {
 mod tests {
     use super::*;
 
+    fn whole(line: &str, cursor: Option<usize>) -> Shown {
+        show(line, 0..line.len(), cursor)
+    }
+
     #[test]
     fn inline_markup() {
-        let parsed = inline("a **b** //c// see [[Other:Page|there]] and https://x.org/a ''code'' @todo");
-        assert_eq!(parsed.text, "a b c see there and https://x.org/a code @todo");
-        let styled: Vec<(&str, Style)> = parsed.spans.iter().map(|(range, style)| (&parsed.text[range.clone()], style.clone())).collect();
+        let shown = whole("a **b** //c// see [[Other:Page|there]] and https://x.org/a ''code'' @todo", None);
+        assert_eq!(shown.text, "a b c see there and https://x.org/a code @todo");
+        let styled: Vec<(&str, Style)> =
+            shown.spans.iter().map(|(range, style)| (&shown.text[range.clone()], style.clone())).collect();
         assert_eq!(
             styled,
             [
@@ -298,24 +392,68 @@ mod tests {
                 ("@todo", Style::Tag),
             ]
         );
-        assert_eq!(inline("[[Page]]").spans, [(0..4, Style::Link("Page".into()))]);
+        assert_eq!(whole("[[Work:Page]]", None).text, "Page");
+        assert_eq!(whole("[[Page|]]", None).text, "Page");
+        assert_eq!(whole("[[./a/b.pdf]]", None).text, "./a/b.pdf");
     }
 
     #[test]
-    fn blocks() {
-        let page = "Content-Type: text/x-zim-wiki\nWiki-Format: zim 0.6\n\n====== Rust ======\nCreated Friday 18 December 2026\n\n==== Async ====\n* one\n\t[*] done\n1. first\n'''\nfn main() {}\n  x\n'''\n{{./pasted_image.png?width=300}}\n-----\nplain **text**\n";
-        let blocks = parse(page);
-        assert_eq!(blocks[0], Block::Heading { line: 3, level: 1, text: inline("Rust") });
-        assert_eq!(blocks[1], Block::Created { line: 4, text: "Created Friday 18 December 2026".into() });
-        assert_eq!(blocks[2], Block::Blank { line: 5 });
-        assert_eq!(blocks[3], Block::Heading { line: 6, level: 3, text: inline("Async") });
-        assert_eq!(blocks[4], Block::Item { line: 7, indent: 0, marker: Marker::Bullet, text: inline("one") });
-        assert_eq!(blocks[5], Block::Item { line: 8, indent: 1, marker: Marker::Box(Check::Done), text: inline("done") });
-        assert_eq!(blocks[6], Block::Item { line: 9, indent: 0, marker: Marker::Number("1.".into()), text: inline("first") });
-        assert_eq!(blocks[7], Block::Verbatim { line: 10, text: "fn main() {}\n  x".into() });
-        assert_eq!(blocks[8], Block::Image { line: 14, link: "./pasted_image.png".into(), width: Some(300.0) });
-        assert_eq!(blocks[9], Block::Rule { line: 15 });
-        assert_eq!(blocks[10], Block::Text { line: 16, indent: 0, text: inline("plain **text**") });
+    fn markup_shows_while_editing() {
+        // Only what the cursor is in, or at the edge of.
+        let line = "a **b** [[Page|c]]";
+        for cursor in [2, 7] {
+            let shown = whole(line, Some(cursor));
+            assert_eq!(shown.text, "a **b** c");
+            assert_eq!(shown.faint, [2..4, 5..7]);
+            assert_eq!(shown.spans[0], (4..5, Style::Bold));
+        }
+        assert_eq!(whole(line, Some(10)).text, "a b [[Page|c]]");
+        assert_eq!(whole(line, Some(0)).text, "a b c");
+    }
+
+    #[test]
+    fn positions_go_both_ways() {
+        let line = "a **bold** z";
+        let shown = whole(line, None);
+        assert_eq!(shown.text, "a bold z");
+        // Before "z", in "bold", and at the ends.
+        assert_eq!(shown.from_line(11), 7);
+        assert_eq!(shown.to_line(7, 0), 11);
+        assert_eq!(shown.to_line(4, 0), 6);
+        assert_eq!(shown.from_line(6), 4);
+        assert_eq!((shown.from_line(12), shown.to_line(8, 0)), (8, 12));
+        assert_eq!(Shown::default().to_line(0, 3), 3);
+    }
+
+    #[test]
+    fn kinds_of_lines() {
+        let line = |text: &str| {
+            let line = parse_line(text, false);
+            (line.kind.clone(), line.indent, text[line.text].to_string())
+        };
+        let item = Kind::Item;
+        assert_eq!(line("====== Rust ======"), (Kind::Heading(1), 0, "Rust".into()));
+        assert_eq!(line("== a == b =="), (Kind::Heading(5), 0, "a == b".into()));
+        assert_eq!(line("======  ======"), (Kind::Heading(1), 0, "".into()));
+        assert_eq!(line("==========").0, Kind::Text);
+        assert_eq!(line("* one"), (item(Marker::Bullet), 0, "one".into()));
+        assert_eq!(line("\t[*] done"), (item(Marker::Box(Check::Done)), 1, "done".into()));
+        assert_eq!(line("[ ] "), (item(Marker::Box(Check::Open)), 0, "".into()));
+        assert_eq!(line("12. x"), (item(Marker::Number("12.".into())), 0, "x".into()));
+        assert_eq!(line("\t\tdeep"), (Kind::Text, 2, "deep".into()));
+        assert_eq!(line("-----").0, Kind::Rule);
+        assert_eq!(line("{{./a.png?width=300}} {{b.png}}").0, Kind::Images);
+        assert_eq!(line("see {{./a.png}}").0, Kind::Text);
+        assert_eq!(images("{{./a.png?width=300}}"), [("./a.png".to_string(), Some(300.0))]);
+        assert_eq!(line("'''").0, Kind::Fence);
+        assert_eq!(parse_line("* x", true).kind, Kind::Code);
+    }
+
+    #[test]
+    fn words_are_found_in_any_case() {
+        assert_eq!(find_word("USB usb", "usb"), [0..3, 4..7]);
+        assert_eq!(find_word("Il caffè È qui", "è"), [7..9, 10..12]);
+        assert!(find_word("abc", "").is_empty());
     }
 
     #[test]

@@ -61,8 +61,8 @@ impl Workspace {
             self.changes
                 .update(cx, |changes, cx| changes.set_visible(false, cx));
         }
-        self.leave_todo(cx);
         self.leave_investments();
+        self.leave_notes(cx);
         let root = match file.as_ref().and_then(|file| file.parent()) {
             Some(folder) => nt_project::project_root_of(folder),
             None => self.working_repository(cx),
@@ -96,6 +96,10 @@ impl Workspace {
                 self.hide_changes(window, cx);
                 self.open_file(path.clone(), window, cx);
             }
+            HistoryEvent::Ask { about, root, question } => {
+                self.ask_from_history(about.clone(), root.clone(), question.clone(), window, cx);
+            }
+            HistoryEvent::WantsAgent { review } => self.ask_about_history(*review, window, cx),
             HistoryEvent::Close => self.hide_changes(window, cx),
         }
     }

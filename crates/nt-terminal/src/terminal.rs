@@ -366,6 +366,14 @@ impl Terminal {
         find(&line, index)
     }
 
+    /// The text line at `position` (with the rows it wraps onto), and the
+    /// byte of it that's there.
+    pub fn line_at(&self, position: CellPosition) -> Option<(String, usize)> {
+        let term = self.term.lock();
+        let (point, _) = grid_point(&term, position);
+        logical_line(&term, point)
+    }
+
     /// Removes the selection.
     pub fn clear_selection(&self) {
         self.term.lock().selection = None;

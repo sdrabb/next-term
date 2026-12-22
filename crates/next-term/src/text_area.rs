@@ -1,10 +1,12 @@
-//! A small multi-line text box (used for commit messages).
+//! A small multi-line text box (for commit messages, and questions to AI
+//! agents: there Enter submits, and Shift+Enter starts a new line).
 //!
 //! Plain text with one cursor: typing, Enter for a new line, Backspace /
 //! Delete, arrows, Home / End, and paste. Ctrl+Enter (Cmd+Enter on macOS)
 //! submits; Escape gives the focus back. The owner reads and sets the text
 //! and listens to [`TextAreaEvent`]s.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
@@ -87,6 +89,8 @@ pub struct TextArea {
     content: Content,
     /// Shown faintly while the text is empty.
     placeholder: SharedString,
+    /// Enter alone submits.
+    enter_submits: bool,
     focus_handle: FocusHandle,
 }
 
@@ -103,8 +107,14 @@ impl TextArea {
         Self {
             content: Content::default(),
             placeholder: placeholder.into(),
+            enter_submits: false,
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    /// A box where Enter submits, as in a chat.
+    pub fn for_question(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self { enter_submits: true, ..Self::new(placeholder, cx) }
     }
 
     pub fn text(&self) -> &str {
@@ -129,6 +139,7 @@ impl TextArea {
             "enter" if modifiers.control || modifiers.platform => {
                 cx.emit(TextAreaEvent::Submit);
             }
+            "enter" if self.enter_submits && !modifiers.shift => cx.emit(TextAreaEvent::Submit),
             "enter" => content.insert("\n"),
             "escape" => cx.emit(TextAreaEvent::Cancel),
             "backspace" if cursor > 0 => content.remove(cursor - 1, cursor),
@@ -172,27 +183,42 @@ impl Render for TextArea {
         let (cursor_line, cursor_column) = self.content.cursor_line_column();
 
         let mut lines = div().flex().flex_col();
-        if self.content.text.is_empty() && !focused {
-            lines = lines.child(
-                div()
-                    .text_color(chrome::hint_text())
-                    .child(self.placeholder.clone()),
-            );
+        if self.content.text.is_empty() {
+            let cursor = focused.then(|| div().w(px(2.0)).h(px(16.0)).bg(chrome::accent()));
+            let placeholder = div().text_color(chrome::hint_text()).child(self.placeholder.clone());
+            lines = lines.child(div().flex().min_h(px(18.0)).children(cursor).child(placeholder));
         } else {
             for (number, text) in self.content.text.split('\n').enumerate() {
-                let mut row = div().flex().flex_row().min_h(px(18.0)).whitespace_nowrap();
+                // One piece per word, so that long lines go on below.
+                let mut row = div().flex().flex_row().flex_wrap().min_h(px(18.0)).whitespace_nowrap();
                 if focused && number == cursor_line {
                     // The line split at the cursor, with a thin bar between.
                     let split = text
                         .char_indices()
                         .nth(cursor_column)
                         .map_or(text.len(), |(byte, _)| byte);
-                    row = row
-                        .child(text[..split].to_string())
-                        .child(div().w(px(2.0)).h(px(16.0)).bg(chrome::accent()))
-                        .child(text[split..].to_string());
+                    let cursor = || div().w(px(2.0)).h(px(16.0)).bg(chrome::accent());
+                    let mut start = 0;
+                    let mut drawn = false;
+                    for word in text.split_inclusive(' ') {
+                        let end = start + word.len();
+                        if !drawn && split < end {
+                            // The cursor's word stays in one piece.
+                            let (before, after) = word.split_at(split - start);
+                            row = row.child(
+                                div().flex().child(before.to_string()).child(cursor()).child(after.to_string()),
+                            );
+                            drawn = true;
+                        } else {
+                            row = row.child(word.to_string());
+                        }
+                        start = end;
+                    }
+                    if !drawn {
+                        row = row.child(cursor());
+                    }
                 } else {
-                    row = row.child(text.to_string());
+                    row = row.children(text.split_inclusive(' ').map(str::to_string));
                 }
                 lines = lines.child(row);
             }
@@ -222,7 +248,8 @@ impl Render for TextArea {
                     cx.notify();
                 }),
             )
-            .size_full()
+            // A question's box grows with it.
+            .map(|area| if self.enter_submits { area.w_full().min_h(px(58.0)) } else { area.size_full() })
             .p_2()
             .border_1()
             .border_color(if focused {

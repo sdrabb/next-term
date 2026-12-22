@@ -34,7 +34,6 @@ impl Workspace {
     /// repository and switches to the others open.
     pub(super) fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_history(cx);
-        self.leave_todo(cx);
         self.leave_notes(cx);
         self.leave_investments();
         self.showing_changes = true;
@@ -106,7 +105,6 @@ impl Workspace {
             return;
         }
         self.leave_history(cx);
-        self.leave_todo(cx);
         self.leave_notes(cx);
         self.leave_investments();
         if self.showing_changes {

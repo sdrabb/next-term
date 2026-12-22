@@ -3,27 +3,49 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, canvas, deferred, div, px,
     uniform_list,
 };
 use nt_git::{ChangeKind, FileDiff, FileEntry, LineKind};
 
 use super::{ChangesView, DiffAction, Focus, Remote, Selection};
+use crate::font::CellMetrics;
+use crate::resize::Resize;
+use crate::scrollbar;
+use crate::icons::Icon;
 use crate::{chrome, syntax_theme};
+
+/// The columns before a diff line's text: both line numbers, and the sign.
+const GUTTER_COLUMNS: usize = 14;
+
+/// A diff line as it's drawn: tabs as spaces, so columns line up.
+fn shown_text(text: &str) -> String {
+    text.replace('\t', "    ")
+}
+
+/// The longest line of `diff`, in columns.
+pub(super) fn widest_line(diff: &FileDiff) -> usize {
+    let lines = diff.hunks.iter().flat_map(|hunk| &hunk.lines);
+    lines.map(|line| shown_text(&line.text).chars().count()).max().unwrap_or(0)
+}
 
 /// Default width of the file lists column.
 pub(super) const LIST_WIDTH: f32 = 340.0;
-/// Default height of the commit area at the bottom.
-pub(super) const COMMIT_HEIGHT: f32 = 130.0;
+/// Default height of the commit area (message, Amend, Commit), under the
+/// staged files.
+pub(super) const COMMIT_HEIGHT: f32 = 190.0;
 /// The smallest the lists and the commit area can be dragged to.
-const LIST_MIN_WIDTH: f32 = 160.0;
-const COMMIT_MIN_HEIGHT: f32 = 70.0;
+const LIST_MIN_WIDTH: f32 = 200.0;
+const COMMIT_MIN_HEIGHT: f32 = 130.0;
 /// How much room dragging them bigger leaves for the diff.
 const DIFF_MIN_WIDTH: f32 = 200.0;
-const DIFF_MIN_HEIGHT: f32 = 120.0;
+/// What the lists keep when the commit area is dragged taller.
+const LISTS_MIN_HEIGHT: f32 = 220.0;
+/// The space between the view's surfaces.
+const GAP: f32 = 8.0;
 /// Thickness of the invisible strip over an edge that can be dragged.
-const HANDLE_SIZE: f32 = 6.0;
+const HANDLE_SIZE: f32 = 8.0;
 
 /// What's dragged when the lists' right edge is dragged.
 struct ListResize;
@@ -32,7 +54,7 @@ struct CommitResize;
 /// What's dragged when the line between the two lists is dragged.
 struct ListsResize;
 /// Height of one diff row.
-const DIFF_ROW_HEIGHT: f32 = 20.0;
+const DIFF_ROW_HEIGHT: f32 = 22.0;
 
 // ----- Diff rows: each hunk's header, then its lines ----------------------------------
 
@@ -77,19 +99,9 @@ fn kind_color(kind: ChangeKind) -> gpui::Rgba {
     }
 }
 
-/// A small clickable text button.
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .flex_shrink_0()
-        .px_2()
-        .rounded_sm()
-        .border_1()
-        .border_color(chrome::divider())
-        .bg(chrome::bar_background())
-        .text_color(chrome::bar_text())
-        .cursor_pointer()
-        .child(label.into())
+/// A path: its folders quietly, then the file's name.
+fn split_path(path: &str) -> (&str, &str) {
+    path.split_at(path.rfind('/').map_or(0, |slash| slash + 1))
 }
 
 /// "1 line" / "3 lines".
@@ -108,44 +120,45 @@ impl ChangesView {
         };
         let shown_folder = self.repo.as_ref().map(|repo| repo.root().to_path_buf());
         let repo_label = match &shown_folder {
-            Some(root) => format!("{} ▾", repo_name(root)),
-            None if self.refresh_task.is_some() => "loading… ▾".to_string(),
-            None => format!("{} (no git) ▾", repo_name(&self.folder)),
+            Some(root) => repo_name(root),
+            None if self.refresh_task.is_some() => "Loading…".to_string(),
+            None => format!("{} (no git)", repo_name(&self.folder)),
         };
-        let title = match &self.repo {
-            Some(_) if !self.branch.is_empty() => format!("on {}", self.branch),
-            _ => String::new(),
-        };
-        let menu = self.repo_menu.then(|| self.render_repo_menu(cx));
-        // ↑ commits to push, ↓ commits to pull (as of the last fetch).
-        let tracking = match self.ahead_behind {
-            Some((ahead, behind)) => format!("↑{ahead} ↓{behind}"),
-            None if self.repo.is_some() => "no upstream".to_string(),
-            None => String::new(),
-        };
-        let remote_button = |id: &'static str, label: &'static str, remote: Remote| {
-            button(id, label).on_click(cx.listener(move |this, _, _, cx| this.remote(remote, cx)))
+        // Commits to pull and to push (as of the last fetch) are on the
+        // buttons that do it.
+        let (ahead, behind) = self.ahead_behind.unwrap_or_default();
+        let counted = |label: &str, count: usize| if count == 0 { label.to_string() } else { format!("{label} {count}") };
+        let no_upstream = self.repo.is_some() && self.ahead_behind.is_none();
+        let repo_menu = self.repo_menu.then(|| self.render_repo_menu(cx));
+        let more_menu = self.more_menu.then(|| self.render_more_menu(cx));
+        let remote_button = |id: &'static str, label: String, remote: Remote| {
+            chrome::button(id, label).h(px(26.0)).on_click(cx.listener(move |this, _, _, cx| this.remote(remote, cx)))
         };
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap_1p5()
             .flex_shrink_0()
-            .h(chrome::TITLE_BAR_HEIGHT)
-            .px_2()
-            .bg(chrome::bar_background())
-            .text_color(chrome::bar_text())
-            .child(div().text_color(chrome::hint_text()).child("Changes"))
+            .h(px(34.0))
+            .pb_1()
+            .text_color(chrome::hint_text())
             .child(
                 div()
                     .id("changes-repo")
-                    .px_1()
-                    .rounded_sm()
-                    .font_weight(FontWeight::BOLD)
+                    .relative()
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded_md()
                     .cursor_pointer()
                     .hover(|style| style.bg(chrome::divider()))
-                    .child(repo_label)
+                    .child(div().font_weight(FontWeight::BOLD).text_color(chrome::text()).child(repo_label))
+                    .child(div().truncate().child(self.branch.clone()))
+                    .child(Icon::ChevronDown.draw_sized(chrome::hint_text(), 14.0))
                     .tooltip({
                         let path = shown_folder.clone().unwrap_or_else(|| self.folder.clone());
                         move |_, cx| {
@@ -158,27 +171,154 @@ impl ChangesView {
                         cx.notify();
                     })),
             )
-            .child(div().font_weight(FontWeight::BOLD).child(title))
-            .children(menu)
-            .child(div().text_color(chrome::hint_text()).child(tracking))
+            .children(repo_menu)
+            .when(no_upstream, |header| header.child("no upstream yet"))
             .child(div().flex_1())
-            .child(div().text_color(chrome::hint_text()).child(
-                "s stage · d discard · Tab diff · v lines · c message · f/F/P fetch/pull/push · q leave",
-            ))
             .when(self.repo.is_some(), |header| {
                 header
-                    .child(remote_button("changes-fetch", "Fetch", Remote::Fetch))
-                    .child(remote_button("changes-pull", "Pull", Remote::Pull))
-                    .child(remote_button("changes-push", "Push", Remote::Push))
-                    .child(
-                        remote_button("changes-force-push", "Force push…", Remote::ForcePush)
-                            .text_color(syntax_theme::removed()),
-                    )
+                    .child(remote_button("changes-fetch", "Fetch".into(), Remote::Fetch))
+                    .child(remote_button("changes-pull", counted("Pull", behind), Remote::Pull))
+                    .child(remote_button("changes-push", counted("Push", ahead), Remote::Push))
             })
             .child(
-                button("changes-refresh", "Refresh")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                div()
+                    .relative()
+                    .child(
+                        chrome::quiet_button("changes-more", "")
+                            .h(px(26.0))
+                            .child(Icon::More.draw(chrome::bar_text()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.more_menu = !this.more_menu;
+                                cx.notify();
+                            })),
+                    )
+                    .children(more_menu),
             )
+            .into_any_element()
+    }
+
+    /// The `⋯` menu: what's needed rarely, or could hurt.
+    fn render_more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let item = |id: &'static str, label: &'static str, key: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .h(px(26.0))
+                .px_3()
+                .cursor_pointer()
+                .hover(|style| style.bg(chrome::divider()))
+                .child(label)
+                .when(!key.is_empty(), |item| item.child(chrome::key(key)))
+        };
+        let list = div()
+            .id("changes-more-menu")
+            .flex()
+            .flex_col()
+            .py_1()
+            .min_w(px(200.0))
+            .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
+            .border_1()
+            .border_color(chrome::divider())
+            .rounded_md()
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.more_menu = false;
+                cx.notify();
+            }))
+            .child(item("more-refresh", "Refresh", "r").on_click(cx.listener(|this, _, _, cx| {
+                this.more_menu = false;
+                this.refresh(cx);
+                cx.notify();
+            })))
+            .child(item("more-keys", "All keys", "?").on_click(cx.listener(|this, _, _, cx| {
+                this.more_menu = false;
+                this.show_keys = true;
+                cx.notify();
+            })))
+            .when(self.repo.is_some(), |list| {
+                list.child(div().my_1().h(px(1.0)).bg(chrome::divider())).child(
+                    item("more-force-push", "Force push…", "").text_color(syntax_theme::removed()).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.more_menu = false;
+                            this.remote(Remote::ForcePush, cx);
+                            cx.notify();
+                        },
+                    )),
+                )
+            });
+        // Under the button, its right edge at the button's.
+        div()
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .child(deferred(anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(list)).with_priority(2))
+            .into_any_element()
+    }
+
+    /// `?`: every key, by what it's for.
+    fn render_keys(&self, cx: &mut Context<Self>) -> AnyElement {
+        const KEYS: [(&str, &[(&str, &str)]); 4] = [
+            (
+                "Files",
+                &[("j / k", "select a file"), ("s", "stage, or unstage"), ("S / U", "stage / unstage all"), ("d", "discard changes"), ("o", "open in Code")],
+            ),
+            (
+                "Lines of the diff",
+                &[("Tab", "into the diff, and back"), ("] / [", "next / previous hunk"), ("v", "select lines"), ("h / l", "scroll sideways"), ("s", "stage hunk or lines"), ("d", "discard hunk or lines")],
+            ),
+            ("Commit", &[("c", "write the message"), ("Ctrl+Enter", "commit"), ("a", "amend the last commit")]),
+            (
+                "Remote and view",
+                &[("f", "fetch"), ("F", "pull"), ("P", "push"), ("R", "other repository"), ("r", "refresh"), ("q", "leave")],
+            ),
+        ];
+        let group = |(title, keys): &(&'static str, &[(&'static str, &'static str)])| {
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .w(px(250.0))
+                .child(div().font_weight(FontWeight::BOLD).text_color(chrome::text()).child(*title));
+            for (key, what) in *keys {
+                list = list.child(
+                    div().flex().items_center().child(div().flex().w(px(92.0)).child(chrome::key(*key))).child(*what),
+                );
+            }
+            list
+        };
+        let panel = div()
+            .flex()
+            .flex_wrap()
+            .gap_6()
+            .w(px(572.0))
+            .p_5()
+            .bg(chrome::bar_background())
+            .text_color(chrome::bar_text())
+            .border_1()
+            .border_color(chrome::divider())
+            .rounded(chrome::PANE_RADIUS)
+            .shadow_lg()
+            .children(KEYS.iter().map(group));
+        div()
+            .id("changes-keys")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(chrome::ground().opacity(0.6))
+            .occlude()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_keys = false;
+                cx.notify();
+            }))
+            .child(panel)
             .into_any_element()
     }
 
@@ -247,14 +387,12 @@ impl ChangesView {
                     })),
             );
         }
-        deferred(
-            anchored()
-                .position(point(px(8.0), chrome::TITLE_BAR_HEIGHT * 2.0))
-                .snap_to_window_with_margin(px(8.0))
-                .child(list),
-        )
-        .with_priority(2)
-        .into_any_element()
+        div()
+            .absolute()
+            .left_0()
+            .top(px(30.0))
+            .child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(list)).with_priority(2))
+            .into_any_element()
     }
 
     /// The question waiting for a yes, with its buttons.
@@ -267,11 +405,11 @@ impl ChangesView {
                 .items_center()
                 .gap_2()
                 .flex_shrink_0()
-                .px_2()
-                .py_1()
+                .mb(px(GAP))
+                .px_3()
+                .py_2()
+                .rounded(chrome::PANE_RADIUS)
                 .bg(syntax_theme::removed_background())
-                .border_b_1()
-                .border_color(syntax_theme::removed())
                 .child(
                     div()
                         .flex_1()
@@ -279,12 +417,12 @@ impl ChangesView {
                         .child(question.text.clone()),
                 )
                 .child(
-                    button("question-yes", "Yes (y)")
+                    chrome::button("question-yes", "Yes (y)")
                         .text_color(syntax_theme::removed())
                         .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx))),
                 )
                 .child(
-                    button("question-no", "No (Esc)")
+                    chrome::quiet_button("question-no", "No (Esc)")
                         .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx))),
                 )
                 .into_any_element(),
@@ -299,28 +437,29 @@ impl ChangesView {
             &self.status.unstaged
         };
         let (title, action_label) = if staged {
-            ("Staged", "Unstage all")
+            ("Next commit", "Unstage all")
         } else {
-            ("Unstaged", "Stage all")
+            ("Not staged", "Stage all")
         };
         let header = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .px_2()
-            .py_1()
-            .bg(chrome::bar_background())
-            .text_color(chrome::bar_text())
+            .flex_shrink_0()
+            .h(px(34.0))
+            .pl_3()
+            .pr_1()
             .child(
                 div()
                     .flex_1()
                     .font_weight(FontWeight::BOLD)
-                    .child(format!("{title} ({})", entries.len())),
+                    .text_color(chrome::text())
+                    .child(format!("{title}, {}", plural(entries.len(), "file"))),
             )
             .when(!entries.is_empty(), |header| {
                 header.child(
-                    button(
+                    chrome::quiet_button(
                         if staged { "unstage-all" } else { "stage-all" },
                         action_label,
                     )
@@ -351,42 +490,34 @@ impl ChangesView {
                     staged,
                     path: entry.path.clone(),
                 });
-            let background = match (is_selected, list_focused) {
-                (true, true) => Some(chrome::accent()),
-                (true, false) => Some(chrome::divider()),
-                (false, _) => None,
-            };
-            let text = if is_selected && list_focused {
-                chrome::text_on_accent()
-            } else {
-                syntax_theme::text()
-            };
-            let label = match &entry.old_path {
-                Some(old) => format!("{old} → {}", entry.path),
-                None => entry.path.clone(),
+            let (folder, name) = split_path(&entry.path);
+            let folder = match &entry.old_path {
+                Some(old) => format!("{folder}  from {old}"),
+                None => folder.trim_end_matches('/').to_string(),
             };
             list = list.child(
                 div()
                     .id(ElementId::Name(format!("{title}-{index}").into()))
                     .flex()
                     .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
                     .gap_2()
+                    .h(px(26.0))
+                    .mx(px(4.0))
                     .px_2()
+                    .rounded_md()
                     .whitespace_nowrap()
-                    .when_some(background, |row, color| row.bg(color))
-                    .text_color(text)
+                    .when(is_selected, |row| row.bg(chrome::divider()))
                     .child(
                         div()
                             .w(px(12.0))
                             .flex_shrink_0()
-                            .text_color(if is_selected && list_focused {
-                                text
-                            } else {
-                                kind_color(entry.kind)
-                            })
+                            .text_color(kind_color(entry.kind))
                             .child(entry.kind.letter().to_string()),
                     )
-                    .child(div().truncate().child(label))
+                    .child(div().flex_shrink_0().max_w_full().truncate().text_color(chrome::text()).child(name.to_string()))
+                    .child(div().min_w_0().truncate().text_xs().text_color(chrome::hint_text()).child(folder))
                     // Click: select; double-click: stage / unstage.
                     .on_mouse_down(
                         MouseButton::Left,
@@ -401,27 +532,34 @@ impl ChangesView {
             );
         }
         let share = if staged { 1.0 - self.unstaged_share } else { self.unstaged_share };
-        div()
+        // The ring is on the list the keys go to.
+        let has_keys = list_focused && self.selection.as_ref().map_or(!staged, |selection| selection.staged == staged);
+        chrome::surface()
             .flex()
             .flex_col()
             .flex_grow(share)
             .flex_basis(px(0.0))
-            .min_h_0()
+            .min_h(px(if staged { self.commit_height + 36.0 } else { 64.0 }))
+            .bg(chrome::pane_background(has_keys))
+            .border_1()
+            .border_color(if has_keys { chrome::accent() } else { chrome::pane_background(false) })
             .child(header)
             .child(list)
+            // What's committed, its message and the button: one block.
+            .when(staged, |block| block.child(self.render_commit_area(cx)))
             .into_any_element()
     }
 
-    /// The line between the Unstaged and Staged lists, with a strip over
-    /// it to drag; double-click: half each.
+    /// The gap between the Unstaged and Staged lists, to drag; double-click:
+    /// half each.
     fn render_lists_handle(&self, cx: &mut Context<Self>) -> AnyElement {
         let handle = div()
             .id("changes-lists-resize")
             .absolute()
             .left_0()
             .right_0()
-            .top(px(-HANDLE_SIZE / 2.0))
-            .h(px(HANDLE_SIZE))
+            .top_0()
+            .h(px(GAP))
             .cursor_row_resize()
             .on_drag(ListsResize, |_, _, _, cx| {
                 cx.stop_propagation();
@@ -436,9 +574,8 @@ impl ChangesView {
         div()
             .flex_shrink_0()
             .relative()
-            .h(px(1.0))
+            .h(px(GAP))
             .w_full()
-            .bg(chrome::divider())
             .child(gpui::deferred(handle))
             .into_any_element()
     }
@@ -447,75 +584,70 @@ impl ChangesView {
     fn render_diff_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown = self.shown.as_ref()?;
         let staged = shown.selection.staged;
-        // What `s` and `d` would act on: the selected lines, or the hunk.
-        let target = match self.selected_lines() {
-            Some(lines) => plural(lines.iter().map(|(_, lines)| lines.len()).sum(), "line"),
-            None => "hunk".to_string(),
+        // Hunks have their own buttons; these are for selected lines, and
+        // for new files, which go whole.
+        let lines = self.selected_lines().map(|lines| lines.iter().map(|(_, lines)| lines.len()).sum::<usize>());
+        let toggle_label = match (shown.untracked, lines) {
+            (true, _) => Some("Stage file".to_string()),
+            (false, Some(count)) if count > 0 => {
+                Some(format!("{} {}", if staged { "Unstage" } else { "Stage" }, plural(count, "line")))
+            }
+            _ => None,
         };
-        let toggle_label = match (shown.untracked, staged) {
-            (true, _) => "Stage file (s)".to_string(),
-            (false, false) => format!("Stage {target} (s)"),
-            (false, true) => format!("Unstage {target} (s)"),
-        };
+        let discard_label =
+            lines.filter(|&count| count > 0 && !staged && !shown.untracked).map(|count| format!("Discard {}", plural(count, "line")));
         let file_label = match (shown.untracked, staged) {
             (true, _) => "Delete file",
             (false, false) => "Discard file",
             (false, true) => "Reset file to HEAD",
         };
-        let can_discard_lines = !staged && !shown.untracked && !shown.diff.is_empty();
+        let (folder, name) = split_path(&shown.selection.path);
         Some(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .flex_shrink_0()
-                .px_2()
-                .py_1()
-                .border_b_1()
-                .border_color(chrome::divider())
-                .bg(chrome::bar_background())
+                .h(px(34.0))
+                .pl_3()
+                .pr_1()
                 .child(
                     div()
+                        .flex()
                         .flex_1()
-                        .truncate()
-                        .text_color(chrome::bar_text())
-                        .child(shown.selection.path.clone()),
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(div().min_w_0().truncate().text_color(chrome::hint_text()).child(folder.to_string()))
+                        .child(div().flex_shrink_0().font_weight(FontWeight::MEDIUM).text_color(chrome::text()).child(name.to_string())),
                 )
+                .children(discard_label.map(|label| {
+                    chrome::quiet_button("diff-discard", label)
+                        .h(px(26.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.act_on_diff(DiffAction::Discard, cx)))
+                }))
+                .children(toggle_label.map(|label| {
+                    chrome::button("diff-toggle", label)
+                        .h(px(26.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.act_on_diff(DiffAction::Toggle, cx)))
+                }))
                 .child(
-                    div()
-                        .text_color(chrome::hint_text())
-                        .child("v select lines · ] [ hunks · double-click: edit"),
-                )
-                .child(
-                    button("diff-open", "Open in Code (o)")
-                        .bg(chrome::accent())
-                        .text_color(chrome::text_on_accent())
-                        .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
-                )
-                .when(!shown.diff.is_empty(), |bar| {
-                    bar.child(button("diff-toggle", toggle_label).on_click(
-                        cx.listener(|this, _, _, cx| this.act_on_diff(DiffAction::Toggle, cx)),
-                    ))
-                })
-                .when(can_discard_lines, |bar| {
-                    bar.child(
-                        button("diff-discard", format!("Discard {target} (d)")).on_click(
-                            cx.listener(|this, _, _, cx| this.act_on_diff(DiffAction::Discard, cx)),
-                        ),
-                    )
-                })
-                .child(
-                    button("diff-file", file_label)
+                    chrome::quiet_button("diff-file", file_label)
+                        .h(px(26.0))
                         .text_color(syntax_theme::removed())
                         .on_click(cx.listener(|this, _, _, cx| this.discard_selected_file(cx))),
+                )
+                .child(
+                    chrome::button("diff-open", "Open in Code")
+                        .h(px(26.0))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
                 )
                 .into_any_element(),
         )
     }
 
     /// The diff of the selected file, or a note when there's none.
-    fn render_diff(&self, diff_focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_diff(&self, diff_focused: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let note = |text: String| {
             div()
                 .p_3()
@@ -538,7 +670,7 @@ impl ChangesView {
             note("No differences to show.".into())
         } else {
             let rows = diff_row_count(&shown.diff);
-            uniform_list(
+            let mut list = uniform_list(
                 "changes-diff",
                 rows,
                 cx.processor(
@@ -548,15 +680,68 @@ impl ChangesView {
                 ),
             )
             .track_scroll(&self.diff_scroll)
-            .flex_1()
-            .into_any_element()
+            .size_full();
+            // A sideways swipe scrolls sideways (below), not down.
+            list.style().restrict_scroll_to_axis = Some(true);
+            self.scrolling_sideways(list.into_any_element(), shown.widest, window, cx)
         };
         div()
             .flex()
             .flex_col()
             .size_full()
             .children(self.render_diff_toolbar(cx))
-            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .font_family(self.font.family.clone())
+                    .text_size(self.font.size)
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    /// The diff, with a bar under it if its longest line (`widest` columns)
+    /// doesn't fit beside the line numbers.
+    fn scrolling_sideways(&self, list: AnyElement, widest: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let cell = f32::from(CellMetrics::measure(&self.font, window).width);
+        let drawn_width = self.diff_width.get();
+        let columns = GUTTER_COLUMNS + widest + 2;
+        self.hscroll.set_sizes(drawn_width, columns as f32 * cell);
+        let bar = scrollbar::horizontal_scrollbar("changes-hscrollbar", &self.hscroll, px(0.0), px(0.0));
+        let width = self.diff_width.clone();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            // The last row ends above the bar.
+            .when(bar.is_some(), |panel| panel.pb(px(scrollbar::HEIGHT)))
+            // How much shows: the bar is drawn again when that changed.
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        width.set(f32::from(bounds.size.width));
+                        if width.get() != drawn_width {
+                            window.on_next_frame(|window, _| window.refresh());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(list)
+            .children(bar)
+            // A touchpad swipe, or Shift + the wheel.
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                let before = this.hscroll.offset();
+                this.hscroll.scroll_by(-f32::from(event.delta.pixel_delta(window.line_height()).x));
+                if this.hscroll.offset() != before {
+                    cx.notify();
+                }
+            }))
             .into_any_element()
     }
 
@@ -575,6 +760,7 @@ impl ChangesView {
         let staged = shown.selection.staged;
         let untracked = shown.untracked;
         let row_height = px(DIFF_ROW_HEIGHT);
+        let shift = px(self.hscroll.offset());
         let selected = self.selected_rows();
         let cursor_hunk = self.cursor_hunk();
         range
@@ -622,33 +808,39 @@ impl ChangesView {
                         (false, false) => "Stage hunk",
                         (false, true) => "Unstage hunk",
                     };
+                    // The top of a card: ground above it, then its header
+                    // with what can be done to it.
                     return mouse(div())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
+                        .w_full()
                         .h(row_height)
-                        .px_2()
-                        .bg(if picked {
-                            chrome::accent()
-                        } else {
-                            chrome::bar_background()
-                        })
-                        .text_color(if picked {
-                            chrome::text_on_accent()
-                        } else {
-                            chrome::hint_text()
-                        })
-                        .child(div().flex_1().truncate().child(hunk.header.clone()))
-                        .child(button(("hunk", row), label).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                window.focus(&this.focus_handle, cx);
-                                this.focus = Focus::Diff;
-                                // The whole hunk: cursor on it, nothing selected.
-                                this.move_cursor(row, false);
-                                this.act_on_diff(DiffAction::Toggle, cx);
-                            },
-                        )))
+                        .when(row > 0, |top| top.pt(px(4.0)))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .size_full()
+                                .pl_3()
+                                .pr_1()
+                                .rounded_t(px(6.0))
+                                .bg(chrome::bar_background())
+                                .text_color(if picked { chrome::accent() } else { chrome::hint_text() })
+                                .child(div().flex_1().min_w_0().truncate().child(hunk.header.clone()))
+                                .when(!staged && !untracked, |header| {
+                                    header.child(
+                                        chrome::quiet_button(("hunk-discard", row), "Discard")
+                                            .h(px(16.0))
+                                            .on_click(cx.listener(
+                                            move |this, _, window, cx| this.act_on_hunk(row, DiffAction::Discard, window, cx),
+                                        )),
+                                    )
+                                })
+                                .child(chrome::button(("hunk", row), label).h(px(16.0)).on_click(cx.listener(
+                                            move |this, _, window, cx| this.act_on_hunk(row, DiffAction::Toggle, window, cx),
+                                        ))),
+                        )
                         .into_any_element();
                 };
                 let (sign, change_background, sign_color) = match line.kind {
@@ -676,11 +868,13 @@ impl ChangesView {
                 let number =
                     |n: Option<usize>| n.map_or("     ".to_string(), |n| format!("{n:>5}"));
                 mouse(div())
+                    .w_full()
                     .flex()
                     .flex_row()
                     .h(row_height)
+                    .line_height(row_height)
                     .whitespace_nowrap()
-                    .when_some(background, |row, color| row.bg(color))
+                    .bg(background.unwrap_or_else(|| chrome::pane_background(false)))
                     // The cursor: a bar on the left edge.
                     .border_l_2()
                     .border_color(if is_cursor {
@@ -704,15 +898,20 @@ impl ChangesView {
                             .text_color(sign_color)
                             .child(format!("{sign} ")),
                     )
+                    // Moved left by the sideways scroll; the numbers stay.
                     .child(
-                        div()
-                            .text_color(if line.kind == LineKind::NoNewline {
-                                chrome::hint_text()
-                            } else {
-                                syntax_theme::text()
-                            })
-                            // Tabs as spaces, so columns line up.
-                            .child(line.text.replace('\t', "    ")),
+                        div().flex_1().min_w_0().overflow_hidden().child(
+                            div().flex().ml(-shift).child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(if line.kind == LineKind::NoNewline {
+                                        chrome::hint_text()
+                                    } else {
+                                        syntax_theme::text()
+                                    })
+                                    .child(shown_text(&line.text)),
+                            ),
+                        ),
                     )
                     .into_any_element()
             })
@@ -729,99 +928,65 @@ impl ChangesView {
                 } else {
                     syntax_theme::added()
                 })
-                .truncate()
-                // Only the first lines of long git output.
-                .child(text.lines().take(2).collect::<Vec<_>>().join("  "))
+                .flex_shrink_0()
+                .text_xs()
+                // Only the start of long git output.
+                .line_clamp(3)
+                .child(text.lines().take(3).collect::<Vec<_>>().join("  "))
         });
         let busy = self.git_task.is_some();
+        let label = if busy {
+            "Working…".to_string()
+        } else if self.amend {
+            "Amend the last commit".to_string()
+        } else if staged == 0 {
+            "Stage a file to commit".to_string()
+        } else {
+            format!("Commit {}", plural(staged, "file"))
+        };
+        // Amending may only change the message: nothing needs staging.
+        let ready = !busy && (staged > 0 || self.amend);
+        let commit = if ready {
+            chrome::primary_button("commit", label)
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(cx.listener(|this, _, _, cx| this.commit(cx)))
+        } else {
+            chrome::disabled_button("commit", label)
+        };
         div()
             .flex()
-            .flex_row()
+            .flex_col()
             .gap_2()
             .flex_shrink_0()
             .h(px(self.commit_height))
             .relative()
-            .p_2()
-            .border_t_1()
-            .border_color(chrome::divider())
-            .bg(chrome::bar_background())
+            .px_3()
+            .pb_3()
+            .pt_2()
             .child(self.render_commit_handle(cx))
-            .child(div().flex_1().h_full().child(self.commit_box.clone()))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .w(px(300.0))
-                    // Make the area small (one line) or big, or back.
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_1()
-                            .child(
-                                button(
-                                    "commit-smaller",
-                                    if self.commit_restore.is_some() { "▴ Restore" } else { "▾ Smaller" },
-                                )
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    match this.commit_restore.take() {
-                                        Some(height) => this.commit_height = height,
-                                        None => {
-                                            this.commit_restore = Some(this.commit_height);
-                                            this.commit_height = COMMIT_MIN_HEIGHT;
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                            )
-                            .child(button("commit-bigger", "▴ Bigger").text_xs().on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    let window_height = f32::from(window.viewport_size().height);
-                                    let room = (window_height - DIFF_MIN_HEIGHT).max(COMMIT_MIN_HEIGHT);
-                                    this.commit_restore = None;
-                                    this.commit_height = (this.commit_height + 120.0).min(room);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(chrome::hint_text())
-                                    .child("or drag the top edge"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("amend")
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .cursor_pointer()
-                            .text_color(chrome::bar_text())
-                            .child(if self.amend { "☑" } else { "☐" })
-                            .child("Amend last commit (a)")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_amend(cx))),
-                    )
-                    .child(
-                        button(
-                            "commit",
-                            if busy {
-                                "Working…".to_string()
-                            } else if self.amend {
-                                "Amend commit".to_string()
-                            } else {
-                                format!("Commit {}", plural(staged, "file"))
-                            },
-                        )
-                        .py_1()
-                        .bg(chrome::accent())
-                        .text_color(chrome::text_on_accent())
-                        .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
-                    )
-                    .children(message),
+                    .flex_1()
+                    .min_h_0()
+                    .font_family(self.font.family.clone())
+                    .text_size(self.font.size)
+                    .child(self.commit_box.clone()),
             )
+            .children(message)
+            .child(
+                div()
+                    .id("amend")
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_color(chrome::bar_text())
+                    .child(if self.amend { "☑" } else { "☐" })
+                    .child("Amend the last commit")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_amend(cx))),
+            )
+            .child(commit.h(px(30.0)))
             .into_any_element()
     }
 }
@@ -835,17 +1000,13 @@ impl ChangesView {
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(self.list_width - HANDLE_SIZE / 2.0))
+            .left(px(self.list_width))
             .w(px(HANDLE_SIZE))
             .cursor_col_resize()
-            .on_drag(ListResize, |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.new(|_| gpui::Empty)
-            })
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ListResize>, window, cx| {
-                // The view spans the window, so the edge is at the mouse.
+            .on_drag(Resize::<ListResize>::new(self.list_width), Resize::begin)
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Resize<ListResize>>, window, cx| {
                 let room = f32::from(window.viewport_size().width) - DIFF_MIN_WIDTH;
-                let width = f32::from(event.event.position.x)
+                let width = event.drag(cx).width(event.event.position)
                     .clamp(LIST_MIN_WIDTH, room.max(LIST_MIN_WIDTH));
                 if width != this.list_width {
                     this.list_width = width;
@@ -869,29 +1030,22 @@ impl ChangesView {
             .absolute()
             .left_0()
             .right_0()
-            .top(px(-HANDLE_SIZE / 2.0))
+            .top_0()
             .h(px(HANDLE_SIZE))
             .cursor_row_resize()
             .flex()
             .justify_center()
             .items_center()
             // A grip in the middle shows it can be dragged.
-            .child(div().w(px(48.0)).h(px(3.0)).rounded_sm().bg(chrome::hint_text()))
-            .hover(|style| style.bg(chrome::divider()))
-            .on_drag(CommitResize, |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.new(|_| gpui::Empty)
-            })
+            .child(div().w(px(32.0)).h(px(3.0)).rounded_full().bg(chrome::divider()))
+            .on_drag(Resize::<CommitResize>::new(self.commit_height), Resize::begin)
             .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<CommitResize>, window, cx| {
-                    // The area sits at the bottom of the window.
-                    let window_height = f32::from(window.viewport_size().height);
-                    let room = window_height - DIFF_MIN_HEIGHT;
-                    let height = (window_height - f32::from(event.event.position.y))
+                |this, event: &DragMoveEvent<Resize<CommitResize>>, window, cx| {
+                    let room = f32::from(window.viewport_size().height) - LISTS_MIN_HEIGHT;
+                    let height = event.drag(cx).height_from_bottom(event.event.position)
                         .clamp(COMMIT_MIN_HEIGHT, room.max(COMMIT_MIN_HEIGHT));
                     if height != this.commit_height {
                         this.commit_height = height;
-                        this.commit_restore = None;
                         cx.notify();
                     }
                 },
@@ -943,18 +1097,21 @@ impl Render for ChangesView {
                         },
                     ))
                     .flex_shrink_0()
-                    .border_r_1()
-                    .border_color(chrome::divider())
+                    .h_full()
                     .child(self.render_list(false, list_focused, cx))
                     .child(self.render_lists_handle(cx))
                     .child(self.render_list(true, list_focused, cx)),
             )
             .child(
-                div()
+                chrome::surface()
                     .flex_1()
+                    .ml(px(GAP))
                     .min_w_0()
                     .h_full()
-                    .child(self.render_diff(diff_focused, cx)),
+                    .bg(chrome::ground())
+                    .border_1()
+                    .border_color(if diff_focused { chrome::accent() } else { chrome::ground() })
+                    .child(self.render_diff(diff_focused, window, cx)),
             )
             // Added last so it's above the diff next to the edge.
             .child(self.render_list_handle(cx));
@@ -963,20 +1120,28 @@ impl Render for ChangesView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(chrome::window_background())
+            .relative()
             .text_color(syntax_theme::text())
-            .font_family(self.font.family.clone())
-            .text_size(self.font.size)
+            .text_sm()
             .child(self.render_header(cx))
             .children(self.render_question(cx))
             .child(main)
-            .child(self.render_commit_area(cx))
+            .children(self.show_keys.then(|| self.render_keys(cx)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_longest_line_counts_tabs_as_shown() {
+        let diff = FileDiff::parse(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,1 +1,2 @@\n-abc\n+\tab\n@@ -9,1 +9,1 @@\n é\n",
+        );
+        assert_eq!(widest_line(&diff), 6);
+        assert_eq!(widest_line(&FileDiff::parse("")), 0);
+    }
 
     #[test]
     fn diff_rows_map_to_hunks_and_lines() {

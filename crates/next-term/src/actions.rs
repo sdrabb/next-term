@@ -75,6 +75,9 @@ actions!(
         ResizeUp,
         ResizeDown,
         ToggleMaximize,
+        ToggleAgentPanel,  // the AI agent beside the code (SPC a s)
+        FocusAgent,        // from the code to the agent, and back
+        NextWaiting,       // the next terminal waiting for you (SPC a n)
         BroadcastAll,
         BroadcastOff,
         ToggleFileTree,
@@ -116,7 +119,6 @@ actions!(
         ShowChangedFiles, // the sidebar's list of changed files (Ctrl+Shift+G, SPC g c)
         ShowHistory,  // the History view: commits, like gitk (F10, SPC g l)
         FileHistory,  // the History view of the focused file (SPC g f)
-        ShowTodo,     // the TODO view: tasks and code TODOs (F12, SPC t t)
         ChooseInternetRoute, // the menu of networks to reach the internet by (SPC t r)
         ShowInvestments, // the Investments view, if on (Alt+5, SPC t i)
         ToggleInvestmentsTab, // turns the Investments tab on / off (SPC t I)
@@ -165,9 +167,13 @@ actions!(
         // The date and time ("2026-12-18 15:50") at the cursor, as Zim's
         // Ctrl+D (handled by the editor).
         InsertDateTime,
-        // A notes page: shown as Zim shows it / its source (Ctrl+E).
-        ToggleNotesEdit,
         ShowNotes,
+        // A new note, in Notes; a note written in a small box over what
+        // you're doing.
+        NewNote,
+        QuickNote,
+        // The notes' list: recent ones, or the folders.
+        ToggleNotesFolders,
         ExportNotes,
         // VS Code-style editing commands (also in the right-click menu).
         Cut,
@@ -181,6 +187,10 @@ actions!(
         GoToLine,
         DeleteLine,
         SelectLine,
+        // In a notes page.
+        TickBox,
+        MoveLineUp,
+        MoveLineDown,
     ]
 );
 
@@ -201,6 +211,56 @@ actions!(
     ]
 );
 
+/// How the first shortcut of `action` is written ("Ctrl+Shift+E"), if it
+/// has one.
+pub fn shortcut(action: &dyn gpui::Action, cx: &App) -> Option<String> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let binding = keymap.bindings_for_action(action).next()?;
+    let keys: Vec<String> = binding.keystrokes().iter().map(|keystroke| key_text(keystroke.inner())).collect();
+    Some(keys.join(" "))
+}
+
+/// A keystroke as people write it: "Ctrl+Shift+E", "Alt+Left".
+fn key_text(keystroke: &gpui::Keystroke) -> String {
+    let modifiers = keystroke.modifiers;
+    let mut parts: Vec<String> = [
+        (modifiers.control, "Ctrl"),
+        (modifiers.alt, "Alt"),
+        (modifiers.shift, "Shift"),
+        (modifiers.platform, "Cmd"),
+    ]
+    .into_iter()
+    .filter(|(held, _)| *held)
+    .map(|(_, name)| name.to_string())
+    .collect();
+    parts.push(match keystroke.key.as_str() {
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        key => {
+            let mut chars = key.chars();
+            chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+        }
+    });
+    parts.join("+")
+}
+
+/// `primary!("c")`: VS Code's main modifier plus a key, as a key binding:
+/// "cmd-c" on macOS, "ctrl-c" on Linux (built at compile time, since key
+/// bindings take `'static` strings).
+#[cfg(target_os = "macos")]
+macro_rules! primary {
+    ($keys:literal) => {
+        concat!("cmd-", $keys)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary {
+    ($keys:literal) => {
+        concat!("ctrl-", $keys)
+    };
+}
+
 /// Registers app-wide command handlers and all key bindings.
 pub fn register(cx: &mut App) {
     cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
@@ -211,6 +271,7 @@ pub fn register(cx: &mut App) {
     let editor = Some("Editor");
     let text_area = Some("TextArea");
     let history = Some("HistoryList");
+    let (notes, notes_page) = (Some("Notes"), Some("NotesPage"));
 
     cx.bind_keys([
         // Quit and full screen.
@@ -262,7 +323,7 @@ pub fn register(cx: &mut App) {
         // The Changes view (git review, stage, commit), like git-cola.
         KeyBinding::new("f9", ShowChanges, workspace),
         KeyBinding::new("ctrl-shift-g", ShowChangedFiles, workspace),
-        KeyBinding::new("f12", ShowTodo, workspace),
+        KeyBinding::new("f12", ShowNotes, workspace),
         KeyBinding::new("f10", ShowHistory, workspace),
         // Opening a file or a folder (the "Open" menu of the bar). Plain
         // Ctrl+O belongs to the shell, so the window-wide key adds Alt.
@@ -289,12 +350,26 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("ctrl-shift-a", ToggleAnalyze, editor),
         KeyBinding::new("ctrl-shift-c", Copy, editor),
         KeyBinding::new("ctrl-shift-l", SendToAgent, editor),
+        KeyBinding::new("ctrl-shift-j", FocusAgent, None),
         // In a notes page, Ctrl+D inserts the date and time, as in Zim.
-        KeyBinding::new("ctrl-d", InsertDateTime, Some("NotesPage > Editor")),
-        KeyBinding::new("ctrl-e", ToggleNotesEdit, Some("NotesPage")),
-        KeyBinding::new("ctrl-p", FindFile, Some("Notes")),
-        KeyBinding::new("ctrl-v", Paste, Some("NotesView")),
-        KeyBinding::new("ctrl-shift-v", Paste, Some("NotesView")),
+        KeyBinding::new("ctrl-d", InsertDateTime, notes_page),
+        KeyBinding::new("alt-up", MoveLineUp, notes_page),
+        KeyBinding::new("alt-down", MoveLineDown, notes_page),
+        // Selecting by word, not resizing panes.
+        KeyBinding::new("ctrl-shift-left", NoAction {}, notes_page),
+        KeyBinding::new("ctrl-shift-right", NoAction {}, notes_page),
+        KeyBinding::new(primary!("x"), Cut, notes_page),
+        KeyBinding::new(primary!("z"), Undo, notes_page),
+        KeyBinding::new(primary!("shift-z"), Redo, notes_page),
+        KeyBinding::new("ctrl-y", Redo, notes_page),
+        KeyBinding::new(primary!("a"), SelectAll, notes_page),
+        // Anywhere in Notes: find a note, write one.
+        KeyBinding::new(primary!("p"), FindFile, notes),
+        KeyBinding::new(primary!("f"), FindFile, notes),
+        KeyBinding::new(primary!("n"), NewNote, notes),
+        KeyBinding::new(primary!("e"), ToggleNotesFolders, notes),
+        // Anywhere at all: a quick note.
+        KeyBinding::new(if cfg!(target_os = "macos") { "cmd-alt-n" } else { "ctrl-alt-n" }, QuickNote, workspace),
         // The file's path, as VS Code: Alt+Shift+C full, with Ctrl relative
         // (in the file tree: the selected file's).
         KeyBinding::new("alt-shift-c", CopyFilePath, editor),
@@ -304,6 +379,7 @@ pub fn register(cx: &mut App) {
         // The History view: copy the selected text (or the commit id).
         KeyBinding::new("ctrl-shift-c", Copy, history),
         KeyBinding::new("ctrl-c", Copy, history),
+        KeyBinding::new("ctrl-shift-l", SendToAgent, history),
         KeyBinding::new("cmd-c", Copy, history),
         KeyBinding::new("ctrl-shift-v", Paste, editor),
     ]);
@@ -317,7 +393,7 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("alt-1", ShowTerminals, workspace),
             KeyBinding::new("alt-2", ShowCode, workspace),
             KeyBinding::new("alt-3", ShowChanges, workspace),
-            KeyBinding::new("alt-4", ShowTodo, workspace),
+            KeyBinding::new("alt-4", ShowNotes, workspace),
             KeyBinding::new("alt-5", ShowInvestments, workspace),
         ]);
     }
@@ -338,7 +414,7 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("cmd-1", ShowTerminals, workspace),
             KeyBinding::new("cmd-2", ShowCode, workspace),
             KeyBinding::new("cmd-3", ShowChanges, workspace),
-            KeyBinding::new("cmd-4", ShowTodo, workspace),
+            KeyBinding::new("cmd-4", ShowNotes, workspace),
             KeyBinding::new("cmd-5", ShowInvestments, workspace),
             KeyBinding::new("cmd-o", OpenMenu, workspace),
             KeyBinding::new("cmd-v", Paste, text_area),
@@ -350,22 +426,6 @@ pub fn register(cx: &mut App) {
             KeyBinding::new("cmd-v", Paste, editor),
         ]);
     }
-}
-
-/// `primary!("c")`: VS Code's main modifier plus a key, as a key binding:
-/// "cmd-c" on macOS, "ctrl-c" on Linux (built at compile time, since key
-/// bindings take `'static` strings).
-#[cfg(target_os = "macos")]
-macro_rules! primary {
-    ($keys:literal) => {
-        concat!("cmd-", $keys)
-    };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! primary {
-    ($keys:literal) => {
-        concat!("ctrl-", $keys)
-    };
 }
 
 /// VS Code's shortcuts, for editors in VS Code mode. `primary` is Cmd on
@@ -398,7 +458,7 @@ fn bind_vscode_keys(cx: &mut App) {
         KeyBinding::new(primary!("shift-g"), ShowChanges, vscode),
         // These keys are the editor's in VS Code (move or copy lines,
         // select by word): switch off the window's pane focus / resize.
-        // In one-line inputs (TODO, Investments) and the commit box,
+        // In one-line inputs (Investments) and the commit box,
         // Alt+←/→ move by word, not between panes.
         KeyBinding::new("alt-left", NoAction {}, Some("TextArea")),
         KeyBinding::new("alt-right", NoAction {}, Some("TextArea")),
@@ -430,4 +490,20 @@ fn bind_vscode_keys(cx: &mut App) {
         bindings.push(KeyBinding::new("ctrl-y", Redo, vscode));
     }
     cx.bind_keys(bindings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_written_as_people_do() {
+        fn text(keys: &'static str) -> String {
+            key_text(&gpui::Keystroke::parse(keys).unwrap())
+        }
+        assert_eq!(text("ctrl-shift-e"), "Ctrl+Shift+E");
+        assert_eq!(text("alt-left"), "Alt+Left");
+        assert_eq!(text("ctrl-pagedown"), "Ctrl+PageDown");
+        assert_eq!(text("f11"), "F11");
+    }
 }

@@ -1,7 +1,7 @@
 //! The History view: browse commits, like gitk.
 //!
 //! ```text
-//! ┌ History · next-term   [● All branches]  file: src/main.rs ×   [Refresh] ┐
+//! ┌ History · next-term   [● All branches]  file: main.rs × [Fetch all] [Refresh] ┐
 //! │ ●   d213c0d  (main) (origin/main)  File tabs, Analyze…   Alberto   2h   │
 //! │ │ ● 91ab2c3  (feature/x)  WIP lanes                       Alberto   1d   │
 //! │ ●─╯ adf5dfb  (v0.1.1)  Device tree highlighting           Alberto   3d   │
@@ -19,7 +19,8 @@
 //!   files → diff; `/` finds text in messages, authors, ids and branch
 //!   names (`n` / `N` next / previous); `S` finds commits that add or
 //!   remove some text (`git log -S`); `y` copies the commit id; `o` opens
-//!   the file; `r` refreshes; `q` or Escape leaves.
+//!   the file; `r` refreshes; `U` fetches every remote; `q` or Escape
+//!   leaves.
 //! - With a file set (`SPC g f` in an editor) only its history is shown.
 //! - `f` filters the commits by author, message, date, changed text, ...
 //!   (see `filter.rs`); the graph is a plain list while filtering.
@@ -35,6 +36,7 @@
 mod filter;
 mod menu;
 mod render;
+mod review;
 mod text;
 
 use std::cell::Cell;
@@ -51,6 +53,8 @@ use nt_git::{Commit, CommitDetails, GraphRow, LineKind, LogFilter, LogOptions, R
 
 use crate::font::{CellMetrics, FontSettings};
 use crate::line_input::{LineInput, LineKey};
+use crate::scrollbar::{HScroll, SIDEWAYS_STEP};
+use review::{Ask, Review};
 use menu::{Menu, Prompt, Question};
 use text::{TextPosition, TextRow};
 
@@ -64,6 +68,11 @@ const DETAILS_DELAY: Duration = Duration::from_millis(60);
 pub enum HistoryEvent {
     /// Open this file in the editor.
     OpenFile(PathBuf),
+    /// A question typed here is for the agent: what it's about, in which
+    /// repository.
+    Ask { about: String, root: PathBuf, question: String },
+    /// Open the box to ask the agent (see [`HistoryView::open_ask`]).
+    WantsAgent { review: bool },
     /// Leave the view.
     Close,
 }
@@ -134,6 +143,12 @@ pub struct HistoryView {
     /// The selected commit's row.
     selected: usize,
     details: Option<CommitDetails>,
+    /// The pull request being reviewed, and the box to ask the agent (see
+    /// `review.rs`).
+    review: Option<Review>,
+    ask: Option<Ask>,
+    /// The line to show once the file's diff is there.
+    wanted_line: Option<usize>,
     /// The selected file of the commit.
     file: usize,
     diff: Vec<DiffRow>,
@@ -152,6 +167,10 @@ pub struct HistoryView {
     prompt: Option<Prompt>,
     /// A git command running.
     git_task: Option<Task<()>>,
+    /// It's a fetch.
+    fetching: bool,
+    /// The error shown is a git command's: the reload after it leaves it.
+    keep_error: bool,
     /// The branch checked out (for the menu's labels).
     current_branch: String,
     /// The commit list's share of the height, and the files column's
@@ -167,6 +186,11 @@ pub struct HistoryView {
     focus_handle: FocusHandle,
     list_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
+    /// The text's sideways scroll, for lines wider than the panel: how
+    /// wide the panel is, and the widest row, in columns.
+    hscroll: HScroll,
+    text_width: Rc<Cell<f32>>,
+    widest: usize,
     /// The first diff row shown (moved by the keys in the diff).
     diff_top: usize,
     load_task: Option<Task<()>>,
@@ -198,6 +222,9 @@ impl HistoryView {
             graph: Vec::new(),
             selected: 0,
             details: None,
+            review: None,
+            ask: None,
+            wanted_line: None,
             file: 0,
             diff: Vec::new(),
             text: Vec::new(),
@@ -208,6 +235,8 @@ impl HistoryView {
             question: None,
             prompt: None,
             git_task: None,
+            fetching: false,
+            keep_error: false,
             current_branch: String::new(),
             list_share: 0.55,
             files_width: 320.0,
@@ -219,6 +248,9 @@ impl HistoryView {
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
+            hscroll: HScroll::default(),
+            text_width: Rc::default(),
+            widest: 0,
             diff_top: 0,
             load_task: None,
             details_task: None,
@@ -235,6 +267,11 @@ impl HistoryView {
             file.strip_prefix(root).ok().map(|path| path.to_string_lossy().into_owned())
         });
         let changed = self.folder != folder || self.path != path;
+        // One pull request stays open while you look elsewhere.
+        if self.folder != folder || path.is_some() {
+            self.review = None;
+            self.ask = None;
+        }
         self.folder = folder.to_path_buf();
         self.path = path;
         if changed {
@@ -251,6 +288,11 @@ impl HistoryView {
         self.reload(cx);
     }
 
+    /// The repository's folder.
+    pub fn root(&self) -> Option<PathBuf> {
+        self.repo.as_ref().map(|repo| repo.root().to_path_buf())
+    }
+
     /// Hides the view (it does nothing while hidden).
     pub fn hide(&mut self) {
         self.visible = false;
@@ -260,6 +302,7 @@ impl HistoryView {
     fn options(&self) -> LogOptions {
         LogOptions {
             all: self.all,
+            range: self.review.as_ref().map(|review| (review.pr.base.clone(), review.pr.head.clone())),
             path: self.path.clone(),
             limit: self.limit,
             filter: self.filter.clone(),
@@ -311,7 +354,8 @@ impl HistoryView {
                         this.selected = selected_id
                             .and_then(|id| this.commits.iter().position(|c| c.id == id))
                             .unwrap_or(0);
-                        if this.git_task.is_none() && this.message.as_ref().is_some_and(|m| m.1) {
+                        let keep = std::mem::take(&mut this.keep_error);
+                        if !keep && this.git_task.is_none() && this.message.as_ref().is_some_and(|m| m.1) {
                             this.message = None;
                         }
                         this.list_scroll
@@ -336,6 +380,13 @@ impl HistoryView {
 
     /// Loads the selected commit's details and its first file's diff.
     fn load_details(&mut self, cx: &mut Context<Self>) {
+        if let Some(pr) = self.whole() {
+            self.details = Some(pr.changes.clone());
+            self.details_task = None;
+            self.file = 0;
+            self.load_diff(cx);
+            return self.rebuild_text();
+        }
         let (Some(repo), Some(commit)) = (self.repo.clone(), self.selected_commit()) else {
             self.details = None;
             self.diff.clear();
@@ -376,13 +427,14 @@ impl HistoryView {
         self.diff.clear();
         self.diff_top = 0;
         self.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.hscroll.set_offset(0.0);
         let (Some(repo), Some(details)) = (self.repo.clone(), self.details.clone()) else {
             return;
         };
         let Some(file) = details.files.get(self.file).cloned() else {
             return;
         };
-        let wanted = (details.id.clone(), self.file);
+        let wanted = (details.id.clone(), details.parents.clone(), self.file);
         let work = cx
             .background_executor()
             .spawn(async move { repo.commit_file_diff(&details, &file) });
@@ -390,7 +442,7 @@ impl HistoryView {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.diff_task = None;
-                let current = this.details.as_ref().map(|d| (d.id.clone(), this.file));
+                let current = this.details.as_ref().map(|d| (d.id.clone(), d.parents.clone(), this.file));
                 if current != Some(wanted) {
                     return;
                 }
@@ -399,6 +451,7 @@ impl HistoryView {
                     Err(error) => vec![note(format!("{error:#}"))],
                 };
                 this.rebuild_text();
+                this.go_to_wanted_line();
                 cx.notify();
             });
         }));
@@ -412,8 +465,12 @@ impl HistoryView {
             return;
         }
         let row = row.min(self.commits.len() - 1);
-        if row != self.selected {
+        let was_whole = self.review.as_mut().is_some_and(|review| std::mem::take(&mut review.whole));
+        if row != self.selected || was_whole {
             self.selected = row;
+            if was_whole {
+                self.details = None;
+            }
             self.load_details(cx);
         }
         self.list_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
@@ -432,8 +489,10 @@ impl HistoryView {
             return;
         }
         let index = index.min(count - 1);
+        self.wanted_line = None;
         if index != self.file || self.diff.is_empty() {
             self.file = index;
+            self.hscroll.set_offset(0.0);
             self.load_diff(cx);
             self.rebuild_text();
         }
@@ -450,10 +509,14 @@ impl HistoryView {
                     Some(old) => format!("{old} → {}", file.path),
                     None => file.path.clone(),
                 });
-                text::rows(details, file.as_deref(), &self.diff)
+                match self.whole() {
+                    Some(pr) => text::pull_request_rows(pr, &self.commits, file.as_deref(), &self.diff),
+                    None => text::rows(details, file.as_deref(), &self.diff),
+                }
             }
             None => Vec::new(),
         };
+        self.widest = self.text.iter().map(|row| row.prefix.chars().count() + row.len()).max().unwrap_or(0);
     }
 
     /// The text position under the mouse at window `position` on row `row`.
@@ -463,7 +526,9 @@ impl HistoryView {
         };
         let width = f32::from(CellMetrics::measure(&self.font, window).width).max(1.0);
         let x = f32::from(position.x - self.text_origin.get().x);
-        let column = (x / width - line.prefix.chars().count() as f32 + 0.5).max(0.0) as usize;
+        // The prefix stays where it is; the text is scrolled under it.
+        let text_x = (x / width - line.prefix.chars().count() as f32).max(0.0);
+        let column = (text_x + self.hscroll.offset() / width + 0.5) as usize;
         (row, column.min(line.len()))
     }
 
@@ -614,8 +679,8 @@ impl HistoryView {
     }
 
     fn copy_id(&mut self, cx: &mut Context<Self>) {
-        if let Some(commit) = self.selected_commit() {
-            let id = commit.id.clone();
+        let whole = self.whole().map(|pr| pr.head.clone());
+        if let Some(id) = whole.or_else(|| self.selected_commit().map(|commit| commit.id.clone())) {
             cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
             self.message = Some((format!("Copied {id}"), false));
             cx.notify();
@@ -777,6 +842,9 @@ impl HistoryView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            return; // For the box to ask the agent.
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         // Before the shortcuts: Ctrl+← → and the like edit the line.
@@ -814,8 +882,10 @@ impl HistoryView {
         let rows = self.page_rows(window);
         match (self.focus, key) {
             // Anywhere.
-            (_, "a") => self.toggle_all(cx),
-            (_, "r") | (_, "f5") => self.reload(cx),
+            (_, "a") if self.review.is_none() => self.toggle_all(cx),
+            (_, "r") | (_, "f5") => self.refresh(cx),
+            (_, "p") => self.choose_pull_request(cx),
+            (_, "U") => self.fetch_all(cx),
             (_, "/") => self.start_search(SearchKind::Text, cx),
             (_, "S") => self.start_search(SearchKind::Pickaxe, cx),
             (_, "n") if self.search.is_some() => self.next_match(true, cx),
@@ -830,11 +900,17 @@ impl HistoryView {
             }
             (_, "F") if self.filter.is_active() => self.clear_filter(cx),
             (_, "F") if self.path.is_some() => self.clear_path(cx),
+            (_, "F") if self.review.is_some() => self.leave_review(cx),
             (_, "q") => cx.emit(HistoryEvent::Close),
             (_, "escape") if self.search.is_some() => self.search = None,
             (Focus::Commits, "escape") => cx.emit(HistoryEvent::Close),
             (_, "escape") | (Focus::Files, "h") | (Focus::Files, "left") => {
                 self.focus = Focus::Commits;
+            }
+            // Sideways; at the left edge, back to the files.
+            (Focus::Diff, "l") | (Focus::Diff, "right") => self.hscroll.scroll_by(SIDEWAYS_STEP),
+            (Focus::Diff, "h") | (Focus::Diff, "left") if self.hscroll.offset() > 0.0 => {
+                self.hscroll.scroll_by(-SIDEWAYS_STEP);
             }
             (Focus::Diff, "h") | (Focus::Diff, "left") => self.focus = Focus::Files,
             (Focus::Commits, "tab") | (Focus::Commits, "enter") | (Focus::Commits, "l") => {
@@ -845,7 +921,11 @@ impl HistoryView {
             }
             (Focus::Diff, "tab") => self.focus = Focus::Commits,
 
-            // The commits.
+            // The commits; over them, all a pull request's changes.
+            (Focus::Commits, "j") | (Focus::Commits, "down") if self.whole().is_some() => self.select(0, cx),
+            (Focus::Commits, "k") | (Focus::Commits, "up") if self.selected == 0 && self.review.is_some() => {
+                self.select_whole(cx);
+            }
             (Focus::Commits, "j") | (Focus::Commits, "down") => self.select(self.selected + 1, cx),
             (Focus::Commits, "k") | (Focus::Commits, "up") => {
                 self.select(self.selected.saturating_sub(1), cx);

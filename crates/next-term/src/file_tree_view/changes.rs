@@ -73,6 +73,7 @@ impl FileTreeView {
             return div().p_2().text_color(chrome::hint_text()).child(text).into_any_element();
         }
         uniform_list("changed-files", count, cx.processor(Self::render_change_rows))
+            .px(px(4.0))
             .track_scroll(&self.change_scroll)
             .flex_1()
             .into_any_element()
@@ -99,21 +100,20 @@ impl FileTreeView {
                 let color = self
                     .git_decoration(path, path.is_dir())
                     .map_or_else(|| file_colors::color(file_colors::kind_of(&name, false)), |(color, _)| color);
-                let on_accent = index == self.change_selected && is_focused;
-                let (background, text, faint) = match (index == self.change_selected, is_focused) {
-                    (true, true) => (chrome::accent(), chrome::text_on_accent(), chrome::text_on_accent()),
-                    (true, false) => (chrome::divider(), color, chrome::hint_text()),
-                    (false, _) => (chrome::bar_background(), color, chrome::hint_text()),
-                };
+                let is_selected = index == self.change_selected;
+                let text = if is_selected && is_focused { chrome::text() } else { color };
+                let faint = chrome::hint_text();
                 let deleted = *status == FileStatus::Deleted;
                 div()
                     .id(("changed-file", index))
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap_2()
                     .h(px(ROW_HEIGHT))
                     .px_2()
-                    .bg(background)
+                    .rounded_md()
+                    .when(is_selected, |row| row.bg(chrome::divider()))
                     .whitespace_nowrap()
                     .child(
                         div()
@@ -146,7 +146,7 @@ impl FileTreeView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_color(if on_accent { chrome::text_on_accent() } else { color })
+                            .text_color(color)
                             .child(status.letter().to_string()),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {

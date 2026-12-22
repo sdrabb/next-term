@@ -9,7 +9,7 @@
 
 use std::ops::Range;
 
-use nt_git::CommitDetails;
+use nt_git::{Commit, CommitDetails, PullRequest};
 
 use super::{DiffRow, DiffRowKind};
 
@@ -35,6 +35,8 @@ pub(super) struct TextRow {
     /// The text, tabs expanded.
     pub text: String,
     pub style: TextStyle,
+    /// In a diff: the line's number in the file (a removed one's: before).
+    pub line: Option<usize>,
 }
 
 impl TextRow {
@@ -43,7 +45,19 @@ impl TextRow {
             prefix: prefix.into(),
             text: crate::analyze::display_text(&text.into(), &[]).0,
             style,
+            line: None,
         }
+    }
+
+    /// The row as a diff has it: a line of code after its sign.
+    pub fn as_diff(&self) -> String {
+        let sign = match self.style {
+            _ if self.line.is_none() => "",
+            TextStyle::Added => "+",
+            TextStyle::Removed => "-",
+            _ => " ",
+        };
+        format!("{sign}{}", self.text)
     }
 
     /// Chars in the text.
@@ -79,6 +93,29 @@ pub(super) fn rows(details: &CommitDetails, file: Option<&str>, diff: &[DiffRow]
         let style = if index == 0 { TextStyle::Title } else { TextStyle::Plain };
         rows.push(TextRow::new(" ", line, style));
     }
+    add_diff(&mut rows, file, diff);
+    rows
+}
+
+/// The rows of a pull request: where it goes, its commits, then the diff of
+/// `file`.
+pub(super) fn pull_request_rows(pr: &PullRequest, commits: &[Commit], file: Option<&str>, diff: &[DiffRow]) -> Vec<TextRow> {
+    let field = |name: &str, value: &str| TextRow::new(format!(" {name:<10}"), value, TextStyle::Plain);
+    let mut rows = vec![TextRow::new(" ", format!("Pull request {}", pr.number), TextStyle::Title)];
+    if let Some(target) = &pr.target {
+        rows.push(field("Into", target));
+    }
+    rows.push(field("From", &pr.base));
+    rows.push(field("To", &pr.head));
+    rows.push(TextRow::new("", "", TextStyle::Plain));
+    for commit in commits {
+        rows.push(TextRow::new(format!(" {}  ", commit.short_id()), commit.subject.clone(), TextStyle::Plain));
+    }
+    add_diff(&mut rows, file, diff);
+    rows
+}
+
+fn add_diff(rows: &mut Vec<TextRow>, file: Option<&str>, diff: &[DiffRow]) {
     if let Some(file) = file {
         rows.push(TextRow::new("", "", TextStyle::Plain));
         rows.push(TextRow::new(" ", file, TextStyle::Header));
@@ -98,13 +135,9 @@ pub(super) fn rows(details: &CommitDetails, file: Option<&str>, diff: &[DiffRow]
                 continue;
             }
         };
-        rows.push(TextRow::new(
-            format!(" {} {} {sign} ", number(row.old_line), number(row.new_line)),
-            row.text.clone(),
-            style,
-        ));
+        let prefix = format!(" {} {} {sign} ", number(row.old_line), number(row.new_line));
+        rows.push(TextRow { line: row.new_line.or(row.old_line), ..TextRow::new(prefix, row.text.clone(), style) });
     }
-    rows
 }
 
 /// The selection between `anchor` and `head`, start first.

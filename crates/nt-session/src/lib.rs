@@ -48,8 +48,21 @@ pub struct Session {
     pub notes_tree_width: Option<f32>,
     /// The folder the file tree showed (it may have followed a terminal).
     pub tree_root: Option<PathBuf>,
+    /// The AI agent's panel in the Code view, if it was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_panel: Option<AgentPanelState>,
     pub terminals: Option<TabsState>,
     pub code: Option<TabsState>,
+}
+
+/// The panel with the AI agents beside the code.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AgentPanelState {
+    pub shown: bool,
+    /// Under the code instead of at its right.
+    pub below: bool,
+    pub width: f32,
+    pub height: f32,
 }
 
 /// Which of the two views.
@@ -328,7 +341,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
 // ----- Notebooks ----------------------------------------------------------------------
 
 /// The Notes view's notebooks, shared by every project and window: the
-/// one shown, the ones chosen before, and each one's open page tabs.
+/// one shown, the ones chosen before, and each one's pinned and open pages.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Notebooks {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,10 +349,22 @@ pub struct Notebooks {
     #[serde(default)]
     pub known: Vec<PathBuf>,
     #[serde(default)]
-    pub tabs: std::collections::BTreeMap<PathBuf, Vec<String>>,
+    pub pinned: std::collections::BTreeMap<PathBuf, Vec<String>>,
     /// Each notebook's open page.
     #[serde(default)]
     pub open: std::collections::BTreeMap<PathBuf, String>,
+    /// The Notes list shows the recent notes (else the folders), and which
+    /// folders of each notebook are unfolded.
+    #[serde(default)]
+    pub recent_notes: bool,
+    #[serde(default)]
+    pub unfolded: std::collections::BTreeMap<PathBuf, Vec<String>>,
+    /// The note is a narrow column in the middle, not as wide as the window.
+    #[serde(default)]
+    pub narrow_page: bool,
+    /// The tasks of the TODO view there was are in the notes now.
+    #[serde(default)]
+    pub tasks_copied: bool,
 }
 
 /// Where [`Notebooks`] is kept.
@@ -377,13 +402,13 @@ mod tests {
         update_notebooks(&path, |notebooks| {
             notebooks.current = Some(PathBuf::from("/n/Work"));
             notebooks.known.push(PathBuf::from("/n/Work"));
-            notebooks.tabs.insert(PathBuf::from("/n/Work"), vec!["A".into(), "A:B".into()]);
+            notebooks.pinned.insert(PathBuf::from("/n/Work"), vec!["A".into(), "A:B".into()]);
         })
         .unwrap();
         let notebooks = update_notebooks(&path, |notebooks| notebooks.known.push(PathBuf::from("/n/Home"))).unwrap();
         assert_eq!(load_notebooks(&path), notebooks);
         assert_eq!(notebooks.known.len(), 2);
-        assert_eq!(notebooks.tabs[Path::new("/n/Work")], ["A", "A:B"]);
+        assert_eq!(notebooks.pinned[Path::new("/n/Work")], ["A", "A:B"]);
     }
 
     fn terminal(cwd: &str) -> PaneState {
@@ -472,6 +497,7 @@ mod tests {
             file_tree_width: Some(320.0),
             notes_tree_width: Some(360.0),
             tree_root: None,
+            agent_panel: Some(AgentPanelState { shown: true, below: false, width: 440.0, height: 280.0 }),
             terminals: capture_tabs(&sample_tabs(), |_| {
                 Some(PaneState::Terminal {
                     cwd: None,

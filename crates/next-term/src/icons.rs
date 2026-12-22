@@ -10,7 +10,9 @@ pub enum Icon {
     Code,
     Changes,
     History,
-    Todo,
+    /// A tick, a pin.
+    Check,
+    Pin,
     Notes,
     Invest,
     Sidebar,
@@ -18,6 +20,16 @@ pub enum Icon {
     Network,
     Plus,
     ChevronDown,
+    ChevronUp,
+    ChevronRight,
+    Search,
+    More,
+    /// An AI agent.
+    Agent,
+    Close,
+    /// A window with a part at the right, or below.
+    PanelRight,
+    PanelBelow,
 }
 
 /// An `<svg>` around `$shapes`.
@@ -42,9 +54,8 @@ impl Icon {
                 r#"<circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="5.5" r="1.5"/><path d="M4.5 5v6M11.5 7c0 2.5-4 2-6 4"/>"#
             ),
             Icon::History => drawing!(r#"<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/>"#),
-            Icon::Todo => {
-                drawing!(r#"<path d="M2 4.5l1.5 1.5L6 3M2 11l1.5 1.5L6 9.5M8.5 4.5H14M8.5 11H14"/>"#)
-            }
+            Icon::Check => drawing!(r#"<path d="M3 8.5l3.5 3.5L13 4.5"/>"#),
+            Icon::Pin => drawing!(r#"<path d="M5.5 2h5M6.5 2v4.5L4 9.5h8L9.5 6.5V2M8 9.5V14"/>"#),
             Icon::Notes => drawing!(r#"<path d="M3.5 2h6.5l2.5 2.5V14h-9zM6 7h4.5M6 9.5h4.5M6 12h2.5"/>"#),
             Icon::Invest => drawing!(r#"<path d="M2 12l4-4 2.5 2.5L14 5M10.5 5H14v3.5"/>"#),
             Icon::Sidebar => {
@@ -57,8 +68,21 @@ impl Icon {
                 r#"<rect x="5.5" y="2" width="5" height="4" rx="0.5"/><rect x="1.5" y="10" width="5" height="4" rx="0.5"/><rect x="9.5" y="10" width="5" height="4" rx="0.5"/><path d="M8 6v2M4 10V8h8v2"/>"#
             ),
             Icon::Plus => drawing!(r#"<path d="M8 3.5v9M3.5 8h9"/>"#),
+            Icon::ChevronUp => drawing!(r#"<path d="M4 9.5l4-4 4 4"/>"#),
             Icon::ChevronDown => drawing!(r#"<path d="M4 6.5l4 4 4-4"/>"#),
+            Icon::ChevronRight => drawing!(r#"<path d="M6.5 4l4 4-4 4"/>"#),
+            Icon::Search => drawing!(r#"<circle cx="7" cy="7" r="4"/><path d="M10 10l3.5 3.5"/>"#),
+            Icon::More => drawing!(r#"<path d="M3.5 8h.01M8 8h.01M12.5 8h.01"/>"#),
+            Icon::Close => drawing!(r#"<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>"#),
+            Icon::PanelRight => drawing!(r#"<path d="M2.5 3h11v10h-11zM9.5 3v10"/>"#),
+            Icon::PanelBelow => drawing!(r#"<path d="M2.5 3h11v10h-11zM2.5 9h11"/>"#),
+            Icon::Agent => drawing!(r#"<path d="M8 2.5l1.4 4.1 4.1 1.4-4.1 1.4L8 13.5 6.6 9.4 2.5 8l4.1-1.4z"/>"#),
         }
+    }
+
+    /// The icon at another size than the usual 16 px.
+    pub fn draw_sized(self, color: Rgba, size: f32) -> Svg {
+        self.draw(color).size(px(size))
     }
 
     /// The icon, in `color`.

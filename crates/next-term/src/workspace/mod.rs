@@ -31,8 +31,9 @@
 //! - each pane view (`TerminalView`, `EditorView`) handles its own keys,
 //!   mouse and drawing.
 //!
-//! Like Terminator, each pane has a small title bar: highlighted when the
-//! pane is focused and red while broadcasting.
+//! Each pane is a surface of its own on a darker ground, with a title. The
+//! focused one is lighter, with a ring; while broadcasting, every terminal
+//! has a red one.
 //!
 //! Larger parts live in their own files:
 //! - [`session`]: saving the layout on the way out and restoring it at
@@ -43,30 +44,38 @@
 //! - [`project`]: the project commands (`SPC p`);
 //! - [`rename`]: naming terminals (double-click on the title);
 //! - [`agent`]: giving part of a file to an AI agent;
-//! - [`appearance`]: switching colour themes.
+//! - [`appearance`]: switching colour themes;
+//! - [`attention`]: which terminals wait for you;
+//! - [`status`]: the status bar at the bottom;
+//! - [`start`]: what a view with nothing open shows.
 
 mod agent;
 mod appearance;
+mod attention;
 mod bar;
 mod changes;
 mod history;
 mod menus;
 mod notes;
-mod todo;
+mod quick_note;
+mod agent_panel;
 mod invest;
 mod project;
 mod rename;
 mod route;
 mod session;
+mod start;
+mod status;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeystrokeEvent, ParentElement as _, Pixels, Point,
-    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+    Render, Rgba, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use nt_config::Config;
 use nt_editor::Keymap;
@@ -75,6 +84,7 @@ use nt_project::project_root_of;
 use nt_syntax::SyntaxSet;
 use nt_workspace::{Axis, Direction, Node, PaneId, Tabs, ViewKind, Views};
 
+use crate::resize::Resize;
 use crate::actions::{
     AlternateFile,
     BalanceSplits, BroadcastAll, BroadcastOff, ClosePane, CommandPalette, FindFile, FocusDown,
@@ -87,7 +97,6 @@ use crate::actions::{
 };
 use crate::changes::ChangesView;
 use crate::history::HistoryView;
-use crate::todo_view::TodoView;
 use crate::invest_view::InvestView;
 use crate::chrome;
 use crate::context_menu::ContextMenu;
@@ -97,7 +106,7 @@ use crate::font::FontSettings;
 use crate::leader::{self, LeaderKey, Step};
 use crate::picker::{PickTarget, Picker, PickerEvent, PickerItem, PickerKind};
 use crate::system_monitor::SystemMonitor;
-pub use agent::Excerpt;
+pub use agent::{Excerpt, fenced, printable};
 use rename::RenamePlace;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 
@@ -174,6 +183,16 @@ pub struct Workspace {
     next_pane_id: u64,
     /// When true, typing in any terminal goes to all of them.
     broadcasting: bool,
+    /// Terminals that rang the bell and weren't looked at since, oldest
+    /// first (see `attention.rs`).
+    waiting: Vec<attention::Waiting>,
+    _activation_subscription: Subscription,
+    /// The agents of the settings that are installed (for the start page).
+    installed_agents: Vec<nt_config::AgentConfig>,
+    /// The AI agent beside the code.
+    agent_panel: agent_panel::AgentPanel,
+    /// Whether the file tree has the keyboard, as of this frame.
+    tree_focused: bool,
     /// The project file tree shown on the left.
     file_tree: Entity<FileTreeView>,
     /// Whether the file tree is shown (in the Code view; it's always shown
@@ -247,16 +266,13 @@ pub struct Workspace {
     /// The History view (commits, like gitk), and whether it's shown.
     history: Entity<HistoryView>,
     showing_history: bool,
-    /// The TODO view (tasks of TODO.md and code TODOs), and whether it's
-    /// shown in place of the panes.
-    todo: Entity<TodoView>,
-    showing_todo: bool,
-    _todo_subscription: Subscription,
     /// The notebook (Zim), whether it's shown, and the note waiting for
     /// a page to be picked (with how many lines it has).
     notes: Entity<crate::notes_view::NotesView>,
     showing_notes: bool,
     pending_note: Option<(String, usize)>,
+    /// The note being written over what you're doing.
+    quick_note: Option<quick_note::QuickNoteBox>,
     _notes_subscription: Subscription,
     /// The Investments view, if turned on in the settings.
     invest: Option<Entity<InvestView>>,
@@ -285,17 +301,9 @@ impl Workspace {
             cx.new(|cx| HistoryView::new(&project_root, FontSettings::from_config(config), cx));
         let history_subscription = cx.subscribe_in(&history, window, Self::on_history_event);
         let syntax = Arc::new(SyntaxSet::new());
-        let todo = cx.new(|cx| TodoView::new(&nt_project::project_root_of(&project_root), cx));
-        let todo_subscription = cx.subscribe_in(&todo, window, Self::on_todo_event);
         let notes = {
-            let settings = crate::notes_view::EditorSettings {
-                font: FontSettings::from_config(config),
-                syntax: syntax.clone(),
-                show_whitespace: config.editor.render_whitespace,
-                keymap: Keymap::parse(&config.editor.keymap).unwrap_or(Keymap::VsCode),
-            };
             let notebook = crate::notebook::Notebook::new(crate::notes_view::starting_root(config.notebook.as_deref()));
-            cx.new(|cx| crate::notes_view::NotesView::new(notebook, settings, cx))
+            cx.new(|cx| crate::notes_view::NotesView::new(notebook, FontSettings::from_config(config).family, cx))
         };
         let notes_subscription = cx.subscribe_in(&notes, window, Self::on_notes_event);
         let route = cx.new(crate::route_view::RouteView::new);
@@ -306,6 +314,9 @@ impl Workspace {
             .then(|| cx.new(|cx| InvestView::new(&config.investments, cx)));
         let invest_subscription =
             invest.as_ref().map(|invest| cx.subscribe_in(invest, window, Self::on_invest_event));
+
+        // Coming back to the window, the shown terminal is looked at again.
+        let activation_subscription = cx.observe_window_activation(window, |_, _, cx| cx.notify());
 
         // Sees every keystroke before key bindings do, for the leader.
         let this = cx.entity().downgrade();
@@ -324,6 +335,11 @@ impl Workspace {
             panes: HashMap::new(),
             next_pane_id: 1,
             broadcasting: false,
+            waiting: Vec::new(),
+            _activation_subscription: activation_subscription,
+            installed_agents: start::installed_agents(&config.agents),
+            agent_panel: agent_panel::AgentPanel::new(cx),
+            tree_focused: false,
             file_tree,
             file_tree_visible: true,
             sidebar_width: SIDEBAR_WIDTH,
@@ -358,12 +374,10 @@ impl Workspace {
             _changes_subscription: changes_subscription,
             history,
             showing_history: false,
-            todo,
-            showing_todo: false,
-            _todo_subscription: todo_subscription,
             notes,
             showing_notes: false,
             pending_note: None,
+            quick_note: None,
             _notes_subscription: notes_subscription,
             invest,
             showing_invest: false,
@@ -457,7 +471,7 @@ impl Workspace {
             cx.subscribe_in(
                 &view,
                 window,
-                move |this, _, event, window, cx| match event {
+                move |this, editor, event, window, cx| match event {
                     EditorViewEvent::Focused => this.on_pane_clicked(id, cx),
                     EditorViewEvent::TitleChanged => cx.notify(),
                     EditorViewEvent::Close => this.close_pane(id, window, cx),
@@ -465,8 +479,11 @@ impl Workspace {
                         this.show_editor_menu(id, *position, window, cx)
                     }
                     EditorViewEvent::Notify(toast) => this.show_toast(toast.clone(), cx),
+                    EditorViewEvent::Ask { excerpt, question } => {
+                        this.ask_agent(editor.clone(), excerpt.clone(), question.clone(), window, cx)
+                    }
                     EditorViewEvent::PasteImage(_) => {
-                        this.show_toast(crate::toast::Toast::failed("Pictures can be pasted into Notes pages"), cx)
+                        this.show_toast(crate::toast::Toast::failed("Pictures can be pasted into notes"), cx)
                     }
                 },
             );
@@ -512,6 +529,8 @@ impl Workspace {
                 }
             }
             TerminalViewEvent::Exited => self.close_pane(id, window, cx),
+            TerminalViewEvent::Bell => self.on_bell(id, window, cx),
+            TerminalViewEvent::OpenFile(file) => self.open_file_ref(id, file.clone(), window, cx),
             TerminalViewEvent::ContextMenu(position) => {
                 self.show_terminal_menu(id, *position, window, cx)
             }
@@ -734,12 +753,8 @@ impl Workspace {
         };
         // A line of the open notes page: there, not in a Code tab.
         if self.showing_notes && self.notes.read(cx).page_path().as_ref() == Some(&path) {
-            if let Some(editor) = self.notes.read(cx).editor().cloned() {
-                let (line, column) = position.unwrap_or((0, 0));
-                editor.update(cx, |editor, cx| editor.go_to(Position::new(line, column), cx));
-                window.focus(&editor.focus_handle(cx), cx);
-            }
-            return;
+            let line = position.map_or(0, |(line, _)| line);
+            return self.notes.update(cx, |notes, cx| notes.go_to_line(line, window, cx));
         }
         let Some(editor) = self.open_file(path, window, cx) else {
             return;
@@ -784,10 +799,10 @@ impl Workspace {
 
     // ----- Focus and closing -----------------------------------------------------------
 
-    /// Whether a view filling the window is shown (Changes, History, TODO)
+    /// Whether a view filling the window is shown (Changes, History, Notes)
     /// instead of the Terminals or Code view.
     fn in_full_view(&self) -> bool {
-        self.showing_changes || self.showing_history || self.showing_todo || self.showing_notes || self.showing_invest
+        self.showing_changes || self.showing_history || self.showing_notes || self.showing_invest
     }
 
     /// Gives keyboard focus to the shown view's focused pane, and updates
@@ -800,10 +815,6 @@ impl Workspace {
         }
         if self.showing_history {
             window.focus(&self.history.focus_handle(cx), cx);
-            return cx.notify();
-        }
-        if self.showing_todo {
-            window.focus(&self.todo.focus_handle(cx), cx);
             return cx.notify();
         }
         if self.showing_notes {
@@ -906,6 +917,7 @@ impl Workspace {
         self.views.remove_pane(id);
         // Dropping the view ends its terminal session, if it has one.
         self.panes.remove(&id);
+        self.waiting.retain(|waiting| waiting.pane != id);
         if self.views.is_empty() {
             return cx.quit();
         }
@@ -955,7 +967,9 @@ impl Workspace {
         let Some(sequence) = &mut self.leader else {
             // Not in a sequence: Space where it's free, or the second
             // leader key anywhere, starts one (not over a popup picker).
-            let space_is_free = event.context_stack.iter().any(|context| {
+            // The commit message is inside the Changes view: there it's text.
+            let typing = event.context_stack.iter().any(|context| context.contains("TextArea"));
+            let space_is_free = !typing && event.context_stack.iter().any(|context| {
                 context.contains("vim_normal")
                     || context.contains("FileTree")
                     || context.contains("ChangesList")
@@ -1035,6 +1049,8 @@ impl Workspace {
             if let Some(pane) = pane {
                 self.on_pane_clicked(pane, cx);
             }
+            self.focus_after_menu(pane, window, cx);
+            return true;
         } else {
             return false;
         }
@@ -1122,9 +1138,9 @@ impl Workspace {
 
     /// `SPC p f`: fuzzy-find a file in the project.
     fn find_file(&mut self, _: &FindFile, window: &mut Window, cx: &mut Context<Self>) {
-        // In the notebook: its pages.
+        // In the notebook: its notes.
         if self.showing_notes {
-            return self.find_notes_page(window, cx);
+            return self.notes.update(cx, |notes, cx| notes.find(window, cx));
         }
         let root = self.project_root.clone();
         let picker = cx.new(|cx| Picker::files(root, cx));
@@ -1133,9 +1149,9 @@ impl Workspace {
 
     /// `SPC /`: search text in every project file.
     fn search_project(&mut self, _: &SearchProject, window: &mut Window, cx: &mut Context<Self>) {
-        // In the notebook: search all its pages.
+        // In the notebook: all its notes.
         if self.showing_notes {
-            return self.notes.update(cx, |notes, cx| notes.search_pages(window, cx));
+            return self.notes.update(cx, |notes, cx| notes.find(window, cx));
         }
         let root = self.project_root.clone();
         // Text selected in the focused editor is what's looked for.
@@ -1187,13 +1203,10 @@ impl Workspace {
 
     /// `SPC s s`: search the lines of the focused editor's file.
     fn search_buffer(&mut self, _: &SearchBuffer, window: &mut Window, cx: &mut Context<Self>) {
-        // In the notebook: the open page.
-        let view = if self.showing_notes {
-            self.notes.read(cx).editor().cloned()
-        } else {
-            self.views.focused_pane().and_then(|id| self.editor(id))
-        };
-        let Some(view) = view else {
+        if self.showing_notes {
+            return self.notes.update(cx, |notes, cx| notes.find(window, cx));
+        }
+        let Some(view) = self.views.focused_pane().and_then(|id| self.editor(id)) else {
             return;
         };
         let (path, text) = {
@@ -1227,8 +1240,8 @@ impl Workspace {
                 PickerEvent::Picked(PickTarget::Command(index)) => {
                     this.focus_active_pane(window, cx);
                     // Runs in the focused pane, like typing its keys.
-                    let binding = &leader::BINDINGS[*index];
-                    window.dispatch_action((binding.action)(), cx);
+                    let command = &leader::commands()[*index];
+                    window.dispatch_action((command.action)(), cx);
                 }
                 PickerEvent::Picked(PickTarget::Tab(pane)) => {
                     let pane = *pane;
@@ -1238,7 +1251,6 @@ impl Workspace {
                         }
                     });
                 }
-                PickerEvent::Picked(PickTarget::Agent(pane)) => this.send_to_agent_in(*pane, window, cx),
                 PickerEvent::Picked(PickTarget::NotesPage(page)) => this.notes_page_picked(&page.clone(), window, cx),
                 PickerEvent::Picked(PickTarget::Folder(folder)) => {
                     this.reveal_in_tree(&folder.clone(), window, cx);
@@ -1342,6 +1354,10 @@ impl Workspace {
     }
 
     fn close_focused_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
+        // Beside the code, the agent goes on without its panel.
+        if self.agent_panel_visible() && self.agent_panel.focused {
+            return self.hide_agent_panel(window, cx);
+        }
         let Some(focused) = self.views.focused_pane() else {
             return;
         };
@@ -1394,14 +1410,14 @@ impl Workspace {
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.showing_notes {
-            return self.notes.update(cx, |notes, cx| notes.cycle_tab(1, window, cx));
+            return self.notes.update(cx, |notes, cx| notes.next_note(1, window, cx));
         }
         self.update_tabs(window, cx, |tabs| tabs.select_next());
     }
 
     fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.showing_notes {
-            return self.notes.update(cx, |notes, cx| notes.cycle_tab(-1, window, cx));
+            return self.notes.update(cx, |notes, cx| notes.next_note(-1, window, cx));
         }
         self.update_tabs(window, cx, |tabs| tabs.select_previous());
     }
@@ -1428,14 +1444,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The agent's panel is past the panes at one side.
+        let (to_panel, back) =
+            if self.agent_panel.below { (Direction::Down, Direction::Up) } else { (Direction::Right, Direction::Left) };
+        if self.agent_panel_visible() && self.agent_panel.focused {
+            if direction == back {
+                self.focus_active_pane(window, cx);
+            }
+            return;
+        }
+        if self.showing_history {
+            if direction == to_panel {
+                self.focus_panel(window, cx);
+            }
+            return;
+        }
+        let mut moved = false;
         self.update_tabs(window, cx, |tabs| {
             let tab = tabs.active_mut();
             // While maximised only one pane is visible; moving would focus
             // an invisible pane.
             if !tab.zoomed {
-                tab.focus_direction(direction);
+                moved = tab.focus_direction(direction);
             }
         });
+        if !moved && direction == to_panel && self.agent_panel_visible() {
+            self.focus_panel(window, cx);
+        }
     }
 
     fn focus_next_pane(&mut self, _: &FocusNextPane, window: &mut Window, cx: &mut Context<Self>) {
@@ -1565,22 +1600,6 @@ impl Workspace {
             .unwrap_or_else(|| DEFAULT_TITLE.to_string())
     }
 
-    /// What an empty view shows instead of panes.
-    fn render_empty_view(&self) -> AnyElement {
-        let hint = match self.views.active_kind() {
-            ViewKind::Terminals => "No terminals. Ctrl+Shift+T opens one.",
-            ViewKind::Code => "Open a file from the tree (Enter), or Ctrl+Shift+Space for the terminals.",
-        };
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(chrome::hint_text())
-            .child(hint)
-            .into_any_element()
-    }
-
     /// Renders a layout node: a pane, or a split of child nodes. `path` is
     /// where the node is in the tree (see `PaneTree::set_divider`).
     fn render_node(
@@ -1638,6 +1657,7 @@ impl Workspace {
                 let middle = before - split.ratios[index - 1] / 2.0 + ratio / 2.0;
                 container = container.child(render_split_divider(
                     split.axis,
+                    self.pane_gap(),
                     &path,
                     index - 1,
                     middle,
@@ -1662,49 +1682,102 @@ impl Workspace {
         container.into_any_element()
     }
 
-    /// One pane: a Terminator-style title bar above the pane's view.
+    /// The space between panes, from the settings.
+    fn pane_gap(&self) -> Pixels {
+        px(self.config.appearance.pane_gap.clamp(2.0, 16.0))
+    }
+
+    /// One pane: its title above its view, on a surface of its own.
     fn render_pane(&self, id: PaneId, is_focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(pane) = self.panes.get(&id) else {
             return div().into_any_element();
         };
         let is_terminal = matches!(pane.view, PaneView::Terminal(_));
-        let (background, text) = if self.broadcasting && is_terminal {
-            (chrome::broadcast(), chrome::text_on_accent())
-        } else if is_focused {
-            (chrome::accent(), chrome::text_on_accent())
+        let receiving = self.broadcasting && is_terminal;
+        let waiting = self.waiting.iter().find(|waiting| waiting.pane == id);
+        let alone = self.views.active_tabs().is_some_and(|tabs| tabs.active().tree.panes().len() == 1);
+        // The ring says which of several places typing goes to: with a
+        // single one there's nothing to tell apart.
+        let tree_shown =
+            self.views.active_kind() == ViewKind::Code && (self.file_tree_visible || self.agent_panel.shown);
+        let lit = receiving || (is_focused && !self.tree_focused && !self.agent_panel.focused);
+        let ring: Option<Rgba> = if receiving {
+            Some(chrome::broadcast())
         } else {
-            (chrome::bar_background(), chrome::bar_text())
+            (lit && (!alone || tree_shown)).then(chrome::accent)
+        };
+
+        // What's special about this terminal, else nothing.
+        let note = if receiving {
+            Some(div().text_color(chrome::broadcast()).child("Receiving"))
+        } else {
+            waiting.map(|waiting| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_color(chrome::attention())
+                    .child(chrome::attention_dot())
+                    .child(waiting.label())
+            })
         };
         let title = match self.render_rename(id, RenamePlace::TitleBar, cx) {
             Some(input) => input,
-            None => div().truncate().child(pane.view.title(cx)).into_any_element(),
+            None => render_pane_title(&pane.view.title(cx), !is_terminal, lit),
         };
         let title_bar = div()
             .id(("title-bar", id.0))
             .flex()
             .items_center()
             .flex_shrink_0()
+            .gap_2()
             .h(chrome::TITLE_BAR_HEIGHT)
-            .px_2()
-            .bg(background)
-            .text_color(text)
+            .px(px(10.0))
+            .text_color(if lit { chrome::text() } else { chrome::bar_text() })
             .text_xs()
-            .child(title)
+            .child(div().flex_1().min_w_0().child(title))
+            .children(note.map(|note| note.flex_shrink_0()))
             // Double-click: name the terminal.
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() == 2 {
                     this.start_rename(id, RenamePlace::TitleBar, window, cx);
                 }
             }));
+        // A tab's only terminal is already named by the tab.
+        let show_title = !(is_terminal && alone && !self.broadcasting);
 
-        div()
+        chrome::surface()
             .flex()
             .flex_col()
             .size_full()
-            .child(title_bar)
+            .bg(chrome::pane_background(lit))
+            // Always there, so that the focus doesn't resize the program.
+            .border_1()
+            .border_color(ring.unwrap_or_else(|| chrome::pane_background(lit)))
+            .when(show_title, |surface| surface.child(title_bar))
+            .when(!show_title, |surface| surface.child(div().flex_shrink_0().h(px(6.0))))
             .child(div().flex_1().min_h_0().child(pane.view.element()))
             .into_any_element()
     }
+}
+
+/// A pane's title. Files: the folders quietly, then the name.
+fn render_pane_title(title: &str, is_file: bool, lit: bool) -> AnyElement {
+    let split = if is_file { title.rfind('/').map_or(0, |slash| slash + 1) } else { 0 };
+    let (folders, name) = title.split_at(split);
+    div()
+        .flex()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .child(div().flex_shrink(1.0).min_w_0().truncate().text_color(chrome::hint_text()).child(folders.to_string()))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(lit, |name| name.font_weight(gpui::FontWeight::MEDIUM))
+                .child(name.to_string()),
+        )
+        .into_any_element()
 }
 
 /// A one-line tooltip: a tab's full path, a button's name and shortcut.
@@ -1733,34 +1806,42 @@ struct DividerDrag {
     divider: usize,
 }
 
-/// How wide the invisible strip over a pane divider is, to grab it.
+/// How wide the strip over a gap between panes is at least, to grab it.
 const DIVIDER_HANDLE_SIZE: f32 = 6.0;
 
-/// The line between two panes of a split, with a wider invisible strip
-/// over it that can be dragged to resize them. `middle` is where the
+/// The gap between two panes of a split, which can be dragged to resize
+/// them (over it, a line shows where). `middle` is where the
 /// divider goes on a double-click (halfway between its neighbours).
 fn render_split_divider(
     axis: Axis,
+    gap: Pixels,
     path: &[usize],
     divider: usize,
     middle: f32,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let offset = px((f32::from(chrome::DIVIDER_THICKNESS) - DIVIDER_HANDLE_SIZE) / 2.0);
+    let size = gap.max(px(DIVIDER_HANDLE_SIZE));
+    let offset = (gap - size) / 2.0;
     let id = ElementId::Name(format!("divider-{path:?}-{divider}").into());
-    let handle = div().id(id).absolute();
+    let group = gpui::SharedString::from(format!("divider-group-{path:?}-{divider}"));
+    let grip = div().rounded_full().group_hover(group.clone(), |grip| grip.bg(chrome::accent()));
+    let grip = match axis {
+        Axis::Horizontal => grip.w(px(2.0)).h_full(),
+        Axis::Vertical => grip.h(px(2.0)).w_full(),
+    };
+    let handle = div().id(id).group(group).absolute().flex().items_center().justify_center().child(grip);
     let handle = match axis {
         Axis::Horizontal => handle
             .top_0()
             .bottom_0()
             .left(offset)
-            .w(px(DIVIDER_HANDLE_SIZE))
+            .w(size)
             .cursor_col_resize(),
         Axis::Vertical => handle
             .left_0()
             .right_0()
             .top(offset)
-            .h(px(DIVIDER_HANDLE_SIZE))
+            .h(size)
             .cursor_row_resize(),
     };
     let drag = DividerDrag {
@@ -1781,23 +1862,13 @@ fn render_split_divider(
                 cx.notify();
             }
         }));
-    let line = div().flex_shrink_0().relative().bg(chrome::divider());
+    let space = div().flex_shrink_0().relative();
     match axis {
-        Axis::Horizontal => line.w(chrome::DIVIDER_THICKNESS).h_full(),
-        Axis::Vertical => line.h(chrome::DIVIDER_THICKNESS).w_full(),
+        Axis::Horizontal => space.w(gap).h_full(),
+        Axis::Vertical => space.h(gap).w_full(),
     }
     // Drawn after the panes, so the strip is above them on both sides.
     .child(gpui::deferred(handle))
-    .into_any_element()
-}
-
-/// The line between two split children.
-fn render_divider(axis: Axis) -> AnyElement {
-    let line = div().flex_shrink_0().bg(chrome::divider());
-    match axis {
-        Axis::Horizontal => line.w(chrome::DIVIDER_THICKNESS).h_full(),
-        Axis::Vertical => line.h(chrome::DIVIDER_THICKNESS).w_full(),
-    }
     .into_any_element()
 }
 
@@ -1854,9 +1925,11 @@ fn render_leader_hints(label: &str, sequence: &str) -> AnyElement {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_tree_with_file(cx);
+        let agent = self.panel_agent().and_then(|pane| self.panes.get(&pane));
+        self.agent_panel.focused = agent.is_some_and(|pane| pane.view.focus_handle(cx).contains_focused(window, cx));
+        self.note_looked_at(window);
+        self.tree_focused = self.file_tree.focus_handle(cx).contains_focused(window, cx);
         self.keep_shown_tab_in_view(window, cx);
-        // Top to bottom: the view bar, then the shown view. The Code view
-        // has the file tree on its left.
         // In VS Code mode, while the Code view is shown, its shortcuts
         // (Ctrl+P, Ctrl+Shift+P, ...) work wherever the focus is in it:
         // with no file open, in the file tree, ... (see actions.rs).
@@ -1873,9 +1946,9 @@ impl Render for Workspace {
         let root = div()
             .key_context(context)
             .flex()
-            .flex_col()
+            .flex_row()
             .size_full()
-            .bg(chrome::window_background())
+            .bg(chrome::ground())
             .on_action(cx.listener(Self::split_horizontally))
             .on_action(cx.listener(Self::split_vertically))
             .on_action(cx.listener(Self::close_focused_pane))
@@ -1912,7 +1985,6 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_keymap))
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(Self::toggle_history))
-            .on_action(cx.listener(Self::toggle_todo))
             .on_action(cx.listener(Self::toggle_investments))
             .on_action(cx.listener(Self::toggle_investments_tab))
             .on_action(cx.listener(Self::choose_internet_route))
@@ -1962,58 +2034,75 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::send_to_agent))
             .on_action(cx.listener(Self::add_to_notes))
             .on_action(cx.listener(Self::toggle_notes))
-            .on_action(cx.listener(Self::open_in_zim))
+            .on_action(cx.listener(Self::open_quick_note))
             .on_action(cx.listener(Self::export_notes))
-            .child(self.render_view_bar(cx));
+            .on_action(cx.listener(Self::toggle_agent_panel))
+            .on_action(cx.listener(Self::focus_agent))
+            .on_action(cx.listener(Self::next_waiting));
 
-        let mut body = div().flex().flex_row().flex_1().min_h_0().relative();
-        if self.showing_changes {
-            // The Changes view replaces the panes and the tree.
-            body = body.child(div().size_full().child(self.changes.clone()));
-            return self.render_overlays(root.relative().child(body), cx);
-        }
-        if self.showing_history {
-            body = body.child(div().size_full().child(self.history.clone()));
-            return self.render_overlays(root.relative().child(body), cx);
-        }
-        if self.showing_todo {
-            body = body.child(div().size_full().child(self.todo.clone()));
-            return self.render_overlays(root.relative().child(body), cx);
-        }
-        if self.showing_notes {
-            body = body.child(div().size_full().child(self.notes.clone()));
-            return self.render_overlays(root.relative().child(body), cx);
-        }
-        if self.showing_invest
+        let full_view: Option<AnyElement> = if self.showing_changes {
+            // Made of several surfaces of its own.
+            Some(self.changes.clone().into_any_element())
+        } else if self.showing_history {
+            let history = chrome::surface().flex_1().min_w_0().min_h_0().child(self.history.clone());
+            // The agent beside it, as in the Code view.
+            let panel = self.agent_panel_visible().then(|| self.render_agent_panel(cx));
+            let body = div().flex().size_full().when(self.agent_panel.below, |body| body.flex_col());
+            Some(body.child(history).children(panel.into_iter().flatten()).into_any_element())
+        } else if self.showing_notes {
+            Some(chrome::surface().size_full().child(self.notes.clone()).into_any_element())
+        } else if self.showing_invest
             && let Some(invest) = &self.invest
         {
-            body = body.child(div().size_full().child(invest.clone()));
-            return self.render_overlays(root.relative().child(body), cx);
-        }
+            Some(chrome::surface().size_full().child(invest.clone()).into_any_element())
+        } else {
+            None
+        };
+        // The views at the left; beside them the tabs, what's shown, and
+        // the status bar.
+        let mut column = div().flex().flex_col().flex_1().min_w_0().h_full().pr(self.pane_gap());
+        column = match full_view {
+            Some(view) => column.pt(self.pane_gap()).child(div().flex_1().min_h_0().child(view)),
+            None => column.child(self.render_tab_bar(cx)).child(self.render_panes(cx)),
+        };
+        let root = root.relative().child(self.render_view_bar(cx)).child(column.child(self.render_status_bar(cx)));
+        self.render_overlays(root, cx)
+    }
+}
+
+impl Workspace {
+    /// The Terminals or Code view: the file tree, if shown, and the panes
+    /// of the shown tab.
+    fn render_panes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let gap = self.pane_gap();
+        let mut body = div().flex().flex_row().flex_1().min_h_0().relative();
         let tabs = self.views.active_tabs();
         let show_tree = self.views.active_kind() == ViewKind::Code
             && (self.file_tree_visible || tabs.is_none());
         if show_tree {
-            body = body
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(self.sidebar_width))
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(self.render_project_header(cx))
-                        // The tree fills what's left under the header (a box
-                        // with a definite size, so its list gets a height).
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .relative()
-                                .child(div().absolute().top_0().left_0().size_full().child(self.file_tree.clone())),
-                        ),
-                )
-                .child(render_divider(Axis::Horizontal));
+            let ring = if self.tree_focused { chrome::accent() } else { chrome::bar_background() };
+            body = body.child(
+                chrome::surface()
+                    .flex_shrink_0()
+                    .w(px(self.sidebar_width))
+                    .mr(gap)
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(chrome::bar_background())
+                    .border_1()
+                    .border_color(ring)
+                    .child(self.render_project_header(cx))
+                    // The tree fills what's left under the header (a box
+                    // with a definite size, so its list gets a height).
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .child(div().absolute().top_0().left_0().size_full().child(self.file_tree.clone())),
+                    ),
+            );
         }
 
         // The main column: error line, then the active tab.
@@ -2038,16 +2127,20 @@ impl Render for Workspace {
                     self.render_node(tab.tree.root(), tab.focused(), Vec::new(), cx)
                 }
             }
-            None => self.render_empty_view(),
+            None => self.render_start(cx),
         };
         main = main.child(div().flex_1().min_h_0().child(content));
-        body = body.child(main);
+        let panel = self.agent_panel_visible().then(|| self.render_agent_panel(cx));
+        body = match (panel, self.agent_panel.below) {
+            (Some(panel), true) => body.child(main.children(panel)),
+            (Some(panel), false) => body.child(main).children(panel),
+            (None, _) => body.child(main),
+        };
         if show_tree {
             // Added last so it's above the panes next to the edge.
             body = body.child(self.render_sidebar_handle(cx));
         }
-        let root = root.relative().child(body);
-        self.render_overlays(root, cx)
+        body.into_any_element()
     }
 }
 
@@ -2055,7 +2148,7 @@ impl Workspace {
     /// The strip over the file tree's right edge: drag it to make the tree
     /// narrower or wider; double-click it to go back to the default width.
     fn render_sidebar_handle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let edge = self.sidebar_width + f32::from(chrome::DIVIDER_THICKNESS) / 2.0;
+        let edge = self.sidebar_width + f32::from(self.pane_gap()) / 2.0;
         div()
             .id("file-tree-resize")
             .absolute()
@@ -2064,15 +2157,18 @@ impl Workspace {
             .left(px(edge - SIDEBAR_HANDLE_WIDTH / 2.0))
             .w(px(SIDEBAR_HANDLE_WIDTH))
             .cursor_col_resize()
-            .on_drag(SidebarResize, |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.new(|_| gpui::Empty)
-            })
+            .on_drag(Resize::<SidebarResize>::new(self.sidebar_width), Resize::begin)
             .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<SidebarResize>, window, cx| {
+                |this, event: &DragMoveEvent<Resize<SidebarResize>>, window, cx| {
                     let window_width = f32::from(window.viewport_size().width);
-                    let max = (window_width - SIDEBAR_MIN_REMAINING).max(SIDEBAR_MIN_WIDTH);
-                    let width = f32::from(event.event.position.x).clamp(SIDEBAR_MIN_WIDTH, max);
+                    // The agent's panel at the right keeps its room.
+                    let panel = if this.agent_panel_visible() && !this.agent_panel.below {
+                        this.agent_panel.width
+                    } else {
+                        0.0
+                    };
+                    let max = (window_width - panel - SIDEBAR_MIN_REMAINING).max(SIDEBAR_MIN_WIDTH);
+                    let width = event.drag(cx).width(event.event.position).clamp(SIDEBAR_MIN_WIDTH, max);
                     if width != this.sidebar_width {
                         this.sidebar_width = width;
                         cx.notify();
@@ -2113,7 +2209,7 @@ impl Workspace {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(36.0))
+                    .bottom(chrome::STATUS_BAR_HEIGHT + px(12.0))
                     .right(px(16.0))
                     .child(toast.render()),
             );
@@ -2125,15 +2221,22 @@ impl Workspace {
         if let Some((menu, position, _, _)) = &self.context_menu {
             root = root.child(self.render_context_menu(menu.clone(), *position, cx));
         }
+        root = root.children(self.render_quick_note(cx));
         if let Some((picker, _)) = &self.picker {
+            // Over a veil: the view behind stays in place, but recedes.
+            // (Not for themes: moving through them previews them on it.)
+            let veil = picker.read(cx).kind() != PickerKind::Themes;
             root = root.child(
                 div()
                     .absolute()
-                    .top(px(60.0))
+                    .top_0()
                     .left_0()
-                    .right_0()
+                    .size_full()
+                    .pt(px(60.0))
                     .flex()
                     .justify_center()
+                    .items_start()
+                    .when(veil, |over| over.bg(gpui::black().opacity(0.45)))
                     .child(picker.clone()),
             );
         }

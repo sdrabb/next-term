@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use ropey::Rope;
 
+use crate::reload::DiskStamp;
+
 /// Files bigger than this aren't opened (64 MiB).
 pub const MAX_FILE_SIZE: u64 = 200 * 1024 * 1024;
 
@@ -30,6 +32,9 @@ pub struct Buffer {
     version: u64,
     /// `version` at the last save (or load).
     saved_version: u64,
+    /// The file as it was when last read or written, to notice when
+    /// another program changes it.
+    disk: Option<DiskStamp>,
 }
 
 impl Buffer {
@@ -37,6 +42,8 @@ impl Buffer {
     /// [`MAX_FILE_SIZE`], with a message fit for the user. A missing file
     /// gives an empty buffer, created on first save (like `vim newfile`).
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        // Before reading: a write meanwhile then counts as a change.
+        let disk = DiskStamp::of(path);
         let text = if path.exists() {
             let size = std::fs::metadata(path)
                 .with_context(|| format!("reading {}", path.display()))?
@@ -65,7 +72,7 @@ impl Buffer {
         } else {
             Rope::new()
         };
-        Ok(Self::from_rope(text, path.to_path_buf()))
+        Ok(Self { disk, ..Self::from_rope(text, path.to_path_buf()) })
     }
 
     /// A buffer with the given text, as if loaded from `path`. Mostly for tests.
@@ -79,6 +86,7 @@ impl Buffer {
             path,
             version: 0,
             saved_version: 0,
+            disk: None,
         }
     }
 
@@ -90,7 +98,32 @@ impl Buffer {
             .write_to(&mut file)
             .with_context(|| format!("writing {}", self.path.display()))?;
         self.saved_version = self.version;
+        self.disk = DiskStamp::of(&self.path);
         Ok(())
+    }
+
+    /// The file as it was when last read or written here.
+    pub fn disk_stamp(&self) -> Option<DiskStamp> {
+        self.disk
+    }
+
+    /// Whether another program changed the file's text since it was read
+    /// or written here. (Not if it only has a new date, or is gone.)
+    pub fn changed_on_disk(&self) -> bool {
+        match DiskStamp::of(&self.path) {
+            None => false,
+            now if now == self.disk => false,
+            _ => std::fs::read(&self.path).is_ok_and(|bytes| self.text != *String::from_utf8_lossy(&bytes)),
+        }
+    }
+
+    /// Takes in the version of the file in `fresh`, as saved.
+    pub(crate) fn take_from_disk(&mut self, fresh: Buffer) {
+        if self.text != fresh.text {
+            self.set_rope(fresh.text);
+        }
+        self.saved_version = self.version;
+        self.disk = fresh.disk;
     }
 
     /// The file this buffer belongs to.

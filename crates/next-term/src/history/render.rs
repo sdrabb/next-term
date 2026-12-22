@@ -5,9 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Bounds, Context, DragMoveEvent, ElementId, FontWeight,
+    AnyElement, AppContext as _, Bounds, Context, DragMoveEvent, FontWeight,
     HighlightStyle, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, PathBuilder, Pixels, Render, Rgba, SharedString,
+    MouseMoveEvent, ParentElement as _, PathBuilder, Pixels, Render, Rgba,
     StatefulInteractiveElement as _, Styled as _, StyledText, Window, anchored, canvas, deferred,
     div, fill, point, px, size, uniform_list,
 };
@@ -16,7 +16,8 @@ use nt_syntax::HighlightKind;
 
 use super::text::{self, TextStyle};
 use super::{Focus, HistoryView, SearchKind, ago, menu};
-use crate::{chrome, syntax_theme};
+use crate::font::CellMetrics;
+use crate::{chrome, scrollbar, syntax_theme};
 
 /// Width of one graph lane.
 const LANE_WIDTH: f32 = 14.0;
@@ -100,20 +101,6 @@ fn graph_cell(row: GraphRow, height: Pixels) -> impl IntoElement {
     .flex_shrink_0()
 }
 
-/// A small button.
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .flex_shrink_0()
-        .px_2()
-        .rounded_sm()
-        .border_1()
-        .border_color(chrome::divider())
-        .bg(chrome::bar_background())
-        .text_color(chrome::bar_text())
-        .cursor_pointer()
-        .child(label.into())
-}
 
 impl HistoryView {
     /// The line at the top: what's shown, the All branches switch, the
@@ -125,6 +112,8 @@ impl HistoryView {
             .and_then(|repo| repo.root().file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // Something to read, not only the hints.
+        let says = self.is_typing() || self.question.is_some() || self.search.is_some() || self.message.is_some();
         let middle: AnyElement = if let Some(input) = &self.filter_input {
             div()
                 .flex()
@@ -148,7 +137,10 @@ impl HistoryView {
                 .gap_2()
                 .child(div().flex_shrink_0().text_color(chrome::view_active()).child(format!("{}:", prompt.label)))
                 .child(prompt.text.render(chrome::view_active()))
-                .child(div().text_color(chrome::hint_text()).child("Enter: create · Esc: cancel"))
+                .child(div().text_color(chrome::hint_text()).truncate().child(match prompt.op {
+                    menu::Op::Review(_) => "its number or web page, then the branch it goes to if git can't tell · Enter / Esc",
+                    _ => "Enter: create · Esc: cancel",
+                }))
                 .into_any_element()
         } else if let Some(search) = &self.search {
             let label = match search.kind {
@@ -182,10 +174,17 @@ impl HistoryView {
                 .child(text.clone())
                 .into_any_element()
         } else {
+            // Left out where only a word of it would fit: too wide for its
+            // line, it's on the next one, out of sight.
             div()
-                .truncate()
+                .flex()
+                .flex_wrap()
+                .h(px(20.0))
+                .line_height(px(20.0))
+                .overflow_hidden()
                 .text_color(chrome::hint_text())
-                .child("right-click: git · f filter · a all branches · / find · Tab files/diff · y copy · q leave")
+                .child(div().w_full().max_w(px(1.0)).h_full())
+                .child(div().flex_1().min_w(px(180.0)).truncate().child("right-click: git · p review a PR · f filter · a all branches · U fetch all · / find · Tab files/diff · y copy · q leave"))
                 .into_any_element()
         };
 
@@ -195,33 +194,34 @@ impl HistoryView {
             .items_center()
             .gap_2()
             .flex_shrink_0()
-            .h(chrome::TITLE_BAR_HEIGHT)
+            // The surface's own background: a header is part of it. Beside
+            // an agent, what doesn't fit goes on a second line.
+            .flex_wrap()
+            .min_h(px(36.0))
+            .py(px(5.0))
             .px_2()
-            .bg(chrome::bar_background())
             .text_color(chrome::bar_text())
             .child(div().font_weight(FontWeight::BOLD).child(if project.is_empty() {
                 "History".to_string()
             } else {
                 format!("History · {project}")
             }))
-            .child(
-                button(
-                    "history-all",
-                    if self.all { "● All branches" } else { "○ All branches" },
+            // A pull request has its own commits only.
+            .when(self.review.is_none(), |header| {
+                header.child(
+                    chrome::button("history-all", if self.all { "● All branches" } else { "○ All branches" })
+                        .when(self.all, |b| b.text_color(chrome::accent()))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
                 )
-                .when(self.all, |b| {
-                    b.bg(chrome::accent()).text_color(chrome::text_on_accent())
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
-            )
+            })
             .child(
-                button("history-filter", if self.filter.is_active() {
+                chrome::button("history-filter", if self.filter.is_active() {
                     format!("filter: {}  ×", self.filter_text)
                 } else {
                     "Filter…".to_string()
                 })
                 .when(self.filter.is_active(), |b| {
-                    b.bg(chrome::accent()).text_color(chrome::text_on_accent())
+                    b.text_color(chrome::accent())
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.filter.is_active() {
@@ -234,19 +234,39 @@ impl HistoryView {
             )
             .when_some(self.path.clone(), |header, path| {
                 header.child(
-                    button("history-path", format!("file: {path}  ×"))
+                    chrome::button("history-path", format!("file: {path}  ×"))
                         .on_click(cx.listener(|this, _, _, cx| this.clear_path(cx))),
                 )
             })
-            .child(div().flex_1().min_w_0().child(middle))
+            .child(div().flex_1().min_w(px(if says { 280.0 } else { 0.0 })).child(middle))
             .child(div().text_color(chrome::hint_text()).child(if self.load_task.is_some() {
                 "Loading…".to_string()
             } else {
-                format!("{} commits", self.commits.len())
+                match self.commits.len() {
+                1 => "1 commit".to_string(),
+                count => format!("{count} commits"),
+            }
             }))
+            .when(self.repo.is_some(), |header| {
+                header.child(
+                    chrome::button("history-pr", "Review PR…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.choose_pull_request(cx);
+                        })),
+                )
+                .child(
+                    chrome::button("history-fetch", if self.fetching { "Fetching…" } else { "Fetch all" })
+                        .on_click(cx.listener(|this, _, _, cx| this.fetch_all(cx))),
+                )
+            })
             .child(
-                button("history-refresh", "Refresh")
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                chrome::button("history-refresh", "Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            )
+            .child(
+                chrome::button("history-agent", "Agent")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::ToggleAgentPanel), cx)),
             )
             .into_any_element()
     }
@@ -266,7 +286,7 @@ impl HistoryView {
         range
             .filter_map(|row| Some((row, self.commits.get(row)?, self.graph.get(row)?)))
             .map(|(row, commit, graph)| {
-                let selected = row == self.selected;
+                let selected = row == self.selected && self.whole().is_none();
                 let matched = self.matches(row);
                 let (background, text) = match (selected, focused) {
                     (true, true) => (Some(chrome::accent()), chrome::text_on_accent()),
@@ -298,10 +318,12 @@ impl HistoryView {
                 );
                 div()
                     .id(("commit", row))
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap_2()
                     .h(height)
+                    .line_height(height)
                     .pr_2()
                     .whitespace_nowrap()
                     .text_color(text)
@@ -461,6 +483,7 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let height = self.font.row_height();
+        let shift = px(self.hscroll.offset());
         let selection = self
             .selection
             .filter(|(anchor, head)| anchor != head)
@@ -503,8 +526,10 @@ impl HistoryView {
                     })
                     .unwrap_or_default();
                 div()
+                    .w_full()
                     .flex()
                     .h(height)
+                    .line_height(height)
                     .whitespace_nowrap()
                     .text_color(color)
                     .when_some(background, |d, c| d.bg(c))
@@ -515,7 +540,14 @@ impl HistoryView {
                             .text_color(syntax_theme::line_number())
                             .child(row.prefix.clone()),
                     )
-                    .child(StyledText::new(shown).with_highlights(highlights))
+                    // Moved left by the sideways scroll; the prefix stays.
+                    .child(
+                        div().flex_1().min_w_0().overflow_hidden().child(
+                            div().flex().ml(-shift).child(
+                                div().flex_shrink_0().child(StyledText::new(shown).with_highlights(highlights)),
+                            ),
+                        ),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -622,16 +654,32 @@ impl Render for HistoryView {
         )
         .track_scroll(&self.list_scroll)
         .size_full();
-        let origin = self.text_origin.clone();
+        let (origin, width) = (self.text_origin.clone(), self.text_width.clone());
+        let drawn_width = self.text_width.get();
+        let cell = f32::from(CellMetrics::measure(&self.font, window).width);
+        self.hscroll.set_sizes(drawn_width, (self.widest + 2) as f32 * cell);
+        let bar = scrollbar::horizontal_scrollbar("history-hscrollbar", &self.hscroll, px(0.0), px(0.0));
         let text_panel = div()
             .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .when(text_focused, |d| d.border_l_2().border_color(chrome::accent()))
-            // Records where the text starts, for mouse positions.
+            // The last row ends above the bar.
+            .when(bar.is_some(), |panel| panel.pb(px(scrollbar::HEIGHT)))
+            // Records where the text starts, for mouse positions, and how
+            // much of it shows: the bar is drawn again when that changed.
             .child(
-                canvas(move |bounds, _, _| origin.set(bounds.origin), |_, _, _, _| {})
+                canvas(
+                    move |bounds, window, _| {
+                        origin.set(bounds.origin);
+                        width.set(f32::from(bounds.size.width));
+                        if width.get() != drawn_width {
+                            window.on_next_frame(|window, _| window.refresh());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
                     .absolute()
                     .size_full(),
             )
@@ -642,18 +690,32 @@ impl Render for HistoryView {
                     .child(if self.commits.is_empty() { "No commits" } else { "Loading…" })
                     .into_any_element()
             } else {
-                uniform_list("history-text", self.text.len(), cx.processor(Self::render_text_rows))
+                let mut list = uniform_list("history-text", self.text.len(), cx.processor(Self::render_text_rows))
                     .track_scroll(&self.diff_scroll)
-                    .size_full()
-                    .into_any_element()
+                    .size_full();
+                // A sideways swipe scrolls sideways (below), not down.
+                list.style().restrict_scroll_to_axis = Some(true);
+                list.into_any_element()
             })
+            .children(bar)
+            // A touchpad swipe, or Shift + the wheel.
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                let before = this.hscroll.offset();
+                this.hscroll.scroll_by(-f32::from(event.delta.pixel_delta(window.line_height()).x));
+                if this.hscroll.offset() != before {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.focus = Focus::Diff;
                     let has_selection = this.selected_text().is_some();
-                    let items = menu::text_menu(has_selection, this.commits.get(this.selected));
+                    let items = menu::text_menu(
+                        has_selection,
+                        this.commits.get(this.selected).filter(|_| this.whole().is_none()),
+                    );
                     this.open_menu(items, event.position, cx);
                 }),
             );
@@ -668,7 +730,7 @@ impl Render for HistoryView {
             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<FilesSplit>, _, cx| {
                 let right = event.bounds.origin.x + event.bounds.size.width;
                 let width = f32::from(right - event.event.position.x);
-                let most = (f32::from(event.bounds.size.width) - 200.0).max(140.0);
+                let most = (f32::from(event.bounds.size.width) * 0.4).max(140.0);
                 this.files_width = width.clamp(140.0, most);
                 cx.notify();
             }))
@@ -677,6 +739,8 @@ impl Render for HistoryView {
             .child(
                 div()
                     .w(px(self.files_width))
+                    // Beside an agent, the text keeps most of the room.
+                    .max_w(gpui::relative(0.4))
                     .flex_shrink_0()
                     .h_full()
                     .child(self.render_files(window, cx)),
@@ -704,7 +768,8 @@ impl Render for HistoryView {
             .child(split_handle("history-list-split", true, ListSplit))
             .child(bottom);
 
-        div()
+        let history_focused = self.focus_handle.is_focused(window);
+        let history = div()
             .key_context({
                 // Typing a search, filter or name: Ctrl+V pastes there.
                 let mut context = gpui::KeyContext::default();
@@ -729,13 +794,22 @@ impl Render for HistoryView {
             )
             .flex()
             .flex_col()
-            .size_full()
-            .bg(chrome::window_background())
+            .flex_1()
+            .min_h_0()
             .text_color(syntax_theme::text())
             .font_family(self.font.family.clone())
             .text_size(self.font.size)
             .child(self.render_header(cx))
+            .children(self.render_review(history_focused, cx))
             .child(body)
-            .children(self.render_menu(cx))
+            .children(self.render_menu(cx));
+        // The box isn't in the history's key context: Space is text there.
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(chrome::window_background())
+            .child(history)
+            .children(self.render_ask())
     }
 }

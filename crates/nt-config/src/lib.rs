@@ -56,6 +56,30 @@ pub struct Config {
     /// The Zim notebook the Notes view shows, e.g. "~/Notebooks/Work".
     /// Default: Zim's own, `~/Notebooks/Notes`.
     pub notebook: Option<String>,
+    /// How the window is laid out. See [`AppearanceConfig`].
+    pub appearance: AppearanceConfig,
+}
+
+/// The window's layout.
+///
+/// ```toml
+/// [appearance]
+/// view_names = false   # only icons in the bar at the left
+/// pane_gap = 4         # pixels between panes
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppearanceConfig {
+    /// Show the views' names under their icons.
+    pub view_names: bool,
+    /// The space between panes, in pixels (2 to 16).
+    pub pane_gap: f32,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self { view_names: true, pane_gap: 8.0 }
+    }
 }
 
 /// The Investments view: your ETFs' value and gains, from
@@ -154,6 +178,7 @@ impl Default for Config {
             leader_key: "ctrl-space".to_string(),
             investments: InvestmentsConfig::default(),
             notebook: None,
+            appearance: AppearanceConfig::default(),
         }
     }
 }
@@ -220,6 +245,9 @@ pub struct TerminalConfig {
     /// that start with a time) as the editor does, where the program
     /// printed them uncoloured.
     pub highlight_logs: bool,
+    /// Show a desktop notification when an AI agent rings the bell (it
+    /// waits for you) while the window is in the background.
+    pub notify: bool,
 }
 
 impl Default for TerminalConfig {
@@ -230,6 +258,7 @@ impl Default for TerminalConfig {
             scrollback_lines: 10_000,
             option_as_meta: !cfg!(target_os = "macos"),
             highlight_logs: true,
+            notify: true,
         }
     }
 }
@@ -414,6 +443,14 @@ mod tests {
         // No section: appended.
         assert_eq!(with_investments_enabled("theme = \"x\"\n", true), "theme = \"x\"\n\n[investments]\nenabled = true\n");
         assert_eq!(with_investments_enabled("", false), "[investments]\nenabled = false\n");
+    }
+
+    #[test]
+    fn the_layout_can_be_changed() {
+        let config = Config::parse("[appearance]\nview_names = false\n").unwrap();
+        assert!(!config.appearance.view_names);
+        assert_eq!(config.appearance.pane_gap, 8.0);
+        assert!(config.terminal.notify);
     }
 
     #[test]

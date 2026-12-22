@@ -38,6 +38,7 @@ use gpui::{
 };
 use nt_project::{EntryKind, FileStatus, FileTree, GitStatus};
 
+use crate::icons::Icon;
 use crate::line_input::LineKey;
 use crate::actions::{Activate, Collapse, Dismiss, Expand, SelectNext, SelectPrevious};
 use crate::chrome;
@@ -46,9 +47,9 @@ use crate::syntax_theme;
 use crate::workspace::TabTooltip;
 
 /// Height of one row.
-const ROW_HEIGHT: f32 = 22.0;
+const ROW_HEIGHT: f32 = 24.0;
 /// Extra indentation per nesting level.
-const INDENT_PER_LEVEL: f32 = 12.0;
+const INDENT_PER_LEVEL: f32 = 14.0;
 /// How often git is asked which files changed.
 const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -524,14 +525,13 @@ impl FileTreeView {
         range
             .filter_map(|index| entries.get(index).map(|entry| (index, entry)))
             .map(|(index, entry)| {
-                let marker = match (entry.kind, entry.expanded) {
-                    (EntryKind::Directory, true) => "▾ ",
-                    (EntryKind::Directory, false) => "▸ ",
-                    (EntryKind::File, _) => "  ",
+                let arrow = match (entry.kind, entry.expanded) {
+                    (EntryKind::Directory, true) => Some(Icon::ChevronDown),
+                    (EntryKind::Directory, false) => Some(Icon::ChevronRight),
+                    (EntryKind::File, _) => None,
                 };
                 let is_selected = index == self.selected;
-                // Names are coloured by file type, except on the focused
-                // selection, where they must contrast with the accent.
+                // Names are coloured by file type.
                 let is_folder = entry.kind == EntryKind::Directory;
                 let kind = file_colors::kind_of(&entry.name, is_folder);
                 // A changed file takes its git colour instead (as in VS
@@ -541,40 +541,50 @@ impl FileTreeView {
                     Some((color, _)) if !is_folder => color,
                     _ => file_colors::color(kind),
                 };
-                let (background, text) = match (is_selected, is_focused) {
-                    (true, true) => (chrome::accent(), chrome::text_on_accent()),
-                    (true, false) => (chrome::divider(), name_color),
-                    (false, _) => (chrome::bar_background(), name_color),
-                };
-                let on_accent = is_selected && is_focused;
+                // The tree's ring says it has the focus; the selection only
+                // says where you are.
+                let text = if is_selected && is_focused { chrome::text() } else { name_color };
+                // A line from each open folder down to its last entry leads
+                // from a file up to the folder it's in.
+                let guides = (0..entry.depth).map(|level| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(13.0 + INDENT_PER_LEVEL * level as f32))
+                        .w(px(1.0))
+                        .bg(chrome::divider())
+                });
                 let name = entry.name.clone();
                 div()
                     .id(("file-tree-row", index))
+                    .w_full()
                     .flex()
                     .items_center()
                     .h(px(ROW_HEIGHT))
-                    .pl(px(8.0 + INDENT_PER_LEVEL * entry.depth as f32))
+                    .relative()
+                    .rounded_md()
+                    .pl(px(7.0 + INDENT_PER_LEVEL * entry.depth as f32))
                     .pr_2()
-                    .bg(background)
+                    .gap_1()
+                    .when(is_selected, |row| row.bg(chrome::divider()))
+                    .when(!is_selected, |row| row.children(guides))
                     .text_color(text)
                     .whitespace_nowrap()
                     .child(
                         div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(format!("{marker}{}", entry.name)),
+                            .flex_shrink_0()
+                            .size(px(13.0))
+                            .children(arrow.map(|arrow| arrow.draw_sized(chrome::hint_text(), 13.0))),
                     )
+                    .child(div().flex_1().overflow_hidden().child(entry.name.clone()))
                     // The git letter or dot, at the right edge.
                     .when_some(decoration, |row, (color, letter)| {
                         row.child(
                             div()
                                 .flex_shrink_0()
                                 .pl_2()
-                                .text_color(if on_accent {
-                                    chrome::text_on_accent()
-                                } else {
-                                    color
-                                })
+                                .text_color(color)
                                 .child(letter.to_string()),
                         )
                     })
@@ -671,7 +681,7 @@ impl Render for FileTreeView {
                         .cursor_pointer()
                         .border_b_2()
                         .border_color(if active { chrome::accent() } else { chrome::bar_background() })
-                        .text_color(if active { chrome::bar_text() } else { chrome::hint_text() })
+                        .text_color(if active { chrome::text() } else { chrome::hint_text() })
                         .hover(|style| style.text_color(chrome::bar_text()))
                         .child(label)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -685,12 +695,13 @@ impl Render for FileTreeView {
                     .flex_shrink_0()
                     .h(chrome::TITLE_BAR_HEIGHT)
                     .px_1()
-                    .child(tab("tree-files-tab", "FILES".into(), !self.changes_mode, false))
+                    .mb_1()
+                    .child(tab("tree-files-tab", "Files".into(), !self.changes_mode, false))
                     .child(tab(
                         "tree-changes-tab",
                         match changed_count {
-                            Some(count) => format!("CHANGES {count}"),
-                            None => "CHANGES".into(),
+                            Some(count) => format!("Changes {count}"),
+                            None => "Changes".into(),
                         },
                         self.changes_mode,
                         true,
@@ -720,6 +731,7 @@ impl Render for FileTreeView {
                 self.row_count(),
                 cx.processor(Self::render_rows),
             )
+            .px(px(4.0))
             .track_scroll(&self.scroll)
             .flex_1(),
         )

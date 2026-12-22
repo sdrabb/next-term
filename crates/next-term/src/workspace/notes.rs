@@ -1,31 +1,34 @@
 //! Notes: a Zim notebook (see `notebook.rs` and `notes_view.rs`).
 //!
 //! - **Add to notes** (right-click menu of terminals and files, `SPC n a`)
-//!   asks for a page (type to find one, or a new name to make it) and adds
+//!   asks for a note (type to find one, or a new name to make it) and adds
 //!   the selected text at its end, under a heading with the time and where
 //!   it came from (`path:lines`, or the terminal and its folder).
-//! - **Notes** (the bar, `SPC n n`) shows the notebook: its pages, a
-//!   search over all of them, and the page you're on.
-//! - **Export page…** (the page's right-click menu, `SPC n e`) saves the
-//!   page as plain text (without Zim's header) where you choose.
+//! - **Notes** (the bar, Alt+4, F12, `SPC n n`) shows the notebook: a box
+//!   to find or write a note, the notes, and the one open.
+//! - **Export…** (the note's ⋯ menu, `SPC n e`) saves it as plain text
+//!   (without Zim's header) where you choose.
+//!
+//! The quick note, from anywhere, is in `quick_note.rs`.
 
 use std::path::{Path, PathBuf};
 
 use gpui::{AppContext as _, Context, Entity, Focusable as _, Pixels, Point, Window};
 
+use nt_editor::Position;
+
 use super::{PaneView, Workspace};
 use crate::actions::{
-    AddToNotes, Copy, Cut, ExportNotes, InsertDateTime, Paste, Redo, SearchBuffer, SearchProject, SelectAll,
-    ShowNotes, Undo,
+    AddToNotes, Copy, Cut, ExportNotes, InsertDateTime, Paste, Redo, SelectAll, ShowNotes, TickBox, Undo,
 };
 use crate::context_menu::MenuEntry;
 use crate::notebook;
-use crate::notes_view::{EditorSettings, NotesEvent, NotesView};
+use crate::notes_view::{NotesEvent, NotesView};
 use crate::picker::{PickTarget, Picker, PickerItem, PickerKind};
 use crate::toast::Toast;
 
 /// `path` with the home folder as `~`.
-fn tilde(path: &Path) -> String {
+pub(super) fn tilde(path: &Path) -> String {
     match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
@@ -33,16 +36,6 @@ fn tilde(path: &Path) -> String {
 }
 
 impl Workspace {
-    /// The editor settings the notes' page uses.
-    pub(super) fn notes_settings(&self) -> EditorSettings {
-        EditorSettings {
-            font: crate::font::FontSettings::from_config(&self.config),
-            syntax: self.syntax.clone(),
-            show_whitespace: self.config.editor.render_whitespace,
-            keymap: self.keymap,
-        }
-    }
-
     /// The bar's Notes button / `SPC n n`: shows the notebook, or leaves it.
     pub(super) fn toggle_notes(&mut self, _: &ShowNotes, window: &mut Window, cx: &mut Context<Self>) {
         if self.showing_notes {
@@ -57,9 +50,9 @@ impl Workspace {
             self.hide_changes(window, cx);
         }
         self.showing_notes = true;
-        let settings = self.notes_settings();
+        let mono = crate::font::FontSettings::from_config(&self.config).family;
         self.notes.update(cx, |notes, cx| {
-            notes.set_settings(settings, cx);
+            notes.set_mono(mono, cx);
             notes.shown(window, cx);
         });
         window.focus(&self.notes.focus_handle(cx), cx);
@@ -86,9 +79,19 @@ impl Workspace {
         match event {
             NotesEvent::Toast(toast) => self.show_toast(toast.clone(), cx),
             NotesEvent::ContextMenu(position) => self.show_notes_menu(*position, window, cx),
-            NotesEvent::TreeMenu(position, page) => {
-                let entries = self.notes.read(cx).tree_menu(page.as_deref());
+            NotesEvent::PageMenu(position, page) => {
+                let entries = self.notes.read(cx).page_menu(page);
                 self.show_menu(None, entries, *position, window, cx);
+            }
+            NotesEvent::FolderMenu(position, folder) => {
+                let entries = self.notes.read(cx).folder_menu(folder);
+                self.show_menu(None, entries, *position, window, cx);
+            }
+            NotesEvent::OpenFile(path, line) => {
+                self.hide_changes(window, cx);
+                if let Some(editor) = self.open_file(path.clone(), window, cx) {
+                    editor.update(cx, |editor, cx| editor.go_to(Position::new(*line, 0), cx));
+                }
             }
             NotesEvent::NotebookMenu(position) => {
                 let entries = self.notes.read(cx).notebook_menu();
@@ -100,7 +103,7 @@ impl Workspace {
 
     /// The menu of a notes page.
     pub(super) fn notes_menu_entries(&self) -> Vec<MenuEntry> {
-        let mut entries = vec![
+        vec![
             MenuEntry::item("Cut", "", Cut),
             MenuEntry::item("Copy", "", Copy),
             MenuEntry::item("Paste", "", Paste),
@@ -108,17 +111,9 @@ impl Workspace {
             MenuEntry::Separator,
             MenuEntry::item("Undo", "", Undo),
             MenuEntry::item("Redo", "", Redo),
-            MenuEntry::item("Find in page…", "SPC s s", SearchBuffer),
-            MenuEntry::item("Search all pages…", "SPC /", SearchProject),
-            MenuEntry::Separator,
+            MenuEntry::item("Tick, or make a checkbox", "Ctrl+Enter", TickBox),
             MenuEntry::item("Insert date and time", "Ctrl+D", InsertDateTime),
-            MenuEntry::Separator,
-            MenuEntry::item("Export page…", "SPC n e", ExportNotes),
-        ];
-        if crate::notes_view::zim_installed() {
-            entries.push(MenuEntry::item("Open in Zim", "", OpenInZim));
-        }
-        entries
+        ]
     }
 
     fn show_notes_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -163,42 +158,26 @@ impl Workspace {
         self.show_notes_pages(PickerKind::NotesPages, window, cx);
     }
 
-    /// Ctrl+P / `SPC p f` in Notes: go to a page (a new name makes it).
-    pub(super) fn find_notes_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_note = None;
-        self.show_notes_pages(PickerKind::NotesGoTo, window, cx);
-    }
-
-    /// The pages to pick from: the open one first (notes on one subject
-    /// tend to come together), then the tabs, then the rest.
-    fn show_notes_pages(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
+    /// The notes to pick from: the open one first (notes on one subject
+    /// tend to come together), then the last changed.
+    pub(super) fn show_notes_pages(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.notes.update(cx, |notes, cx| notes.refresh(cx));
         let notes = self.notes.read(cx);
         let open = notes.page().map(str::to_string);
-        let rank = |name: &str| match notes.tabs().iter().position(|tab| tab == name) {
-            _ if open.as_deref() == Some(name) => 0,
-            Some(index) => 1 + index,
-            None => usize::MAX,
-        };
         let mut items: Vec<PickerItem> = notes
-            .pages()
+            .notes()
             .iter()
-            .map(|page| PickerItem { label: page.name.clone(), detail: String::new(), target: PickTarget::NotesPage(page.name.clone()) })
+            .map(|note| PickerItem { label: note.name.clone(), detail: String::new(), target: PickTarget::NotesPage(note.name.clone()) })
             .collect();
-        items.sort_by_key(|item| rank(&item.label));
+        items.sort_by_key(|item| open.as_deref() != Some(item.label.as_str()));
         let picker = cx.new(|cx| Picker::items(kind, items, cx));
         self.show_picker_entity(picker, window, cx);
     }
 
-    /// A page was picked: the waiting note goes there, or it's opened.
+    /// A page was picked: the waiting note goes there.
     pub(super) fn notes_page_picked(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_note.is_some() {
-            self.focus_active_pane(window, cx);
-            return self.add_note_to(page, cx);
-        }
-        if let Err(error) = notebook::clean_name(page) {
-            return self.show_toast(Toast::failed(format!("{error:#}")), cx);
-        }
-        self.notes.update(cx, |notes, cx| notes.open_page(page, None, window, cx));
+        self.focus_active_pane(window, cx);
+        self.add_note_to(page, cx);
     }
 
     /// A page was picked for the waiting note.
@@ -207,7 +186,7 @@ impl Workspace {
         let result = self.notes.update(cx, |notes, cx| notes.append(page, &note, cx));
         let what = if lines == 1 { "1 line".to_string() } else { format!("{lines} lines") };
         let toast = match result {
-            Ok(page) => Toast::done(format!("Added {what} to {page} (SPC n n)")),
+            Ok(page) => Toast::done(format!("Added {what} to “{page}”")),
             Err(error) => Toast::failed(format!("Could not add to the notes: {error:#}")),
         };
         self.show_toast(toast, cx);
@@ -216,14 +195,12 @@ impl Workspace {
     /// `SPC n e` / the page's menu: saves the open page as plain text
     /// where you choose.
     pub(super) fn export_notes(&mut self, _: &ExportNotes, window: &mut Window, cx: &mut Context<Self>) {
+        self.notes.update(cx, |notes, cx| notes.save(cx));
         let notes = self.notes.read(cx);
         let Some(page) = notes.page().map(str::to_string) else {
-            return self.show_toast(Toast::failed("Open a page in Notes first"), cx);
+            return self.show_toast(Toast::failed("Open a note first"), cx);
         };
         let path = notes.notebook().path_of(&page);
-        if let Some(editor) = notes.editor().cloned() {
-            editor.update(cx, |editor, cx| editor.save_now(cx));
-        }
         let folder = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
         let name = format!("{}.txt", page.replace(':', " - "));
         let chosen = cx.prompt_for_new_path(&folder, Some(&name));
@@ -241,14 +218,4 @@ impl Workspace {
         })
         .detach();
     }
-
-    /// The page's menu: opens the notebook, at the page, in Zim.
-    pub(super) fn open_in_zim(&mut self, _: &OpenInZim, _: &mut Window, cx: &mut Context<Self>) {
-        self.notes.update(cx, |notes, cx| {
-            let page = notes.page().map(str::to_string);
-            notes.open_in_zim(page.as_deref(), cx);
-        });
-    }
 }
-
-gpui::actions!(workspace, [OpenInZim]);

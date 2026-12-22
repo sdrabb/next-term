@@ -53,6 +53,10 @@ impl Workspace {
             self.notes.update(cx, |notes, _| notes.set_sidebar_width(width));
         }
 
+        if let Some(panel) = &session.agent_panel {
+            self.agent_panel.restore(panel);
+        }
+
         for (kind, saved) in [
             (ViewKind::Terminals, &session.terminals),
             (ViewKind::Code, &session.code),
@@ -135,6 +139,7 @@ impl Workspace {
                 .then_some(self.sidebar_width),
             notes_tree_width: self.notes.read(cx).custom_sidebar_width(),
             tree_root: self.file_tree.read(cx).root().map(Into::into),
+            agent_panel: self.agent_panel.save(),
             terminals: capture(ViewKind::Terminals),
             code: capture(ViewKind::Code),
         }
@@ -188,6 +193,7 @@ impl Workspace {
             self.session_path = nt_session::session_path(&self.project_root);
         }
         self._quit_hook = Some(cx.on_app_quit(|this, cx| {
+            this.notes.update(cx, |notes, cx| notes.finish_page(cx));
             this.save_session(cx);
             async {}
         }));
@@ -196,7 +202,10 @@ impl Workspace {
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             if let Some(this) = this.upgrade() {
-                this.update(cx, |this, cx| this.save_session(cx));
+                this.update(cx, |this, cx| {
+                    this.notes.update(cx, |notes, cx| notes.finish_page(cx));
+                    this.save_session(cx);
+                });
             }
             true
         });

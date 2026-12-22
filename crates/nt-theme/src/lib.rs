@@ -98,6 +98,54 @@ impl Theme {
     pub fn removed_background(&self) -> u32 {
         mix(self.ui.background, self.status.removed, 0.18)
     }
+
+    /// What lies between and behind the panes: apart from their background,
+    /// so each pane stands out as one surface. Darker than the panes; on
+    /// (nearly) black themes lighter, as there's nothing darker.
+    pub fn ground(&self) -> u32 {
+        let background = self.ui.background;
+        if !self.dark {
+            return mix(background, self.ui.text, 0.10);
+        }
+        let darker = mix(background, 0x000000, 0.35);
+        if contrast(darker, background) >= 1.06 { darker } else { mix(background, self.ui.text, 0.13) }
+    }
+
+    /// The background of the pane that has the focus: a little nearer to
+    /// the text than the others'.
+    pub fn focused_background(&self) -> u32 {
+        mix(self.ui.background, self.ui.text, if self.dark { 0.035 } else { 0.0 })
+    }
+
+    /// `ui.muted`, brought towards the text until it can be read (4.5:1) on
+    /// every surface hints are written on. Many palettes' muted colour can't.
+    pub fn readable_muted(&self) -> u32 {
+        let surfaces = [self.ui.background, self.ui.surface, self.ground()];
+        (0..=20)
+            .map(|step| mix(self.ui.muted, self.ui.text, step as f32 / 20.0))
+            .find(|&color| surfaces.iter().all(|&surface| contrast(color, surface) >= 4.5))
+            .unwrap_or(self.ui.text)
+    }
+
+    /// "This needs you": the theme's yellow, the same everywhere it's used.
+    pub fn attention(&self) -> u32 {
+        self.ansi[3]
+    }
+}
+
+/// The relative luminance of a colour (WCAG), 0.0 black to 1.0 white.
+pub fn luminance(color: u32) -> f32 {
+    let channel = |shift: u32| {
+        let value = ((color >> shift) & 0xff) as f32 / 255.0;
+        if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// The contrast ratio of two colours (WCAG), 1.0 to 21.0.
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 /// Blends colour `a` towards colour `b` by `amount` (0.0 = a, 1.0 = b).
@@ -770,6 +818,18 @@ mod tests {
         assert_eq!(THEMES.len(), OURS.len() + ef::EF_THEMES.len());
         assert!(find("zenburn").is_some() && find("base16-eighties").is_some());
         assert_eq!(find("modus-vivendi").unwrap().ui.background, 0x000000);
+    }
+
+    #[test]
+    fn hints_can_be_read_and_panes_stand_out_in_every_theme() {
+        for theme in THEMES.iter() {
+            let hint = theme.readable_muted();
+            for surface in [theme.ui.background, theme.ui.surface, theme.ground()] {
+                // A theme whose own text is fainter than that gets its text.
+                assert!(contrast(hint, surface) >= 4.5 || hint == theme.ui.text, "{}: hints", theme.name);
+            }
+            assert!(contrast(theme.ground(), theme.ui.background) > 1.04, "{}: ground", theme.name);
+        }
     }
 
     #[test]

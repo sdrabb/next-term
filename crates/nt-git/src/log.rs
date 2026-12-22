@@ -62,6 +62,9 @@ pub struct LogOptions {
     /// Every branch, tag, remote branch and stash (`--all`); otherwise
     /// only what `HEAD` can reach.
     pub all: bool,
+    /// Only the commits the second one has and the first one hasn't (a pull
+    /// request's), whatever `all` says.
+    pub range: Option<(String, String)>,
     /// Only commits that changed this path (relative to the repository;
     /// earlier names after a rename aren't followed).
     pub path: Option<String>,
@@ -89,6 +92,17 @@ pub struct LogFilter {
     pub changes: Option<String>,
     /// `Some(false)`: no merges (`--no-merges`); `Some(true)`: only merges.
     pub merges: Option<bool>,
+}
+
+impl LogOptions {
+    /// Where the log starts, for git.
+    fn from(&self) -> String {
+        match &self.range {
+            Some((base, head)) => format!("{base}..{head}"),
+            None if self.all => "--all".into(),
+            None => "HEAD".into(),
+        }
+    }
 }
 
 impl LogFilter {
@@ -173,11 +187,8 @@ impl Repository {
         }
         let filter_args = options.filter.args();
         args.extend(filter_args.iter().map(String::as_str));
-        if options.all {
-            args.push("--all");
-        } else {
-            args.push("HEAD");
-        }
+        let from = options.from();
+        args.push(&from);
         if let Some(path) = &options.path {
             // Parents rewritten to the commits that touched the path, so
             // the graph still connects.
@@ -199,8 +210,8 @@ impl Repository {
     /// `text` (`git log -S`, gitk's "containing" search).
     pub fn log_pickaxe(&self, options: &LogOptions, text: &str) -> anyhow::Result<Vec<String>> {
         let pickaxe = format!("-S{text}");
-        let mut args = vec!["log", "--format=%H", pickaxe.as_str()];
-        args.push(if options.all { "--all" } else { "HEAD" });
+        let from = options.from();
+        let mut args = vec!["log", "--format=%H", pickaxe.as_str(), from.as_str()];
         if let Some(path) = &options.path {
             args.push("--");
             args.push(path);
@@ -244,6 +255,14 @@ impl Repository {
             commit_date,
             message: message.trim_end().to_string(),
         })
+    }
+
+    /// Everything that changed from commit `base` to `head`, as if it were one
+    /// commit: `head`'s authorship and message, on `base`.
+    pub(crate) fn changes_between(&self, base: &str, head: &str) -> anyhow::Result<CommitDetails> {
+        let listing = self.git(&["diff-tree", "-r", "-M", "--name-status", "-z", base, head])?;
+        let details = self.commit_details(head)?;
+        Ok(CommitDetails { files: parse_name_status(&listing), parents: vec![base.to_string()], ..details })
     }
 
     /// The diff of one file in a commit, against its first parent.

@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, ClipboardItem, ContentMask, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -52,6 +53,11 @@ const MAX_FONT_SIZE: f32 = 72.0;
 /// history takes memory for all of them (24 bytes each), so not "endless".
 const LONG_LINE_COLUMNS: u16 = 300;
 
+/// Space around the text, so that it doesn't touch the pane's edges.
+const PADDING: Pixels = px(10.0);
+const PADDING_TOP: Pixels = px(2.0);
+const PADDING_BOTTOM: Pixels = px(6.0);
+
 /// Events a terminal pane reports to whoever owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalViewEvent {
@@ -65,8 +71,12 @@ pub enum TerminalViewEvent {
     BroadcastPaste(String),
     /// The program exited; the pane has nothing more to show.
     Exited,
+    /// The program rang the bell: AI agents do when they wait for you.
+    Bell,
     /// Right click: show the pane's menu at this window position.
     ContextMenu(Point<Pixels>),
+    /// Ctrl+click on a file's name: open it.
+    OpenFile(nt_syntax::FileRef),
 }
 
 /// How long a new shell gets to start before a resume command is typed
@@ -237,13 +247,24 @@ impl TerminalView {
         self.terminal.paste(text);
     }
 
-    /// Whether the program takes pasted text as such, rather than as keys
-    /// (where each line break would be Enter).
+    /// The text on screen, row by row.
+    pub fn screen_text(&self) -> String {
+        let screen = self.terminal.snapshot();
+        let mut text = String::new();
+        for row in 0..screen.rows {
+            text.extend(screen.row(row).iter().map(|cell| cell.ch));
+            text.push('\n');
+        }
+        text
+    }
+
     /// The selected text, if any.
     pub fn selected_text(&self) -> Option<String> {
         self.terminal.selection_text()
     }
 
+    /// Whether the program takes pasted text as such, rather than as keys
+    /// (where each line break would be Enter).
     pub fn accepts_paste(&self) -> bool {
         self.terminal.accepts_paste()
     }
@@ -282,9 +303,7 @@ impl TerminalView {
                     self.title = title;
                     cx.emit(TerminalViewEvent::TitleChanged);
                 }
-                // M2 turns this into a "waiting for input" notification for
-                // AI agent panes. For now just note it.
-                TerminalEvent::Bell => log::debug!("bell"),
+                TerminalEvent::Bell => cx.emit(TerminalViewEvent::Bell),
                 TerminalEvent::CopyToClipboard(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
@@ -481,8 +500,26 @@ impl TerminalView {
             && event.click_count == 1
             && let Some(link) = self.terminal.link_at(position, nt_syntax::link_at)
         {
-            crate::editor_view::open_in_browser(&link);
+            // An agent's link to a file is for the editor.
+            match link.strip_prefix("file://").and_then(|rest| rest.find('/').map(|slash| rest[slash..].to_string())) {
+                Some(path) => {
+                    let (path, line) = match path.split_once('#') {
+                        Some((path, place)) => (path.to_string(), place.trim_start_matches('L').parse().ok()),
+                        None => (path, None),
+                    };
+                    cx.emit(TerminalViewEvent::OpenFile(nt_syntax::FileRef { path, line, column: None }));
+                }
+                None => crate::editor_view::open_in_browser(&link),
+            }
             return;
+        }
+        // Or on a file's name, in an error message or an agent's answer.
+        if event.modifiers.secondary(cx)
+            && event.click_count == 1
+            && let Some((line, index)) = self.terminal.line_at(position)
+            && let Some(file) = nt_syntax::file_ref_at(&line, index)
+        {
+            return cx.emit(TerminalViewEvent::OpenFile(file));
         }
 
         let kind = match event.click_count {
@@ -559,7 +596,10 @@ impl Render for TerminalView {
             crate::terminal_logs::highlight(&mut snapshot);
         }
         let is_focused = self.focus_handle.is_focused(window);
-        let background = terminal_paint::to_hsla(snapshot.background);
+        // The pane draws the theme's background (lighter with the focus);
+        // a program that set its own gets that one.
+        let own_background = (snapshot.background != crate::theme::terminal_theme().background)
+            .then(|| terminal_paint::to_hsla(snapshot.background));
 
         // Full-screen programs (vim, less) lay themselves out for the width
         // they're told: they always get the visible one.
@@ -615,7 +655,7 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
-            .bg(background)
+            .when_some(own_background, |terminal, color| terminal.bg(color))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
@@ -640,7 +680,7 @@ impl Render for TerminalView {
                 canvas(
                     // Layout is done: we now know the pane's size in pixels.
                     // Resize the terminal to fit before painting.
-                    move |bounds, window, _cx| {
+                    move |bounds, window, cx| {
                         let metrics = CellMetrics::measure(&font, window);
                         let mut size = metrics.grid_size(bounds.size);
                         if long_lines {
@@ -651,7 +691,11 @@ impl Render for TerminalView {
                         if area_width.replace(f32::from(bounds.size.width)) != f32::from(bounds.size.width) {
                             window.refresh();
                         }
-                        if terminal.resize(size) {
+                        // While an edge is dragged the program keeps its
+                        // size, and gets the final one at the end: agents
+                        // redraw their whole screen for every new size.
+                        // (Letting go draws the window again.)
+                        if !cx.has_active_drag() && terminal.resize(size) {
                             // The snapshot we're about to paint has the old
                             // size; ask for another frame with the new one.
                             window.refresh();
@@ -671,10 +715,10 @@ impl Render for TerminalView {
                 // The bars' room is always kept, so that one showing up
                 // neither covers text nor resizes the running program.
                 .absolute()
-                .top_0()
-                .left_0()
+                .top(PADDING_TOP)
+                .left(PADDING)
                 .right(px(scrollbar::WIDTH))
-                .bottom(bottom),
+                .bottom(bottom + PADDING_BOTTOM),
             )
             .children(vertical_bar)
             .children(horizontal_bar)

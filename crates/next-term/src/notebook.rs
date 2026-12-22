@@ -11,47 +11,119 @@
 //!   Creation-Date: 2026-12-18T14:02:00+01:00
 //!
 //!   ====== Next Term ======
-//!   Created Friday 18 December 2026
 //!   ```
+//!   The title and the file have the same name: see [`name_for`].
 //! - `notebook.zim` at the top marks the folder as a notebook for Zim.
 //! - A page's pictures (attachments) are in its folder, beside its
 //!   sub-pages: a picture pasted into `Projects:Next Term` is
 //!   `Projects/Next_Term/pasted_image.png`, shown by `{{./pasted_image.png}}`
 //!   in the page, as Zim does.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::Context as _;
+
+use crate::zim_markup::{self, Kind, LinkTarget};
 
 /// What `notebook.zim` says for a new notebook.
 const NOTEBOOK_FILE: &str = "[Notebook]\nversion=0.4\nname=Notes\ninterwiki=\nhome=Home\nicon=\ndocument_root=\nshared=True\nendofline=unix\ndisable_trash=False\nprofile=\n";
 
-/// At most this many search results.
-pub const MAX_HITS: usize = 500;
+/// Bigger files aren't read (they aren't notes).
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// A page in the tree.
+/// A page, as listed: with its text, for finding things in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PageEntry {
+pub struct Note {
     /// The full name, `Projects:Next Term`.
     pub name: String,
-    /// How many `:` deep (0 for top pages).
-    pub depth: usize,
+    pub text: Arc<str>,
+    pub modified: SystemTime,
+    size: u64,
 }
 
-impl PageEntry {
-    /// The last part of the name, as shown in the tree.
-    pub fn title(&self) -> &str {
-        self.name.rsplit(':').next().unwrap_or(&self.name)
+/// The last part of a page's name.
+pub fn leaf(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// The rest of it: the page it's under, if any.
+pub fn parent(name: &str) -> Option<&str> {
+    name.rsplit_once(':').map(|(parent, _)| parent)
+}
+
+impl Note {
+    #[cfg(test)]
+    pub fn for_test(name: &str) -> Self {
+        Self { name: name.to_string(), text: "".into(), modified: SystemTime::UNIX_EPOCH, size: 0 }
+    }
+
+    /// The lines of its text that say something, without their markup.
+    fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        let mut verbatim = false;
+        self.text.lines().skip(body_start(&self.text)).filter_map(move |line| {
+            let parsed = zim_markup::parse_line(line, verbatim);
+            match parsed.kind {
+                Kind::Fence => verbatim = !verbatim,
+                Kind::Images | Kind::Rule | Kind::Heading(1) => {}
+                Kind::Code => return Some(line.trim().to_string()).filter(|line| !line.is_empty()),
+                _ => {
+                    let shown = zim_markup::show(line, parsed.text, None).text;
+                    return Some(shown.trim().to_string()).filter(|line| !line.is_empty());
+                }
+            }
+            None
+        })
+    }
+
+    /// Its first words, below the title.
+    pub fn preview(&self) -> String {
+        self.lines().find(|line| !line.starts_with("Created ")).unwrap_or_default()
     }
 }
 
-/// A search result: a page whose name matches (`line: None`), or a line
-/// of one (0-based, in the file).
+/// A note with all the words looked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hit {
-    pub page: String,
-    pub line: Option<usize>,
-    pub text: String,
+pub struct Found {
+    /// Which note.
+    pub index: usize,
+    /// The first line with one of the words (else its first words).
+    pub line: String,
+}
+
+/// The notes whose name or text has every word of `query` (any case):
+/// those with it in the name first, else in the order they're in.
+pub fn find(notes: &[Note], query: &str) -> Vec<Found> {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let has = |text: &str, word: &str| !zim_markup::find_word(text, word).is_empty();
+    let mut found: Vec<(bool, Found)> = notes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, note)| {
+            let in_name = words.iter().all(|word| has(&note.name, word));
+            let body = &note.text[note.text.split_inclusive('\n').take(body_start(&note.text)).map(str::len).sum()..];
+            if !in_name && !words.iter().all(|word| has(&note.name, word) || has(body, word)) {
+                return None;
+            }
+            let line = note.lines().find(|line| words.iter().any(|word| has(line, word))).unwrap_or_else(|| note.preview());
+            Some((in_name, Found { index, line }))
+        })
+        .collect();
+    found.sort_by_key(|(in_name, _)| !in_name);
+    found.into_iter().map(|(_, found)| found).collect()
+}
+
+/// The name of the page with title `title`: what a file name can't have is
+/// left out. Empty if nothing's left.
+pub fn name_for(title: &str) -> String {
+    let name: String = title.chars().map(|c| if matches!(c, ':' | '/' | '\\' | '\t') { ' ' } else { c }).collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    name.trim_start_matches('.').chars().take(80).collect::<String>().trim().to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -123,13 +195,81 @@ impl Notebook {
         (!parts.is_empty() && path.extension().is_some_and(|extension| extension == "txt")).then(|| parts.join(":"))
     }
 
-    /// Every page, in tree order (a page, then its sub-pages; A to Z).
-    pub fn pages(&self) -> Vec<PageEntry> {
+    /// Every page's name, A to Z.
+    pub fn pages(&self) -> Vec<String> {
         let mut names = Vec::new();
         collect(&self.root, &mut Vec::new(), &mut names);
         names.sort_by_key(|parts: &Vec<String>| parts.iter().map(|part| part.to_lowercase()).collect::<Vec<_>>());
         names.dedup();
-        names.into_iter().map(|parts| PageEntry { depth: parts.len() - 1, name: parts.join(":") }).collect()
+        names.into_iter().map(|parts| parts.join(":")).collect()
+    }
+
+    /// Every page that has a file, the last changed first. Those that
+    /// didn't change since `known` aren't read again.
+    pub fn notes(&self, known: &[Note]) -> Vec<Note> {
+        let known: HashMap<&str, &Note> = known.iter().map(|note| (note.name.as_str(), note)).collect();
+        let mut notes: Vec<Note> = self
+            .pages()
+            .into_iter()
+            .filter_map(|name| {
+                let path = self.path_of(&name);
+                let metadata = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
+                let (modified, size) = (metadata.modified().ok()?, metadata.len());
+                if let Some(note) = known.get(name.as_str()).filter(|note| note.modified == modified && note.size == size) {
+                    return Some((*note).clone());
+                }
+                let bytes = if size > MAX_BYTES { Vec::new() } else { std::fs::read(&path).ok()? };
+                Some(Note { name, text: String::from_utf8_lossy(&bytes).into(), modified, size })
+            })
+            .collect();
+        notes.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+        notes
+    }
+
+    /// `name`, or `name 2`, `name 3`…: one no page has.
+    pub fn free_name(&self, name: &str) -> String {
+        (1..)
+            .map(|n| if n == 1 { name.to_string() } else { format!("{name} {n}") })
+            .find(|name| !self.path_of(name).exists() && !self.attachments(name).exists())
+            .expect("a free name")
+    }
+
+    /// Page `old` is `new` now: the links to it, in every page, follow.
+    /// `before`: the pages there were.
+    pub fn follow_rename(&self, old: &str, new: &str, before: &[String]) -> anyhow::Result<()> {
+        let after = self.pages();
+        for page in &after {
+            let page = page.as_str();
+            let path = self.path_of(page);
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            // The page may have moved itself.
+            let was = match page.strip_prefix(new) {
+                Some(rest) if rest.is_empty() || rest.starts_with(':') => format!("{old}{rest}"),
+                _ => page.to_string(),
+            };
+            let changed = zim_markup::change_links(&text, |target| match zim_markup::resolve(&was, target, before) {
+                // Below a page that moved: it still is.
+                _ if was != page && target.starts_with('+') => None,
+                LinkTarget::Page(name) if name.eq_ignore_ascii_case(old) => Some(format!(":{new}")),
+                LinkTarget::Page(name) => {
+                    if let Some(under) = name.strip_prefix(old).filter(|rest| rest.starts_with(':')) {
+                        // Two pages that moved together may need nothing.
+                        let there = format!("{new}{under}");
+                        let same = zim_markup::resolve(page, target, &after) == LinkTarget::Page(there.clone());
+                        return (!same).then(|| format!(":{there}"));
+                    }
+                    // A page that moved still links to what it did.
+                    let there = before.iter().any(|page| page.eq_ignore_ascii_case(&name));
+                    let same = zim_markup::resolve(page, target, &after) == LinkTarget::Page(name.clone());
+                    (was != page && there && !same).then(|| format!(":{name}"))
+                }
+                _ => None,
+            });
+            if changed != text {
+                std::fs::write(&path, changed).with_context(|| format!("couldn't change the links in {page}"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Creates page `name` (and makes the folder a notebook), if it doesn't
@@ -149,20 +289,12 @@ impl Notebook {
         Ok(path)
     }
 
-    /// Adds `text` at the end of page `name` (created if needed).
-    pub fn append(&self, name: &str, text: &str) -> anyhow::Result<PathBuf> {
-        use std::io::Write as _;
-        let path = self.create(name)?;
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
-        file.write_all(text.as_bytes())?;
-        Ok(path)
-    }
-
     /// Renames page `old` to `new`, with its sub-pages, and its title.
     pub fn rename(&self, old: &str, new: &str) -> anyhow::Result<PathBuf> {
         let new = clean_name(new)?;
         let (old_file, new_file) = (self.path_of(old), self.path_of(&new));
         let (old_folder, new_folder) = (old_file.with_extension(""), new_file.with_extension(""));
+        anyhow::ensure!(!new.starts_with(&format!("{old}:")), "it can't go inside itself");
         anyhow::ensure!(!new_file.exists() && !new_folder.exists(), "there's already a page {new}");
         if let Some(parent) = new_file.parent() {
             std::fs::create_dir_all(parent)?;
@@ -181,6 +313,7 @@ impl Notebook {
         if old_folder.is_dir() {
             std::fs::rename(&old_folder, &new_folder)?;
         }
+        self.drop_empty_folders(old);
         Ok(new_file)
     }
 
@@ -256,7 +389,8 @@ impl Notebook {
     /// How many sub-pages page `name` has.
     pub fn sub_pages(&self, name: &str) -> usize {
         let prefix = format!("{name}:");
-        self.pages().iter().filter(|page| page.name.starts_with(&prefix)).count()
+        // Not the folders in it that have no text of their own.
+        self.pages().iter().filter(|page| page.starts_with(&prefix) && self.path_of(page).exists()).count()
     }
 
     /// Deletes page `name` and its sub-pages (to the trash, if there's one).
@@ -269,35 +403,20 @@ impl Notebook {
                 deleted = nt_project::file_ops::delete(&path)?;
             }
         }
+        self.drop_empty_folders(name);
         Ok(deleted)
     }
 
-    /// Pages whose name, or a line of their text, contains `query` (any
-    /// case). Names first, then lines, in tree order.
-    pub fn search(&self, query: &str) -> Vec<Hit> {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let pages = self.pages();
-        let mut hits: Vec<Hit> = pages
-            .iter()
-            .filter(|page| page.name.to_lowercase().contains(&query))
-            .map(|page| Hit { page: page.name.clone(), line: None, text: page.name.clone() })
-            .collect();
-        for page in &pages {
-            let Ok(text) = std::fs::read_to_string(self.path_of(&page.name)) else { continue };
-            let body = body_start(&text);
-            for (line, content) in text.lines().enumerate().skip(body) {
-                if hits.len() >= MAX_HITS {
-                    return hits;
-                }
-                if content.to_lowercase().contains(&query) {
-                    hits.push(Hit { page: page.name.clone(), line: Some(line), text: content.trim().to_string() });
-                }
+    /// Page `name` isn't there any more: the folders it was in go, if it was
+    /// all they had. (Only empty folders can be removed this way.)
+    fn drop_empty_folders(&self, name: &str) {
+        let mut name = name;
+        while let Some(folder) = parent(name) {
+            if std::fs::remove_dir(self.attachments(folder)).is_err() {
+                break;
             }
+            name = folder;
         }
-        hits
     }
 }
 
@@ -353,28 +472,6 @@ fn zim_path(entry: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// The pictures a page's text shows: (line, link) for each `{{link}}`,
-/// without Zim's `?width=…` options.
-pub fn images(text: &str) -> Vec<(usize, String)> {
-    let mut found = Vec::new();
-    for (line, content) in text.lines().enumerate() {
-        let mut rest = content;
-        while let Some(start) = rest.find("{{") {
-            let Some(end) = rest[start..].find("}}") else { break };
-            let link = &rest[start + 2..start + end];
-            let link = link.split('?').next().unwrap_or(link).trim();
-            let is_image = std::path::Path::new(link).extension().is_some_and(|extension| {
-                matches!(extension.to_ascii_lowercase().to_str(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tif" | "tiff"))
-            });
-            if is_image {
-                found.push((line, link.to_string()));
-            }
-            rest = &rest[start + end + 2..];
-        }
-    }
-    found
-}
-
 /// The first line after Zim's header (0 if there's none).
 pub fn body_start(text: &str) -> usize {
     if !text.starts_with("Content-Type:") {
@@ -395,12 +492,11 @@ pub fn note(time: &str, source: &str, text: &str) -> String {
     format!("\n==== {time} · {source} ====\n'''\n{text}\n'''\n")
 }
 
-/// A new page's text.
-fn new_page(title: &str, now: &jiff::Zoned) -> String {
+/// A new page's text, up to below its title.
+pub fn new_page(title: &str, now: &jiff::Zoned) -> String {
     format!(
-        "Content-Type: text/x-zim-wiki\nWiki-Format: zim 0.6\nCreation-Date: {}\n\n====== {title} ======\nCreated {}\n\n",
+        "Content-Type: text/x-zim-wiki\nWiki-Format: zim 0.6\nCreation-Date: {}\n\n====== {title} ======\n\n",
         now.strftime("%Y-%m-%dT%H:%M:%S%:z"),
-        now.strftime("%A %-d %B %Y"),
     )
 }
 
@@ -476,6 +572,11 @@ fn decode(part: &str) -> String {
 mod tests {
     use super::*;
 
+    fn append(notebook: &Notebook, name: &str, text: &str) -> anyhow::Result<()> {
+        let path = notebook.create(name)?;
+        Ok(std::fs::write(&path, std::fs::read_to_string(&path)? + text)?)
+    }
+
     fn scratch(name: &str) -> Notebook {
         let root = std::env::temp_dir().join(format!("nt-notebook-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -511,13 +612,10 @@ mod tests {
         assert_eq!(notebook.save_image("A:B", b"png2", "png").unwrap(), "{{./pasted_image001.png}}");
         assert_eq!(std::fs::read(notebook.root().join("A/B/pasted_image001.png")).unwrap(), b"png2");
         // The folder is the page's own: no new page appears.
-        let names: Vec<String> = notebook.pages().into_iter().map(|page| page.name).collect();
+        let names: Vec<String> = notebook.pages();
         assert_eq!(names, ["A", "A:B"]);
         assert_eq!(notebook.image_path("A:B", "./pasted_image.png"), notebook.root().join("A/B/./pasted_image.png"));
         assert_eq!(notebook.image_path("A:B", "/tmp/x.png"), PathBuf::from("/tmp/x.png"));
-
-        let text = "intro\n{{./pasted_image.png}}\nsee {{./a.jpg?width=300}} and {{./doc.pdf}}\n";
-        assert_eq!(images(text), [(1, "./pasted_image.png".to_string()), (2, "./a.jpg".to_string())]);
 
         // A copy of the page has its pictures too.
         let copy = notebook.duplicate("A:B").unwrap();
@@ -543,27 +641,29 @@ mod tests {
     fn pages_are_created_listed_searched_renamed_and_deleted() {
         let notebook = scratch("pages");
         notebook.create("Rust").unwrap();
-        notebook.append("Rust:Async Code", &note("2026-12-18 14:02", "~/a/main.rs:3", "async fn go() {}")).unwrap();
+        append(&notebook, "Rust:Async Code", &note("2026-12-18 14:02", "~/a/main.rs:3", "async fn go() {}")).unwrap();
         notebook.create("journal").unwrap();
         assert!(notebook.root().join("notebook.zim").exists());
-        let names: Vec<(String, usize)> = notebook.pages().into_iter().map(|page| (page.name, page.depth)).collect();
-        assert_eq!(names, [("journal".into(), 0), ("Rust".into(), 0), ("Rust:Async Code".into(), 1)]);
+        assert_eq!(notebook.pages(), ["journal", "Rust", "Rust:Async Code"]);
 
         let text = std::fs::read_to_string(notebook.path_of("Rust:Async Code")).unwrap();
         assert!(text.starts_with("Content-Type: text/x-zim-wiki\nWiki-Format: zim 0.6\nCreation-Date: "));
-        assert!(text.contains("\n\n====== Async Code ======\nCreated "));
+        assert!(text.contains("\n\n====== Async Code ======\n\n"));
         assert!(text.ends_with("\n\n==== 2026-12-18 14:02 · ~/a/main.rs:3 ====\n'''\nasync fn go() {}\n'''\n"), "{text}");
         assert!(without_header(&text).starts_with("====== Async Code ======\n"));
 
-        let hits = notebook.search("ASYNC");
-        assert_eq!(hits[0], Hit { page: "Rust:Async Code".into(), line: None, text: "Rust:Async Code".into() });
-        assert!(hits.iter().any(|hit| hit.line.is_some() && hit.text == "async fn go() {}"));
+        let notes = notebook.notes(&[]);
+        let names = |query: &str| -> Vec<&str> { find(&notes, query).iter().map(|found| notes[found.index].name.as_str()).collect() };
+        assert_eq!(names("ASYNC"), ["Rust:Async Code"]);
+        assert_eq!(names("go rust"), ["Rust:Async Code"]);
+        assert_eq!(find(&notes, "fn")[0].line, "async fn go() {}");
         // The header doesn't match.
-        assert!(notebook.search("x-zim-wiki").is_empty());
+        assert!(names("x-zim-wiki").is_empty() && names(" ").is_empty());
+        // Nothing changed: nothing is read again.
+        assert!(Arc::ptr_eq(&notebook.notes(&notes)[0].text, &notes[0].text));
 
         notebook.rename("Rust", "Languages:Rust").unwrap();
-        let names: Vec<String> = notebook.pages().into_iter().map(|page| page.name).collect();
-        assert_eq!(names, ["journal", "Languages", "Languages:Rust", "Languages:Rust:Async Code"]);
+        assert_eq!(notebook.pages(), ["journal", "Languages", "Languages:Rust", "Languages:Rust:Async Code"]);
         assert!(std::fs::read_to_string(notebook.path_of("Languages:Rust")).unwrap().contains("====== Rust ======"));
         assert!(notebook.rename("journal", "Languages:Rust").is_err());
 
@@ -574,5 +674,71 @@ mod tests {
         assert!(copy.contains("====== Rust copy ======") && copy.contains("async") == false);
         assert_eq!(notebook.sub_pages("Languages:Rust copy"), 0);
         std::fs::remove_dir_all(notebook.root()).unwrap();
+    }
+
+    #[test]
+    fn links_follow_a_renamed_page() {
+        let notebook = scratch("links");
+        for page in ["Work", "Work:Kernel", "Work:Kernel:Usb", "Home"] {
+            notebook.create(page).unwrap();
+        }
+        append(&notebook, "Work:Kernel:Usb", "[[Kernel]] [[+Sub]]\n").unwrap();
+        append(&notebook, "Home", "[[Work:Kernel|the kernel]], [[Work:Kernel:Usb]], [[Work]], [[https://kernel.org]]\n").unwrap();
+        let before = notebook.pages();
+        notebook.rename("Work:Kernel", "Work:Linux").unwrap();
+        notebook.follow_rename("Work:Kernel", "Work:Linux", &before).unwrap();
+        let text = |page: &str| std::fs::read_to_string(notebook.path_of(page)).unwrap();
+        assert!(text("Work:Linux:Usb").contains("[[:Work:Linux]] [[+Sub]]"), "{}", text("Work:Linux:Usb"));
+        assert!(
+            text("Home").contains("[[:Work:Linux|the kernel]], [[:Work:Linux:Usb]], [[Work]], [[https://kernel.org]]"),
+            "{}",
+            text("Home")
+        );
+        std::fs::remove_dir_all(notebook.root()).unwrap();
+    }
+
+    #[test]
+    fn moving_a_page_to_another_folder() {
+        let notebook = scratch("move");
+        append(&notebook, "Work:Board:Usb", "[[Fuses]] [[Nothing]] [[:Home]]\n").unwrap();
+        for page in ["Work:Board:Fuses", "Home"] {
+            notebook.create(page).unwrap();
+        }
+        let before = notebook.pages();
+        notebook.rename("Work:Board:Usb", "Images:Usb").unwrap();
+        notebook.follow_rename("Work:Board:Usb", "Images:Usb", &before).unwrap();
+        let text = std::fs::read_to_string(notebook.path_of("Images:Usb")).unwrap();
+        assert!(text.contains("[[:Work:Board:Fuses]] [[Nothing]] [[:Home]]"), "{text}");
+        // Two that move together keep the links between them.
+        append(&notebook, "Work:Board:Boot", "[[Fuses]]\n").unwrap();
+        let before = notebook.pages();
+        notebook.rename("Work:Board", "Home:Board").unwrap();
+        notebook.follow_rename("Work:Board", "Home:Board", &before).unwrap();
+        assert!(std::fs::read_to_string(notebook.path_of("Home:Board:Boot")).unwrap().contains("[[Fuses]]"));
+        assert!(std::fs::read_to_string(notebook.path_of("Images:Usb")).unwrap().contains("[[:Home:Board:Fuses]]"));
+        assert!(!notebook.attachments("Work").exists());
+        std::fs::remove_file(notebook.path_of("Home:Board:Boot")).unwrap();
+        // Not inside itself; and an empty folder goes with its last page.
+        assert!(notebook.rename("Home", "Home:Board:Home").is_err());
+        notebook.rename("Home:Board:Fuses", "Fuses").unwrap();
+        assert!(!notebook.attachments("Home").exists());
+        std::fs::remove_dir_all(notebook.root()).unwrap();
+    }
+
+    #[test]
+    fn titles_become_names() {
+        assert_eq!(name_for("  Release 0.9: what's left / when "), "Release 0.9 what's left when");
+        assert_eq!(name_for("...hidden"), "hidden");
+        assert_eq!(name_for(" : "), "");
+        assert_eq!(name_for(&"è".repeat(200)).chars().count(), 80);
+        assert_eq!((leaf("A:B:C"), parent("A:B:C"), parent("A")), ("C", Some("A:B"), None));
+    }
+
+    #[test]
+    fn a_notes_first_words() {
+        let note = |body: &str| Note { name: "A".into(), text: body.into(), modified: SystemTime::UNIX_EPOCH, size: 0 };
+        assert_eq!(note("====== A ======\nCreated Friday\n\n[ ] **Buy** [[Work:Milk]]\n").preview(), "Buy Milk");
+        assert_eq!(note("====== A ======\n'''\nls -l\n'''\n").preview(), "ls -l");
+        assert_eq!(note("====== A ======\n").preview(), "");
     }
 }

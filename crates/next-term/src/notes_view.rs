@@ -1,90 +1,103 @@
-//! The Notes view: a Zim notebook (see `notebook.rs`), like Zim itself.
+//! The Notes view: a Zim notebook (see `notebook.rs`), with one box to find
+//! or write a note, the notes, and the one open.
 //!
-//! - Left: the page tree, and a search box over every page (`/`). Keys
-//!   there: `j` / `k` move, `l` / `h` (→ / ←) unfold / fold sub-pages (as
-//!   do the ▸ arrows), Enter opens the page (a search result: at its
-//!   line), `n` new page (`Parent:Child` makes a sub-page), `N` new
-//!   sub-page of the selected one, `D` duplicates it, `r` renames, `d`
-//!   deletes (after asking), Tab goes to the page, Escape clears the
-//!   search, else leaves. Right-click a page for the same commands (and
-//!   copying its name or link); its right edge can be dragged wider.
-//! - Right: the page, in the editor. Changes are saved by themselves a
-//!   moment after you stop typing, and when you switch pages, as Zim does.
+//! - **The box** (Ctrl+P) finds a note by its name or its text as you type:
+//!   ↑ / ↓ show each, Enter goes into it, Escape goes back to the one
+//!   there was. If there's none, Enter writes a new one with that title
+//!   (Shift+Enter always does; `Folder:Title` puts it under another page).
+//! - **The list** is of the recent notes (the pinned ones, then the last
+//!   changed first) or of the folders (`notes_view/folders.rs`); Ctrl+E, or
+//!   the switch above it, goes from one to the other.
+//! - **The page** is always ready to type in, and saved by itself
+//!   (`notes_view/page.rs`; its text is `page_editor.rs`). Ctrl+N starts a
+//!   new one: its first line is its title, and its name.
+//! - ⋯, or a right-click in the list: pin, rename or move, duplicate,
+//!   export, delete, and so on.
 //!
-//! Pictures: pasting one (a screenshot, say) saves it in the page's folder
-//! and puts `{{./pasted_image.png}}` in the page, as Zim does. The page's
-//! pictures are shown as a strip under it (the one on the cursor's line
-//! marked); a click goes to its line, a double-click opens it.
-//!
-//! The tree is read again whenever the view is shown (the notebook may be
-//! changed in Zim too), and a page that changed on disk is reloaded if it
-//! has no unsaved changes here.
+//! While the view is shown the notebook is read again every moment: it may
+//! be changed in Zim too.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use gpui::prelude::FluentBuilder as _;
-use gpui::StyledImage as _;
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy,
-    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window, div, px,
-    uniform_list,
+    AnyElement, App, ClickEvent, Context, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Task, Window, div, point, px,
 };
-use nt_editor::{Keymap, Position};
-use nt_syntax::SyntaxSet;
 
+mod folders;
 mod notebooks;
-mod page_view;
+mod old_tasks;
+mod page;
+mod page_editor;
+mod page_text;
 
 pub use notebooks::starting_root;
+pub use page_text::TODO;
 
-use crate::actions::{Copy, Paste};
-use crate::editor_view::{EditorView, EditorViewEvent};
-use crate::font::FontSettings;
+use crate::actions::{Copy, ExportNotes, NewNote, Paste, ToggleNotesFolders};
+use crate::chrome;
+use crate::context_menu::MenuEntry;
+use crate::icons::Icon;
 use crate::line_input::{LineInput, LineKey};
-use crate::notebook::{Hit, Notebook, PageEntry};
+use crate::notebook::{self, Found, Note, Notebook, leaf, parent};
+use crate::resize::Resize;
+use crate::scrollbar;
 use crate::toast::Toast;
-use crate::{chrome, syntax_theme};
+use crate::zim_markup::find_word;
+use page::OpenPage;
 
-const ROW_HEIGHT: f32 = 24.0;
-const SIDEBAR_WIDTH: f32 = 280.0;
-const SIDEBAR_MIN_WIDTH: f32 = 140.0;
-/// The height of the pictures in the strip under a page.
-const IMAGE_HEIGHT: f32 = 150.0;
+const SIDEBAR_WIDTH: f32 = 320.0;
+const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 /// Room dragging the sidebar wider leaves for the page.
 const PAGE_MIN_WIDTH: f32 = 240.0;
+/// The views' buttons at the left of the window.
+const VIEW_BAR_WIDTH: f32 = 56.0;
+
+/// The heights of the list's rows.
+const GROUP_HEIGHT: f32 = 32.0;
+const NOTE_HEIGHT: f32 = 54.0;
+const NEW_HEIGHT: f32 = 46.0;
+const FOLDER_ROW_HEIGHT: f32 = 32.0;
+
+/// How often the notebook is read again while it's shown.
+const READ_AGAIN: Duration = Duration::from_secs(2);
 
 /// What's dragged when the sidebar's edge is dragged.
 struct SidebarResize;
 
-/// A command on a page of the tree (its right-click menu), or with no
-/// page (the menu of the empty space below the pages).
+/// A command on a page or a folder (their menus).
 #[derive(Debug, Clone, PartialEq, gpui::Action)]
 #[action(namespace = notes, no_json)]
 pub struct PageCommand {
     pub op: PageOp,
-    pub page: Option<String>,
+    pub page: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageOp {
     Open,
-    /// A new page beside it (with the same parent).
-    NewPage,
-    NewSubPage,
-    Duplicate,
+    /// A new note under it.
+    NewIn,
+    /// Shows it in the folders.
+    Show,
+    /// Pins it to the top of the list, or not any more.
+    Pin,
+    /// Every page as wide as the window, or a narrow column.
+    Width,
     Rename,
-    Delete,
-    CopyName,
+    Duplicate,
     /// `[[Page:Name]]`, Zim's link to it.
     CopyLink,
+    /// Its file, in Code.
+    OpenSource,
     OpenInZim,
+    Delete,
 }
-/// Changes are saved this long after the last one.
-const AUTOSAVE_DELAY: Duration = Duration::from_millis(1000);
 
 /// What the view asks the workspace for.
 #[derive(Debug, Clone)]
@@ -92,119 +105,134 @@ pub enum NotesEvent {
     Toast(Toast),
     /// Right-click in the page, at this window position.
     ContextMenu(Point<Pixels>),
-    /// Right-click in the tree, on this page (or below the pages).
-    TreeMenu(Point<Pixels>, Option<String>),
-    /// A click on the notebook's name (the sidebar's title), here.
+    /// ⋯, or a right-click in the list: this page's (or folder's)
+    /// commands, here.
+    PageMenu(Point<Pixels>, String),
+    /// A click on a folder above the note: what's in it, here.
+    FolderMenu(Point<Pixels>, String),
+    /// A click on the notebook's name, here.
     NotebookMenu(Point<Pixels>),
+    /// Open a file in Code, at this line (from 0).
+    OpenFile(PathBuf, usize),
     /// Leave the view.
     Close,
 }
 
-/// What the line being typed in the sidebar is for.
+/// A row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum InputFor {
-    NewPage,
-    Rename(String),
+enum Row {
+    Group(&'static str),
+    /// A note (its place in `notes`), and the line that was found.
+    Note(usize, Option<String>),
+    /// Make a note with this title.
+    New(String),
+    /// A folder; `note`: it's a note too.
+    Folder { name: String, depth: usize, count: usize, note: Option<usize>, open: bool },
+    /// A note in the folders, and how deep.
+    Leaf(usize, usize),
+    /// The new note being written, in its folder.
+    Draft(usize),
 }
 
-/// The editor's settings, from the workspace.
-#[derive(Clone)]
-pub struct EditorSettings {
-    pub font: FontSettings,
-    pub syntax: Arc<SyntaxSet>,
-    pub show_whitespace: bool,
-    pub keymap: Keymap,
+impl Row {
+    fn height(&self) -> f32 {
+        match self {
+            Row::Group(_) => GROUP_HEIGHT,
+            Row::Note(..) => NOTE_HEIGHT,
+            Row::New(_) => NEW_HEIGHT,
+            Row::Folder { .. } | Row::Leaf(..) | Row::Draft(_) => FOLDER_ROW_HEIGHT,
+        }
+    }
 }
 
 pub struct NotesView {
     notebook: Notebook,
-    settings: EditorSettings,
-    pages: Vec<PageEntry>,
-    /// The pages whose sub-pages are shown, and the indexes into `pages`
-    /// of the rows the tree shows (pages whose parents are all unfolded).
-    expanded: HashSet<String>,
-    tree: Vec<usize>,
-    /// The search typed; while it isn't empty, the list shows `hits`.
-    search: LineInput,
-    /// Typing goes to the search box.
-    searching: bool,
-    hits: Vec<Hit>,
-    selected: usize,
-    /// The open page, its editor, and when its file last changed.
-    page: Option<String>,
-    editor: Option<Entity<EditorView>>,
-    page_modified: Option<SystemTime>,
-    _editor_events: Option<Subscription>,
+    /// The notes, the last changed first.
+    notes: Vec<Note>,
+    pinned: Vec<String>,
+    rows: Vec<Row>,
+    /// What's typed in the box.
+    query: LineInput,
+    /// While finding: the note that was open before.
+    before_search: Option<Option<String>>,
+    /// The row that makes a new note is the one chosen.
+    on_new: bool,
+    /// The list is of the folders, not of the recent notes; which are
+    /// unfolded; and the one chosen, if it isn't a note.
+    folders: bool,
+    unfolded: HashSet<String>,
+    on_folder: Option<String>,
+    open: Option<OpenPage>,
     /// Bumped on every change; an autosave for an older one does nothing.
     edits: u64,
-    input: Option<(InputFor, LineInput)>,
+    /// Bumped when the notes are read; what an older reading found is old.
+    readings: u64,
+    /// The new name being typed, of this page.
+    input: Option<(String, LineInput)>,
     confirm_delete: Option<String>,
-    /// The page last had the keyboard (else the sidebar).
+    /// The page last had the keyboard (else the box).
     page_focused: bool,
     focus_handle: FocusHandle,
-    /// The page shows its source in the editor (else it's shown as Zim
-    /// shows it), the rendered view's keyboard focus and scrolling, and
-    /// the line to scroll it to on the next frame.
-    editing: bool,
-    view_focus: FocusHandle,
-    view_scroll: gpui::ScrollHandle,
-    scroll_to_line: Option<usize>,
-    scroll: UniformListScrollHandle,
-    /// The sidebar's width (its edge can be dragged).
+    scroll: ScrollHandle,
+    /// The page is a narrow column, not as wide as the window.
+    narrow: bool,
+    /// Where the list's scrollbar was grabbed.
+    scroll_grab: scrollbar::Grab,
     sidebar_width: f32,
-    /// The open page's pictures: (line, file), from its text.
-    images: Vec<(usize, PathBuf)>,
-    /// The pages opened, as tabs above the page; where the notebooks
-    /// (and their tabs) are kept.
-    tabs: Vec<String>,
+    /// The font of code, and of the rest.
+    mono: SharedString,
+    family: Option<SharedString>,
+    /// Where the notebooks' pinned and open pages are kept.
     state_path: Option<PathBuf>,
+    visible: bool,
+    _reading: Task<()>,
 }
 
 impl EventEmitter<NotesEvent> for NotesView {}
 
 impl Focusable for NotesView {
-    /// The page, if it had the keyboard last, else the sidebar.
+    /// The page, if it had the keyboard last, else the box.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match &self.editor {
-            Some(editor) if self.page_focused && self.editing => editor.focus_handle(cx),
-            Some(_) if self.page_focused => self.view_focus.clone(),
+        match &self.open {
+            Some(open) if self.page_focused => open.editor.focus_handle(cx),
             _ => self.focus_handle.clone(),
         }
     }
 }
 
 impl NotesView {
-    pub fn new(notebook: Notebook, settings: EditorSettings, cx: &mut Context<Self>) -> Self {
+    pub fn new(notebook: Notebook, mono: SharedString, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
             notebook,
-            settings,
-            pages: Vec::new(),
-            expanded: HashSet::new(),
-            tree: Vec::new(),
-            search: LineInput::default(),
-            searching: false,
-            hits: Vec::new(),
-            selected: 0,
-            page: None,
-            editor: None,
-            page_modified: None,
-            _editor_events: None,
+            notes: Vec::new(),
+            pinned: Vec::new(),
+            rows: Vec::new(),
+            query: LineInput::default(),
+            before_search: None,
+            on_new: false,
+            folders: true,
+            unfolded: HashSet::new(),
+            on_folder: None,
+            open: None,
             edits: 0,
+            readings: 0,
             input: None,
             confirm_delete: None,
             page_focused: false,
             focus_handle: cx.focus_handle(),
-            editing: false,
-            view_focus: cx.focus_handle(),
-            view_scroll: gpui::ScrollHandle::new(),
-            scroll_to_line: None,
-            scroll: UniformListScrollHandle::new(),
+            scroll: ScrollHandle::new(),
+            narrow: false,
+            scroll_grab: Default::default(),
             sidebar_width: SIDEBAR_WIDTH,
-            images: Vec::new(),
-            tabs: Vec::new(),
+            mono,
+            family: crate::font::interface_family(cx),
             state_path: nt_session::notebooks_path(),
+            visible: false,
+            _reading: Self::read_again(cx),
         };
-        view.tabs = view.saved_tabs();
+        view.pinned = view.saved_pins();
+        (view.unfolded, view.folders) = view.saved_folders();
+        view.narrow = view.saved_state().narrow_page;
         view
     }
 
@@ -212,646 +240,466 @@ impl NotesView {
         &self.notebook
     }
 
-    /// The pages, in tree order.
-    pub fn pages(&self) -> &[PageEntry] {
-        &self.pages
+    pub fn notes(&self) -> &[Note] {
+        &self.notes
     }
 
-    /// The open page's name.
-    pub fn page(&self) -> Option<&str> {
-        self.page.as_deref()
-    }
-
-    pub fn editor(&self) -> Option<&Entity<EditorView>> {
-        self.editor.as_ref()
-    }
-
-    pub fn set_settings(&mut self, settings: EditorSettings, cx: &mut Context<Self>) {
-        if let Some(editor) = &self.editor {
-            editor.update(cx, |editor, cx| editor.set_keymap(settings.keymap, cx));
+    pub fn set_mono(&mut self, mono: SharedString, cx: &mut Context<Self>) {
+        if let Some(open) = &self.open {
+            open.editor.update(cx, |editor, cx| editor.set_mono(mono.clone(), cx));
         }
-        self.settings = settings;
+        self.mono = mono;
     }
 
-    /// The view is shown: read the tree again, reload the page if it
-    /// changed on disk, and open one if none is (the last changed).
+    /// The view is shown: reads the notebook, and opens the page open last
+    /// time (else the last changed) if none is.
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reload_pages();
-        let changed_on_disk = self.page.as_ref().is_some_and(|page| {
-            modified_time(&self.notebook.path_of(page)) != self.page_modified
-        });
-        let unsaved = self.editor.as_ref().is_some_and(|editor| editor.read(cx).is_modified());
-        match self.page.clone() {
-            // Gone (renamed or deleted elsewhere): not made again.
-            Some(page) if !self.pages.iter().any(|entry| entry.name == page) && !unsaved => {
-                self.close_page();
+        self.visible = true;
+        self.copy_old_tasks(cx);
+        self.refresh(cx);
+        self.follow_disk(cx);
+        if self.open.is_none() {
+            let there = |name: &String| self.notes.iter().any(|note| note.name == *name);
+            let page = self.saved_open_page().filter(there).or_else(|| Some(self.notes.first()?.name.clone()));
+            if let Some(page) = page {
+                self.open_page(&page, Vec::new(), false, window, cx);
             }
-            Some(page) if changed_on_disk && !unsaved => self.open_page(&page, None, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// The view is hidden: the page is saved. A new note with nothing in
+    /// it goes.
+    pub fn hidden(&mut self, cx: &mut Context<Self>) {
+        self.visible = false;
+        self.finish_page(cx);
+        if self.open.as_ref().is_some_and(|open| open.name.is_none()) {
+            self.open = None;
+            self.page_focused = false;
+        }
+    }
+
+    /// Reads the notebook again. (Only what changed is read.)
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.notes = self.notebook.notes(&self.notes);
+        self.readings += 1;
+        self.make_rows();
+        cx.notify();
+    }
+
+    /// Reads it again every moment, in the background, while it's shown.
+    fn read_again(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(READ_AGAIN).await;
+                let Ok(state) = this.update(cx, |this, _| {
+                    this.visible.then(|| (this.notebook.clone(), this.notes.clone(), this.readings))
+                }) else {
+                    break; // The view is gone.
+                };
+                let Some((notebook, known, reading)) = state else { continue };
+                let notes = cx.background_executor().spawn(async move { notebook.notes(&known) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    // Unless it was read, or changed here, meanwhile.
+                    if this.readings == reading && this.notes != notes {
+                        this.notes = notes;
+                        this.make_rows();
+                        this.follow_disk(cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+    }
+
+    // ----- Finding ------------------------------------------------------------------------------
+
+    fn words(&self) -> Vec<String> {
+        self.query.text().split_whitespace().map(str::to_string).collect()
+    }
+
+    fn make_rows(&mut self) {
+        self.rows = if self.query.text().trim().is_empty() && self.folders {
+            let draft = self.open.as_ref().filter(|open| open.name.is_none()).map(|open| open.under.as_deref());
+            folders::tree(&self.notes, &self.pinned, &self.unfolded, draft)
+        } else if self.query.text().trim().is_empty() {
+            grouped(&self.notes, &self.pinned, &jiff::Zoned::now())
+        } else {
+            let found = notebook::find(&self.notes, self.query.text());
+            let title = self.query.text().trim().to_string();
+            let exact = self.notes.iter().any(|note| note.name.eq_ignore_ascii_case(&title));
+            let rows = found.into_iter().map(|Found { index, line }| Row::Note(index, Some(line)));
+            rows.chain((!exact).then_some(Row::New(title))).collect()
+        };
+        self.on_new &= matches!(self.rows.last(), Some(Row::New(_)));
+    }
+
+    /// The keyboard goes to the box.
+    pub(super) fn focus_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.page_focused = false;
+        cx.notify();
+    }
+
+    /// Ctrl+P: finds a note, from an empty box.
+    pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input = None;
+        self.confirm_delete = None;
+        if self.page_focused {
+            self.clear_search();
+        }
+        self.focus_box(window, cx);
+    }
+
+    fn clear_search(&mut self) {
+        self.query = LineInput::default();
+        self.before_search = None;
+        self.on_new = false;
+        self.make_rows();
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    /// Remembers which note is open, when finding starts.
+    fn start_search(&mut self) {
+        if self.before_search.is_none() {
+            self.before_search = Some(self.page().map(str::to_string));
+        }
+    }
+
+    /// The box changed: shows the first note found.
+    fn query_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query.text().trim().is_empty() {
+            return self.end_search(window, cx);
+        }
+        self.start_search();
+        self.finish_page(cx);
+        self.on_new = false;
+        self.make_rows();
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.choose(0, window, cx);
+    }
+
+    /// Escape: back to the list, and the note open before.
+    fn end_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.before_search.take().flatten();
+        self.clear_search();
+        if let Some(name) = before.filter(|name| self.notes.iter().any(|note| note.name == *name)) {
+            self.open_page(&name, Vec::new(), false, window, cx);
+        } else if let Some(open) = &self.open {
+            open.editor.update(cx, |editor, cx| editor.mark(Vec::new(), cx));
+        }
+        self.scroll_to_open();
+    }
+
+    /// The note or folder of a row.
+    fn row_name<'a>(&'a self, row: &'a Row) -> Option<&'a str> {
+        match row {
+            Row::Folder { name, .. } => Some(name),
+            Row::Note(note, _) | Row::Leaf(note, _) => Some(&self.notes[*note].name),
+            Row::Group(_) | Row::New(_) | Row::Draft(_) => None,
+        }
+    }
+
+    /// Which row is chosen: the open note's, a folder's, or the one for a
+    /// new note.
+    fn chosen(&self) -> Option<usize> {
+        if self.on_new {
+            return self.rows.len().checked_sub(1);
+        }
+        if self.on_folder.is_none() && self.open.as_ref().is_some_and(|open| open.name.is_none()) {
+            return self.rows.iter().position(|row| matches!(row, Row::Draft(_)));
+        }
+        let name = self.on_folder.as_deref().or(self.page())?;
+        self.rows.iter().position(|row| self.row_name(row) == Some(name))
+    }
+
+    /// Chooses row `index`: shows its note.
+    fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.rows.get(index) {
+            Some(Row::Note(note, _) | Row::Leaf(note, _) | Row::Folder { note: Some(note), .. }) => {
+                self.on_new = false;
+                let name = self.notes[*note].name.clone();
+                self.open_page(&name, self.words(), false, window, cx);
+                self.scroll_to_open();
+            }
+            Some(Row::New(_)) => {
+                self.on_new = true;
+                self.scroll_to(index);
+            }
+            Some(Row::Folder { name, .. }) => {
+                self.on_folder = Some(name.clone());
+                self.scroll_to(index);
+            }
             _ => {}
         }
-        // The page open last time, else the one changed last.
-        if self.page.is_none()
-            && let Some(page) = self.saved_open_page().or_else(|| self.last_changed_page())
-        {
-            self.open_page(&page, None, window, cx);
-        }
-        self.select_page();
         cx.notify();
     }
 
-    /// The view is hidden: save the page.
-    pub fn hidden(&mut self, cx: &mut Context<Self>) {
-        self.save(cx);
-    }
-
-    fn reload_pages(&mut self) {
-        self.pages = self.notebook.pages();
-        self.rebuild_tree();
-        if !self.search.text().is_empty() {
-            self.hits = self.notebook.search(self.search.text());
-        }
-        self.selected = self.selected.min(self.row_count().saturating_sub(1));
-        self.drop_missing_tabs();
-    }
-
-    fn last_changed_page(&self) -> Option<String> {
-        self.pages
-            .iter()
-            .filter_map(|page| Some((modified_time(&self.notebook.path_of(&page.name))?, &page.name)))
-            .max()
-            .map(|(_, name)| name.clone())
-    }
-
-    /// Adds `note` at the end of page `name` (made if it's new): in its
-    /// editor if it's open (and saved), else in its file.
-    pub fn append(&mut self, name: &str, note: &str, cx: &mut Context<Self>) -> anyhow::Result<String> {
-        let name = crate::notebook::clean_name(name)?;
-        match (&self.editor, &self.page) {
-            (Some(editor), Some(page)) if *page == name => {
-                editor.update(cx, |editor, cx| editor.append_and_save(note, cx))?;
-                self.page_modified = modified_time(&self.notebook.path_of(&name));
-            }
-            _ => {
-                self.notebook.append(&name, note)?;
-            }
-        }
-        self.reload_pages();
-        cx.notify();
-        Ok(name)
-    }
-
-    /// Opens page `name` (made if it's new), at `line` if given, and gives
-    /// it the keyboard.
-    pub fn open_page(&mut self, name: &str, line: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page.as_deref() != Some(name) {
-            self.save(cx);
-        }
-        let path = match self.notebook.create(name) {
-            Ok(path) => path,
-            Err(error) => return cx.emit(NotesEvent::Toast(Toast::failed(format!("{error:#}")))),
-        };
-        let settings = self.settings.clone();
-        let title = name.to_string();
-        let editor = cx.new(|cx| {
-            EditorView::new(path.clone(), title, settings.font, settings.syntax, settings.show_whitespace, settings.keymap, cx)
-        });
-        // Below the title, or at the line asked for.
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let line = line.unwrap_or_else(|| text.lines().count().saturating_sub(1));
-        editor.update(cx, |editor, cx| editor.go_to(Position::new(line, 0), cx));
-        self._editor_events = Some(cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
-            EditorViewEvent::Focused => {
-                this.page_focused = true;
-                cx.notify();
-            }
-            EditorViewEvent::TitleChanged => this.autosave_later(window, cx),
-            EditorViewEvent::ContextMenu(position) => cx.emit(NotesEvent::ContextMenu(*position)),
-            EditorViewEvent::Notify(toast) => cx.emit(NotesEvent::Toast(toast.clone())),
-            EditorViewEvent::Close => {}
-            EditorViewEvent::PasteImage(image) => this.paste_image(image, window, cx),
-        }));
-        self.editor = Some(editor);
-        self.page = Some(name.to_string());
-        self.add_tab(name);
-        self.scroll_to_line = Some(line);
-        self.focus_page(window, cx);
-        self.page_modified = modified_time(&path);
-        self.images = self.images_of(name, &text);
-        self.page_focused = true;
-        self.reload_pages();
-        // Shown in the tree (its parents unfolded), selected unless the
-        // list shows search results.
-        if self.search.text().is_empty() {
-            self.select_page();
-        } else {
-            self.unfold_parents(name);
-        }
-        cx.notify();
-    }
-
-    fn close_page(&mut self) {
-        self.editor = None;
-        self.page = None;
-        self._editor_events = None;
-        self.page_modified = None;
-        self.page_focused = false;
-    }
-
-    /// Saves the page a moment after the last change.
-    fn autosave_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.edits += 1;
-        let edits = self.edits;
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(AUTOSAVE_DELAY).await;
-            this.update(cx, |this, cx| {
-                if this.edits == edits {
-                    this.save(cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Saves the page, if it has unsaved changes.
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let (Some(editor), Some(page)) = (&self.editor, &self.page) else { return };
-        if editor.read(cx).is_modified() {
-            editor.update(cx, |editor, cx| editor.save_now(cx));
-            self.page_modified = modified_time(&self.notebook.path_of(page));
-        }
-        self.refresh_images(cx);
-    }
-
-    /// The pictures page `name`'s `text` shows.
-    fn images_of(&self, name: &str, text: &str) -> Vec<(usize, PathBuf)> {
-        crate::notebook::images(text)
-            .into_iter()
-            .map(|(line, link)| (line, self.notebook.image_path(name, &link)))
-            .collect()
-    }
-
-    fn refresh_images(&mut self, cx: &mut Context<Self>) {
-        let (Some(editor), Some(page)) = (&self.editor, &self.page) else { return };
-        let Some(text) = editor.read(cx).text() else { return };
-        let images = self.images_of(page, &text);
-        if images != self.images {
-            self.images = images;
-            cx.notify();
-        }
-    }
-
-    /// A picture was pasted into the page: saved beside it, linked at the
-    /// cursor (on a line of its own, as Zim puts it).
-    fn paste_image(&mut self, image: &gpui::Image, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(editor), Some(page)) = (self.editor.clone(), self.page.clone()) else { return };
-        match self.notebook.save_image(&page, &image.bytes, image.format.extension()) {
-            Ok(link) => {
-                editor.update(cx, |editor, cx| editor.insert_text(&format!("{link}\n"), cx));
-                self.save(cx);
-                cx.emit(NotesEvent::Toast(Toast::done(format!("Pasted the picture as {link}"))));
-            }
-            Err(error) => cx.emit(NotesEvent::Toast(Toast::failed(format!("Could not paste the picture: {error:#}")))),
-        }
-        let _ = window;
-    }
-
-    /// The strip of the page's pictures, under it.
-    fn render_images(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.images.is_empty() {
-            return None;
-        }
-        let cursor = self.editor.as_ref().map(|editor| editor.read(cx).cursor().line);
-        let thumbs = self.images.iter().enumerate().map(|(index, (line, path))| {
-            let (line, path) = (*line, path.clone());
-            let current = cursor == Some(line);
-            let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-            div()
-                .id(("notes-image", index))
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .gap_1()
-                .p_1()
-                .rounded_sm()
-                .border_2()
-                .border_color(if current { chrome::accent() } else { chrome::divider() })
-                .cursor_pointer()
-                .child(
-                    gpui::img(path.clone())
-                        .h(px(IMAGE_HEIGHT))
-                        .max_w(px(IMAGE_HEIGHT * 2.0))
-                        .object_fit(gpui::ObjectFit::Contain)
-                        .with_fallback(|| div().text_color(chrome::error_text()).child("can't show it").into_any_element()),
-                )
-                .child(div().text_xs().text_color(chrome::hint_text()).truncate().max_w(px(IMAGE_HEIGHT * 2.0)).child(format!("{name} · line {}", line + 1)))
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    if event.click_count() == 2 {
-                        crate::editor_view::open_in_browser(&path.to_string_lossy());
-                        return;
-                    }
-                    this.edit_at(Some(line), window, cx);
-                }))
-        });
-        Some(
-            div()
-                .id("notes-images")
-                .flex()
-                .gap_2()
-                .p_2()
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(chrome::divider())
-                .bg(chrome::bar_background())
-                .overflow_x_scroll()
-                .children(thumbs)
-                .into_any_element(),
-        )
-    }
-
-    // ----- The list --------------------------------------------------------
-
-    fn showing_hits(&self) -> bool {
-        !self.search.text().is_empty()
-    }
-
-    fn row_count(&self) -> usize {
-        if self.showing_hits() { self.hits.len() } else { self.tree.len() }
-    }
-
-    /// The rows of the tree: pages whose parents are all unfolded.
-    fn rebuild_tree(&mut self) {
-        let expanded = &self.expanded;
-        self.tree = (0..self.pages.len())
-            .filter(|&index| {
-                let name = &self.pages[index].name;
-                let mut parent = name.as_str();
-                while let Some((up, _)) = parent.rsplit_once(':') {
-                    if !expanded.contains(up) {
-                        return false;
-                    }
-                    parent = up;
-                }
-                true
-            })
-            .collect();
-    }
-
-    /// Whether page `index` (into `pages`) has sub-pages.
-    fn has_children(&self, index: usize) -> bool {
-        self.pages
-            .get(index + 1)
-            .is_some_and(|next| next.name.starts_with(&format!("{}:", self.pages[index].name)))
-    }
-
-    /// Unfolds (or folds) the sub-pages of tree row `row`. Folding a page
-    /// with none, or folded already, goes to its parent.
-    fn fold(&mut self, row: usize, unfold: bool) {
-        let Some(&index) = self.tree.get(row) else { return };
-        let name = self.pages[index].name.clone();
-        if unfold {
-            if self.has_children(index) {
-                self.expanded.insert(name);
-            }
-        } else if self.has_children(index) && self.expanded.contains(&name) {
-            self.expanded.remove(&name);
-        } else if let Some((parent, _)) = name.rsplit_once(':') {
-            self.expanded.remove(parent);
-            self.rebuild_tree();
-            return self.select_named(&parent.to_string());
-        }
-        self.rebuild_tree();
-    }
-
-    /// Unfolds the parents of page `name`.
-    fn unfold_parents(&mut self, name: &str) {
-        let mut parent = name;
-        while let Some((up, _)) = parent.rsplit_once(':') {
-            self.expanded.insert(up.to_string());
-            parent = up;
-        }
-        self.rebuild_tree();
-    }
-
-    /// Selects page `name` in the tree, unfolding its parents.
-    fn select_named(&mut self, name: &str) {
-        self.unfold_parents(name);
-        if let Some(row) = self.tree.iter().position(|&index| self.pages[index].name == name) {
-            self.selected = row;
-            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-        }
-    }
-
-    /// Selects the open page in the tree.
-    fn select_page(&mut self) {
-        if let Some(page) = self.page.clone() {
-            self.select_named(&page);
-        }
-    }
-
-    fn move_selection(&mut self, delta: isize) {
-        let last = self.row_count() as isize - 1;
-        self.selected = (self.selected as isize + delta).clamp(0, last.max(0)) as usize;
-        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
-    }
-
-    /// The page of the selected row.
-    fn selected_page(&self) -> Option<String> {
-        if self.showing_hits() {
-            self.hits.get(self.selected).map(|hit| hit.page.clone())
-        } else {
-            self.tree.get(self.selected).map(|&index| self.pages[index].name.clone())
-        }
-    }
-
-    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (page, line) = if self.showing_hits() {
-            match self.hits.get(self.selected) {
-                Some(hit) => (hit.page.clone(), hit.line),
+    /// The next (or previous) note, or row for a new one; `folders`: those
+    /// too, if they aren't notes.
+    fn step(&mut self, delta: isize, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_search();
+        let mut index = self.chosen().map_or(if delta > 0 { -1 } else { self.rows.len() as isize }, |index| index as isize);
+        loop {
+            index += delta;
+            match usize::try_from(index).ok().and_then(|index| self.rows.get(index)) {
                 None => return,
+                Some(Row::Group(_) | Row::Draft(_)) => {}
+                Some(Row::Folder { note: None, .. }) if !folders => {}
+                Some(_) => return self.choose(index as usize, window, cx),
             }
-        } else {
-            match self.tree.get(self.selected).map(|&index| &self.pages[index]) {
-                Some(page) => (page.name.clone(), None),
-                None => return,
-            }
-        };
-        if self.page.as_deref() == Some(page.as_str()) && line.is_none() {
+        }
+    }
+
+    /// Ctrl+PageDown / Ctrl+PageUp: the next / previous note.
+    pub fn next_note(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.page_focused;
+        self.step(delta, false, window, cx);
+        if focused {
             self.focus_page(window, cx);
-            return cx.notify();
-        }
-        if let (Some(line), Some(editor)) = (line, &self.editor)
-            && self.page.as_deref() == Some(page.as_str())
-        {
-            editor.update(cx, |editor, cx| editor.go_to(Position::new(line, 0), cx));
-            self.scroll_to_line = Some(line);
-            self.focus_page(window, cx);
-            return cx.notify();
-        }
-        self.open_page(&page, line, window, cx);
-    }
-
-    fn search_changed(&mut self) {
-        self.hits = self.notebook.search(self.search.text());
-        self.selected = 0;
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-    }
-
-    fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((purpose, input)) = self.input.take() else { return };
-        let name = input.text().trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        match purpose {
-            InputFor::NewPage => {
-                if let Err(error) = crate::notebook::clean_name(&name) {
-                    return cx.emit(NotesEvent::Toast(Toast::failed(format!("{error:#}"))));
-                }
-                self.open_page(&name, None, window, cx);
-            }
-            InputFor::Rename(old) => {
-                self.save(cx);
-                match self.notebook.rename(&old, &name) {
-                    Ok(path) => {
-                        let new = self.notebook.page_of(&path).unwrap_or(name);
-                        // The open page, or one under it, moved.
-                        let open = self.page.clone();
-                        self.rename_tabs(&old, &new);
-                        self.reload_pages();
-                        if let Some(open) = open {
-                            if open == old {
-                                self.open_page(&new, None, window, cx);
-                            } else if let Some(rest) = open.strip_prefix(&format!("{old}:")) {
-                                self.open_page(&format!("{new}:{rest}"), None, window, cx);
-                            }
-                        }
-                        cx.emit(NotesEvent::Toast(Toast::done(format!("Renamed {old} to {new}"))));
-                    }
-                    Err(error) => cx.emit(NotesEvent::Toast(Toast::failed(format!("Could not rename: {error:#}")))),
-                }
-            }
         }
     }
 
-    fn delete(&mut self, name: &str, cx: &mut Context<Self>) {
-        let open = self.page.clone();
-        match self.notebook.delete(name) {
-            Ok(deleted) => {
-                if open.is_some_and(|open| open == name || open.starts_with(&format!("{name}:"))) {
-                    self.close_page();
-                }
-                let place = match deleted {
-                    nt_project::file_ops::Deleted::ToTrash => "to the trash",
-                    nt_project::file_ops::Deleted::ForGood => "for good",
-                };
-                cx.emit(NotesEvent::Toast(Toast::done(format!("Deleted {name} ({place})"))));
-            }
-            Err(error) => cx.emit(NotesEvent::Toast(Toast::failed(format!("Could not delete {name}: {error:#}")))),
+    fn scroll_to_open(&self) {
+        if let Some(index) = self.chosen() {
+            self.scroll_to(index);
         }
-        self.reload_pages();
     }
+
+    fn scroll_to(&self, index: usize) {
+        let top: f32 = self.rows[..index].iter().map(Row::height).sum();
+        // With the group's name above it.
+        let above = if index == 1 { GROUP_HEIGHT } else { 0.0 };
+        let height = f32::from(self.scroll.bounds().size.height);
+        let offset = -f32::from(self.scroll.offset().y);
+        let lowest = top + self.rows[index].height() - height;
+        let new = if height <= 0.0 { offset } else { offset.min(top - above).max(lowest) };
+        self.scroll.set_offset(point(px(0.0), px(-new.max(0.0))));
+    }
+
+    // ----- The keys of the box ---------------------------------------------------------------------
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if let Some((_, input)) = &mut self.input {
             match input.key(keystroke) {
                 LineKey::Ignored => return,
-                LineKey::Submit => self.submit_input(window, cx),
+                LineKey::Submit => self.submit_name(cx),
                 LineKey::Cancel => self.input = None,
                 LineKey::Changed => {}
             }
             cx.stop_propagation();
             return cx.notify();
         }
-        if self.searching {
+        if self.confirm_delete.is_some() {
             match keystroke.key.as_str() {
-                "down" => self.move_selection(1),
-                "up" => self.move_selection(-1),
-                "tab" => self.searching = false,
-                _ => match self.search.key(keystroke) {
-                    LineKey::Ignored => return,
-                    LineKey::Submit => {
-                        self.searching = false;
-                        self.open_selected(window, cx);
-                    }
-                    LineKey::Cancel => {
-                        self.searching = false;
-                        self.search = LineInput::default();
-                        self.hits.clear();
-                        self.select_page();
-                    }
-                    LineKey::Changed => self.search_changed(),
-                },
+                "enter" => self.delete(window, cx),
+                "escape" => self.confirm_delete = None,
+                _ => return,
             }
             cx.stop_propagation();
             return cx.notify();
         }
-        let modifiers = keystroke.modifiers;
-        if modifiers.control || modifiers.platform || modifiers.alt {
-            return;
-        }
-        let key = if keystroke.key.chars().count() > 1 {
-            keystroke.key.as_str()
-        } else {
-            keystroke.key_char.as_deref().unwrap_or(keystroke.key.as_str())
-        };
-        cx.stop_propagation();
-        if let Some(name) = self.confirm_delete.take() {
-            if matches!(key, "y" | "enter") {
-                self.delete(&name, cx);
-            }
-            return cx.notify();
-        }
-        match key {
-            "j" | "down" => self.move_selection(1),
-            "k" | "up" => self.move_selection(-1),
-            "l" | "right" if !self.showing_hits() => self.fold(self.selected, true),
-            "h" | "left" if !self.showing_hits() => self.fold(self.selected, false),
-            "enter" | "o" => return self.open_selected(window, cx),
-            "/" | "f" => self.start_search(cx),
-            "n" => self.input = Some((InputFor::NewPage, LineInput::default())),
-            "N" => {
-                let page = self.selected_page();
-                self.run(PageOp::NewSubPage, page, window, cx);
-            }
-            "D" => {
-                let page = self.selected_page();
-                self.run(PageOp::Duplicate, page, window, cx);
-            }
-            "r" => {
-                if let Some(page) = self.selected_page() {
-                    self.input = Some((InputFor::Rename(page.clone()), LineInput::new(page)));
-                }
-            }
-            "d" => self.confirm_delete = self.selected_page(),
+        match keystroke.key.as_str() {
+            "down" => self.step(1, true, window, cx),
+            "up" => self.step(-1, true, window, cx),
+            "right" if self.fold_key(true, window, cx) => {}
+            "left" if self.fold_key(false, window, cx) => {}
             "tab" => self.focus_page(window, cx),
-            "escape" if self.showing_hits() => {
-                self.search = LineInput::default();
-                self.hits.clear();
-                self.select_page();
-            }
-            "escape" | "q" => cx.emit(NotesEvent::Close),
-            _ => {}
+            "enter" if keystroke.modifiers.shift => self.write_new(window, cx),
+            _ => match self.query.key(keystroke) {
+                LineKey::Ignored => return,
+                LineKey::Submit if self.on_new => self.write_new(window, cx),
+                LineKey::Submit if self.on_folder.is_some() => {
+                    let folder = self.on_folder.clone().unwrap_or_default();
+                    let open = self.unfolded.contains(&folder);
+                    self.fold(&folder, !open, cx);
+                }
+                LineKey::Submit => self.focus_page(window, cx),
+                LineKey::Cancel if self.before_search.is_some() || !self.query.text().is_empty() => self.end_search(window, cx),
+                LineKey::Cancel => cx.emit(NotesEvent::Close),
+                LineKey::Changed => self.query_changed(window, cx),
+            },
         }
+        cx.stop_propagation();
         cx.notify();
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let pasted = match &mut self.input {
-            Some((_, input)) => input.paste(cx),
-            None if self.searching => self.search.paste(cx),
-            None => false,
-        };
-        if pasted && self.input.is_none() {
-            self.search_changed();
+    /// Ctrl+N: a new note, in the folder you're in if folders are shown.
+    fn new_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.current_folder();
+        if self.notebook.root().is_dir() {
+            self.start_note(folder, "", window, cx);
+        }
+    }
+
+    /// A new note, with what's in the box as its title.
+    fn write_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.query.text().to_string();
+        self.new_note(&title, window, cx);
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        match &mut self.input {
+            Some((_, input)) => _ = input.paste(cx),
+            None => {
+                if self.query.paste(cx) {
+                    self.query_changed(window, cx);
+                }
+            }
         }
         cx.notify();
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, input)) = &self.input {
-            input.copy(cx);
+        match &self.input {
+            Some((_, input)) => input.copy(cx),
+            None => self.query.copy(cx),
         }
     }
 
-    /// `SPC /`, `SPC s p` in the notebook: type in the search box.
-    pub fn search_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_sidebar(window, cx);
-        self.input = None;
-        self.start_search(cx);
-    }
+    // ----- The open page's commands ------------------------------------------------------------------
 
-    /// Typing goes to the search box. The page is saved first: the search
-    /// reads the files.
-    fn start_search(&mut self, cx: &mut Context<Self>) {
-        self.save(cx);
-        self.searching = true;
-        cx.notify();
-    }
-
-    /// The file of the open page.
-    pub fn page_path(&self) -> Option<PathBuf> {
-        self.page.as_ref().map(|page| self.notebook.path_of(page))
-    }
-
-    /// The entries of the tree's right-click menu, for `page` (or below
-    /// the pages).
-    pub fn tree_menu(&self, page: Option<&str>) -> Vec<crate::context_menu::MenuEntry> {
-        use crate::context_menu::MenuEntry;
-        let command = |op: PageOp| PageCommand { op, page: page.map(str::to_string) };
-        let Some(_) = page else {
-            return vec![MenuEntry::item("New page…", "n", command(PageOp::NewPage))];
-        };
+    /// The entries of the menu of `page`: a note, or a folder.
+    pub fn page_menu(&self, page: &str) -> Vec<MenuEntry> {
+        let command = |op: PageOp| PageCommand { op, page: page.to_string() };
+        let new = MenuEntry::item("New note under it", "", command(PageOp::NewIn));
+        let rename = MenuEntry::item("Rename or move…", "", command(PageOp::Rename));
+        // Only a folder: it has no page to open or export.
+        if self.page() != Some(page) {
+            return vec![
+                MenuEntry::item(format!("New note in {}", leaf(page)), "", command(PageOp::NewIn)),
+                rename,
+                MenuEntry::Separator,
+                MenuEntry::item("Delete…", "", command(PageOp::Delete)),
+            ];
+        }
+        let pin = if self.pinned.iter().any(|pin| pin == page) { "Unpin" } else { "Pin to the top" };
         let mut entries = vec![
-            MenuEntry::item("Open", "Enter", command(PageOp::Open)),
+            MenuEntry::item(pin, "", command(PageOp::Pin)),
+            rename,
+            MenuEntry::item("Duplicate", "", command(PageOp::Duplicate)),
+            new,
             MenuEntry::Separator,
-            MenuEntry::item("New page here…", "n", command(PageOp::NewPage)),
-            MenuEntry::item("New sub-page…", "N", command(PageOp::NewSubPage)),
-            MenuEntry::item("Duplicate", "D", command(PageOp::Duplicate)),
-            MenuEntry::item("Rename…", "r", command(PageOp::Rename)),
-            MenuEntry::item("Delete…", "d", command(PageOp::Delete)),
-            MenuEntry::Separator,
-            MenuEntry::item("Copy page name", "", command(PageOp::CopyName)),
-            MenuEntry::item("Copy link [[…]]", "", command(PageOp::CopyLink)),
         ];
+        if !self.folders {
+            entries.push(MenuEntry::item("Show in Folders", "", command(PageOp::Show)));
+        }
+        entries.extend([
+            MenuEntry::item("Copy link", "", command(PageOp::CopyLink)),
+            MenuEntry::item("Export…", "", ExportNotes),
+            MenuEntry::item("Open the file in Code", "", command(PageOp::OpenSource)),
+            MenuEntry::item(if self.narrow { "Full width" } else { "Narrow page" }, "", command(PageOp::Width)),
+        ]);
         if zim_installed() {
-            entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::item("Open in Zim", "", command(PageOp::OpenInZim)));
         }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::item("Delete…", "", command(PageOp::Delete)));
         entries
     }
 
-    /// A command from the tree's menu.
     fn page_command(&mut self, command: &PageCommand, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(command.op.clone(), command.page.clone(), window, cx);
-    }
-
-    fn run(&mut self, op: PageOp, page: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        // Back to the sidebar (the page's commands may type there).
-        if !matches!(op, PageOp::Open) {
-            self.focus_sidebar(window, cx);
-        }
-        match (op, page) {
-            (PageOp::NewPage, page) => {
-                // Beside it: with the same parent.
-                let prefix = page
-                    .as_deref()
-                    .and_then(|page| page.rsplit_once(':'))
-                    .map_or_else(String::new, |(parent, _)| format!("{parent}:"));
-                self.input = Some((InputFor::NewPage, LineInput::new(prefix)));
+        // Saving it may rename it, if its title changed.
+        let is_open = self.page() == Some(command.page.as_str());
+        self.finish_page(cx);
+        let page = match self.page() {
+            Some(page) if is_open => page.to_string(),
+            _ => command.page.clone(),
+        };
+        match command.op {
+            PageOp::Open => self.open_page(&page, Vec::new(), true, window, cx),
+            PageOp::NewIn => self.start_note(Some(page), "", window, cx),
+            PageOp::Show => {
+                self.unfold(&page);
+                self.show_folders(true, window, cx);
             }
-            (_, None) => {}
-            (PageOp::Open, Some(page)) => self.open_page(&page, None, window, cx),
-            (PageOp::NewSubPage, Some(page)) => {
-                self.input = Some((InputFor::NewPage, LineInput::new(format!("{page}:"))));
+            PageOp::Pin => {
+                match self.pinned.iter().position(|pin| *pin == page) {
+                    Some(index) => _ = self.pinned.remove(index),
+                    None => self.pinned.push(page),
+                }
+                self.save_state();
+                self.make_rows();
             }
-            (PageOp::Duplicate, Some(page)) => {
-                self.save(cx);
-                match self.notebook.duplicate(&page) {
-                    Ok(copy) => {
-                        self.open_page(&copy, None, window, cx);
-                        self.focus_sidebar(window, cx);
-                        cx.emit(NotesEvent::Toast(Toast::done(format!("Made {copy}"))));
-                    }
-                    Err(error) => cx.emit(NotesEvent::Toast(Toast::failed(format!("Could not duplicate {page}: {error:#}")))),
+            PageOp::Width => {
+                self.narrow = !self.narrow;
+                let narrow = self.narrow;
+                self.update_state(|state| state.narrow_page = narrow);
+                if let Some(open) = &self.open {
+                    open.editor.update(cx, |editor, cx| editor.set_narrow(narrow, cx));
                 }
             }
-            (PageOp::Rename, Some(page)) => self.input = Some((InputFor::Rename(page.clone()), LineInput::new(page))),
-            (PageOp::Delete, Some(page)) => self.confirm_delete = Some(page),
-            (PageOp::CopyName, Some(page)) => {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(page.clone()));
-                cx.emit(NotesEvent::Toast(Toast::done(format!("Copied {page}"))));
+            PageOp::Rename => {
+                self.confirm_delete = None;
+                self.input = Some((page.clone(), LineInput::new(page)));
+                self.focus_box(window, cx);
             }
-            (PageOp::CopyLink, Some(page)) => {
+            PageOp::Duplicate => match self.notebook.duplicate(&page) {
+                Ok(copy) => self.open_page(&copy, Vec::new(), true, window, cx),
+                Err(error) => self.failed(format!("Could not duplicate {page}: {error:#}"), cx),
+            },
+            PageOp::CopyLink => {
                 let link = format!("[[{page}]]");
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
                 cx.emit(NotesEvent::Toast(Toast::done(format!("Copied {link}"))));
             }
-            (PageOp::OpenInZim, Some(page)) => self.open_in_zim(Some(&page), cx),
+            PageOp::OpenSource => cx.emit(NotesEvent::OpenFile(self.notebook.path_of(&page), 0)),
+            PageOp::OpenInZim => self.open_in_zim(Some(&page), cx),
+            PageOp::Delete => {
+                self.input = None;
+                self.confirm_delete = Some(page);
+                self.focus_box(window, cx);
+            }
         }
         cx.notify();
+    }
+
+    fn submit_name(&mut self, cx: &mut Context<Self>) {
+        let Some((old, input)) = self.input.take() else { return };
+        let new = input.text().trim().trim_matches(':').to_string();
+        if new.is_empty() || new == old {
+            return;
+        }
+        if let Err(error) = self.rename_page(&old, &new, cx) {
+            self.failed(format!("Could not rename {old}: {error:#}"), cx);
+        }
+    }
+
+    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.confirm_delete.take() else { return };
+        let gone = |other: &str| other == name || other.starts_with(&format!("{name}:"));
+        let open_goes = self.page().is_some_and(gone);
+        // The next note is shown instead.
+        let next = self.rows.iter().position(|row| self.row_name(row) == Some(name.as_str())).filter(|_| open_goes).and_then(|at| {
+            let note = |row: &Row| {
+                let is_note = !matches!(row, Row::Folder { note: None, .. });
+                self.row_name(row).filter(|other| is_note && !gone(other)).map(str::to_string)
+            };
+            let after = self.rows[at + 1..].iter().find_map(note);
+            after.or_else(|| self.rows[..at].iter().rev().find_map(note))
+        });
+        match self.notebook.delete(&name) {
+            Ok(deleted) => {
+                if open_goes {
+                    self.open = None;
+                }
+                self.on_folder = None;
+                self.pinned.retain(|pin| !gone(pin));
+                self.unfolded.retain(|folder| !gone(folder));
+                self.save_state();
+                let place = match deleted {
+                    nt_project::file_ops::Deleted::ToTrash => "to the trash",
+                    nt_project::file_ops::Deleted::ForGood => "for good",
+                };
+                cx.emit(NotesEvent::Toast(Toast::done(format!("Deleted {name} ({place})"))));
+            }
+            Err(error) => return self.failed(format!("Could not delete {name}: {error:#}"), cx),
+        }
+        self.refresh(cx);
+        if let Some(next) = next {
+            self.open_page(&next, self.words(), false, window, cx);
+        }
     }
 
     /// Opens the notebook in Zim, at `page`.
@@ -868,298 +716,394 @@ impl NotesView {
             .spawn();
         match spawned {
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-            Err(error) => cx.emit(NotesEvent::Toast(Toast::failed(format!("Could not start Zim: {error}")))),
+            Err(error) => self.failed(format!("Could not start Zim: {error}"), cx),
         }
     }
 
-    /// The sidebar took a click: it has the keyboard now.
-    fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
-        self.page_focused = false;
+    // ----- Rendering ----------------------------------------------------------------------------------
+
+    /// The notebook's name, and the button for a new note.
+    fn render_top(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .h(px(44.0))
+            .px_2()
+            .bg(chrome::bar_background())
+            .text_sm()
+            .child(self.render_notebook_title(cx))
+            .when(self.notebook.root().is_dir(), |top| {
+                top.child(
+                    chrome::button("notes-new", "New note")
+                        .h(px(28.0))
+                        .gap_2()
+                        .child(div().text_xs().text_color(chrome::hint_text()).child(new_note_key()))
+                        .on_click(cx.listener(|this, _, window, cx| this.new_here(window, cx))),
+                )
+            })
+            .into_any_element()
     }
 
-    // ----- Rendering -----------------------------------------------------------
-
-    fn render_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let focused = self.focus_handle.is_focused(window);
-        range
-            .filter(|index| *index < self.row_count())
-            .map(|index| {
-                let selected = index == self.selected;
-                let row = div()
-                    .id(("notes-row", index))
+    fn render_box(&self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let empty = self.query.text().is_empty();
+        let typed = if focused && self.input.is_none() && self.confirm_delete.is_none() {
+            self.query.render(chrome::text()).into_any_element()
+        } else {
+            div().text_color(chrome::text()).child(self.query.text().to_string()).into_any_element()
+        };
+        div()
+            .id("notes-find")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .mx_2()
+            .mb_1()
+            .h(px(36.0))
+            .px_2p5()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if focused { chrome::accent() } else { chrome::divider() })
+            .bg(chrome::window_background())
+            .cursor_text()
+            .child(Icon::Search.draw_sized(chrome::hint_text(), 14.0))
+            .child(
+                div()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(ROW_HEIGHT))
-                    .px_3()
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .when(selected, |row| {
-                        row.bg(if focused { syntax_theme::selection() } else { syntax_theme::current_line() })
-                    })
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(typed)
+                    .when(empty, |line| line.child(div().truncate().text_color(chrome::hint_text()).child("Find or write a note"))),
+            )
+            .map(|line| {
+                if empty {
+                    return line.child(div().flex_shrink_0().text_xs().text_color(chrome::hint_text()).child("Ctrl+P"));
+                }
+                line.child(
+                    div()
+                        .id("notes-find-clear")
+                        .flex_shrink_0()
+                        .p_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|cross| cross.bg(chrome::divider()))
+                        .child(Icon::Close.draw_sized(chrome::hint_text(), 12.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
-                            this.focus_sidebar(window, cx);
-                            this.selected = index;
-                            this.searching = false;
-                            let page = this.selected_page();
-                            cx.emit(NotesEvent::TreeMenu(event.position, page));
+                            this.end_search(window, cx);
+                            this.focus_box(window, cx);
+                        })),
+                )
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.focus_box(window, cx)))
+            .into_any_element()
+    }
+
+    /// Under the box: the new name being typed, or whether to delete.
+    fn render_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = || {
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap_2()
+                .mx_2()
+                .my_1()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(chrome::window_background())
+                .text_color(chrome::text())
+        };
+        if let Some((old, input)) = &self.input {
+            return Some(
+                card()
+                    .child(format!("Rename or move “{}”", leaf(old)))
+                    .child(div().p_1p5().rounded_md().border_1().border_color(chrome::accent()).overflow_hidden().child(input.render(chrome::text())))
+                    .child(div().text_xs().text_color(chrome::hint_text()).child("Folder:Name puts it under another note. Enter renames, Esc leaves it."))
+                    .into_any_element(),
+            );
+        }
+        let name = self.confirm_delete.as_ref()?;
+        let and = match self.notebook.sub_pages(name) {
+            0 => String::new(),
+            1 => ", and the note under it".to_string(),
+            count => format!(", and the {count} notes under it"),
+        };
+        Some(
+            card()
+                .child(format!("Delete “{}”{and}?", leaf(name)))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            chrome::button("notes-delete", "Delete")
+                                .h(px(28.0))
+                                .text_color(chrome::error_text())
+                                .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
+                        )
+                        .child(chrome::quiet_button("notes-keep", "Keep it").h(px(28.0)).on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_delete = None;
                             cx.notify();
+                        }))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The rows in sight, with room for the others above and below.
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let top = -f32::from(self.scroll.offset().y);
+        let height = match f32::from(self.scroll.bounds().size.height) {
+            height if height > 0.0 => height,
+            _ => 1200.0, // Not drawn yet.
+        };
+        let chosen = self.chosen();
+        let words = self.words();
+        let now = jiff::Zoned::now();
+        let (mut y, mut above, mut below) = (0.0, 0.0, 0.0);
+        let mut rows = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            let end = y + row.height();
+            if end < top - 200.0 {
+                above += row.height();
+            } else if y > top + height + 200.0 {
+                below += row.height();
+            } else {
+                rows.push(self.render_row(index, row, chosen == Some(index), &words, &now, cx));
+            }
+            y = end;
+        }
+        let list = div()
+            .id("notes-list")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px_2()
+            // The rows end before the scrollbar.
+            .when(scrollbar::scrolls(&self.scroll), |list| list.pr(px(scrollbar::WIDTH + 2.0)))
+            .child(div().flex_shrink_0().h(px(above)))
+            .children(rows)
+            .child(div().flex_shrink_0().h(px(below + 8.0)))
+            .when(self.folders && self.query.text().trim().is_empty(), |list| list.child(self.render_top_drop(cx)));
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(scrollbar::view_scrollbar("notes-list-scrollbar", &self.scroll, &self.scroll_grab))
+            .into_any_element()
+    }
+
+    fn render_row(&self, index: usize, row: &Row, chosen: bool, words: &[String], now: &jiff::Zoned, cx: &mut Context<Self>) -> AnyElement {
+        let base = div().id(("notes-row", index)).flex().flex_shrink_0().h(px(row.height())).px_2p5();
+        match row {
+            Row::Group(name) => base.items_end().pb_1().text_xs().text_color(chrome::hint_text()).child(*name).into_any_element(),
+            Row::New(title) => base
+                .items_center()
+                .gap_2()
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .when(chosen, |row| row.bg(chrome::divider()))
+                .hover(|row| row.bg(Hsla::from(chrome::divider()).opacity(0.6)))
+                .child(Icon::Plus.draw_sized(chrome::accent(), 14.0))
+                .child(div().flex_1().min_w_0().truncate().text_color(chrome::text()).child(format!("New note “{title}”")))
+                .child(div().flex_shrink_0().text_xs().text_color(chrome::hint_text()).child(if chosen { "Enter" } else { "Shift+Enter" }))
+                .on_click(cx.listener(|this, _, window, cx| this.write_new(window, cx)))
+                .into_any_element(),
+            Row::Folder { .. } | Row::Leaf(..) | Row::Draft(_) => self.render_tree_row(index, row, chosen, cx),
+            Row::Note(note, found) => {
+                let note = &self.notes[*note];
+                let (name, other) = (note.name.clone(), note.name.clone());
+                let pinned = self.pinned.contains(&note.name);
+                let line = near_match(&found.clone().unwrap_or_else(|| note.preview()), words);
+                // Where it is, then what it says.
+                let line = match parent(&note.name).map(folders::path_text) {
+                    Some(folder) if line.is_empty() => folder,
+                    Some(folder) => format!("{folder}  ·  {line}"),
+                    None => line,
+                };
+                base.flex_col()
+                    .justify_center()
+                    .gap_0p5()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(chosen, |row| row.bg(chrome::divider()))
+                    .hover(|row| row.bg(Hsla::from(chrome::divider()).opacity(0.6)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(chrome::text())
+                                    .child(marked(leaf(&note.name), words)),
+                            )
+                            .when(pinned, |line| line.child(Icon::Pin.draw_sized(chrome::hint_text(), 12.0)))
+                            .child(div().flex_shrink_0().text_xs().text_color(chrome::hint_text()).child(when(note.modified, now).1)),
+                    )
+                    .child(div().truncate().text_xs().text_color(chrome::hint_text()).child(marked(&line, words)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.on_new = false;
+                        this.open_page(&name, this.words(), true, window, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.on_new = false;
+                            this.open_page(&other, this.words(), false, window, cx);
+                            cx.emit(NotesEvent::PageMenu(event.position, other.clone()));
                         }),
                     )
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        this.selected = index;
-                        this.searching = false;
-                        if event.click_count() == 1 {
-                            this.open_selected(window, cx);
-                        }
-                        cx.notify();
-                    }));
-                if self.showing_hits() {
-                    let hit = &self.hits[index];
-                    let (page, text) = match hit.line {
-                        None => (hit.page.clone(), String::new()),
-                        Some(line) => (format!("{}:{}", hit.page, line + 1), hit.text.clone()),
-                    };
-                    row.child(div().flex_shrink_0().text_color(syntax_theme::color(nt_syntax::HighlightKind::Heading)).child(page))
-                        .child(div().flex_1().min_w_0().truncate().text_color(syntax_theme::text()).child(text))
-                        .into_any_element()
-                } else {
-                    let page_index = self.tree[index];
-                    let page = &self.pages[page_index];
-                    let open = self.page.as_deref() == Some(page.name.as_str());
-                    let arrow = if !self.has_children(page_index) {
-                        "•"
-                    } else if self.expanded.contains(&page.name) {
-                        "▾"
-                    } else {
-                        "▸"
-                    };
-                    let folds = self.has_children(page_index);
-                    row.child(div().w(px(14.0 * page.depth as f32)).flex_shrink_0())
-                        .child(
-                            div()
-                                .id(("notes-fold", index))
-                                .w(px(12.0))
-                                .flex_shrink_0()
-                                .text_color(chrome::hint_text())
-                                .child(arrow)
-                                .when(folds, |arrow| {
-                                    arrow.on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let unfold = !this.expanded.contains(&this.pages[this.tree[index]].name);
-                                        this.fold(index, unfold);
-                                        cx.notify();
-                                    }))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(syntax_theme::text())
-                                .when(open, |text| text.font_weight(FontWeight::BOLD))
-                                .child(page.title().to_string()),
-                        )
-                        .into_any_element()
-                }
-            })
-            .collect()
+                    .into_any_element()
+            }
+        }
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let search_line = if self.searching || !self.search.text().is_empty() {
-            self.search.render(syntax_theme::text()).into_any_element()
-        } else {
-            div().text_color(chrome::hint_text()).child("Search all pages (/)").into_any_element()
-        };
-        let status: Option<AnyElement> = if let Some((purpose, input)) = &self.input {
-            let label = match purpose {
-                InputFor::NewPage => "New page (Parent:Child for a sub-page):".to_string(),
-                InputFor::Rename(old) => format!("Rename {old} to:"),
-            };
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(chrome::divider())
-                    .child(div().text_color(chrome::view_active()).child(label))
-                    .child(input.render(syntax_theme::text()))
-                    .into_any_element(),
-            )
-        } else {
-            self.confirm_delete.as_ref().map(|name| {
-                let subs = self.notebook.sub_pages(name);
-                let and = match subs {
-                    0 => String::new(),
-                    1 => " and its sub-page".to_string(),
-                    n => format!(" and its {n} sub-pages"),
-                };
-                div()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(chrome::divider())
-                    .text_color(chrome::error_text())
-                    .child(format!("Delete {name}{and}? y / n"))
-                    .into_any_element()
-            })
-        };
-        let empty = (self.row_count() == 0).then(|| {
-            let text = if self.showing_hits() {
-                "Nothing found.".to_string()
-            } else {
-                "No pages yet. Press n (or + Page) to make one.".to_string()
-            };
-            div().p_3().text_color(chrome::hint_text()).child(text)
-        });
+    fn render_sidebar(&self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let finding = !self.query.text().trim().is_empty();
         div()
             .id("notes-sidebar")
-            .key_context(crate::line_input::key_context(
-                if self.input.is_some() || self.searching { Some("NotesInput") } else { None },
-                "NotesList",
-            ))
+            .key_context(crate::line_input::key_context(Some("NotesBox"), "NotesList"))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_sidebar(window, cx)))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.focus_sidebar(window, cx);
-                    cx.emit(NotesEvent::TreeMenu(event.position, None));
-                }),
-            )
             .flex()
             .flex_col()
             .w(px(self.sidebar_width))
             .flex_shrink_0()
             .h_full()
-            .border_r_1()
-            .border_color(chrome::divider())
             .bg(chrome::bar_background())
             .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(32.0))
-                    .border_b_1()
-                    .border_color(chrome::divider())
-                    .child(self.render_notebook_title(cx))
-                    .child(
-                        div()
-                            .id("notes-new-page")
-                            .px_2()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(chrome::divider())
-                            .cursor_pointer()
-                            .text_color(chrome::bar_text())
-                            .child("+ Page")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.focus_sidebar(window, cx);
-                                this.input = Some((InputFor::NewPage, LineInput::default()));
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("notes-search")
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(chrome::divider())
-                    .cursor_text()
-                    .child(search_line)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.focus_sidebar(window, cx);
-                        this.start_search(cx);
-                    })),
-            )
-            .children(status)
-            .children(empty)
-            .child(
-                uniform_list("notes-rows", self.row_count(), cx.processor(Self::render_rows))
-                    .track_scroll(&self.scroll)
-                    .flex_1(),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .border_t_1()
-                    .border_color(chrome::divider())
-                    .text_xs()
-                    .text_color(chrome::hint_text())
-                    .child("n new · r rename · d delete · / search · Ctrl+P go to · h/l fold · Tab page"),
-            )
+            .child(self.render_box(focused, cx))
+            .child(self.render_switch(cx))
+            .children(self.render_question(cx))
+            .when(self.rows.is_empty(), |list| {
+                list.child(div().px_4().py_2().text_color(chrome::hint_text()).child("No notes yet. Type a title and press Enter."))
+            })
+            .child(self.render_list(cx))
+            .when(finding && focused, |list| {
+                list.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .flex_shrink_0()
+                        .gap_x_3()
+                        .gap_y_1()
+                        .px_4()
+                        .py_2()
+                        .text_xs()
+                        .text_color(chrome::hint_text())
+                        .child(chrome::key_hint("Open", "Enter"))
+                        .child(chrome::key_hint("Next result", "Down"))
+                        .child(chrome::key_hint("Back", "Esc")),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Above the page: what it's under, whether it's saved, and its menu.
+    fn render_page_header(&self, open: &OpenPage, cx: &mut Context<Self>) -> AnyElement {
+        let folder = open.name.as_deref().map_or(open.under.as_deref(), parent);
+        let state = match &open.name {
+            None => "New note",
+            Some(_) if open.is_saved(cx) => "Saved",
+            Some(_) => "Saving…",
+        };
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_3()
+            .h(px(36.0))
+            .pl_2p5()
+            .pr_2()
+            .text_xs()
+            .text_color(chrome::hint_text())
+            .child(self.render_path(folder, cx))
+            .child(div().flex_shrink_0().child(state))
+            .when_some(open.name.clone(), |header, name| {
+                header.child(
+                    div()
+                        .id("notes-page-menu")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|button| button.bg(chrome::divider()))
+                        .child(Icon::More.draw(chrome::bar_text()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(NotesEvent::PageMenu(event.position, name.clone()));
+                            }),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }
 
 impl Render for NotesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page: AnyElement = match &self.editor {
-            Some(editor) => {
-                let body = if self.editing {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .child(div().flex_1().min_h_0().child(editor.clone()))
-                        .children(self.render_images(cx))
-                        .into_any_element()
-                } else {
-                    self.render_view(window, cx)
-                };
-                div()
-                    .key_context("NotesPage")
-                    .on_action(cx.listener(Self::toggle_edit))
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .children(self.render_tabs(cx))
-                    .child(self.render_page_bar(cx))
-                    .child(body)
-                    .into_any_element()
-            }
-            None if !self.notebook.root().is_dir() => self.render_no_notebook(cx),
-            None => div()
-                .flex_1()
-                .p_4()
-                .text_color(chrome::hint_text())
-                .child(format!(
-                    "Your notebook is {} (Zim can open it too). Make a page with n or + Page, or select text in a terminal or a file, right-click, Add to notes.",
-                    self.notebook.root().display()
-                ))
+        let focused = self.focus_handle.is_focused(window);
+        let there = self.notebook.root().is_dir();
+        let page = div().flex().flex_col().flex_1().min_w_0().h_full();
+        let page = match &self.open {
+            _ if !there => self.render_no_notebook(cx),
+            Some(open) => page
+                .child(self.render_page_header(open, cx))
+                .child(div().flex_1().min_h_0().child(open.editor.clone()))
+                .into_any_element(),
+            None => page
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(div().text_color(chrome::hint_text()).child("Notes are plain text files that Zim can open too."))
+                .child(
+                    chrome::primary_button("notes-first", "Write a note")
+                        .h(px(32.0))
+                        .on_click(cx.listener(|this, _, window, cx| this.new_note("", window, cx))),
+                )
                 .into_any_element(),
         };
         div()
             .key_context("Notes")
-            // The tree's menu commands, wherever the keyboard is.
+            .when_some(self.family.clone(), |view, family| view.font_family(family))
+            // The menus' commands, wherever the keyboard is.
             .on_action(cx.listener(Self::page_command))
             .on_action(cx.listener(Self::notebook_command))
+            .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_here(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleNotesFolders, window, cx| this.toggle_folders(window, cx)))
             .flex()
+            .flex_col()
             .size_full()
             .bg(chrome::window_background())
-            .child(self.render_sidebar(cx))
-            .child(self.render_resize_handle(cx))
-            .child(page)
+            .child(self.render_top(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(there, |body| body.child(self.render_sidebar(focused, cx)).child(self.render_resize_handle(cx)))
+                    .child(page),
+            )
     }
 }
 
@@ -1184,15 +1128,10 @@ impl NotesView {
             .h_full()
             .flex_shrink_0()
             .cursor_col_resize()
-            .on_drag(SidebarResize, |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.new(|_| gpui::Empty)
-            })
-            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<SidebarResize>, window, cx| {
-                // From the view's left edge (the window's: the view fills it).
-                let left = f32::from(event.bounds.left()) + 3.0 - this.sidebar_width;
-                let max = (f32::from(window.viewport_size().width) - left - PAGE_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH);
-                let width = (f32::from(event.event.position.x) - left).clamp(SIDEBAR_MIN_WIDTH, max);
+            .on_drag(Resize::<SidebarResize>::new(self.sidebar_width), Resize::begin)
+            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<Resize<SidebarResize>>, window, cx| {
+                let max = (f32::from(window.viewport_size().width) - VIEW_BAR_WIDTH - PAGE_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH);
+                let width = event.drag(cx).width(event.event.position).clamp(SIDEBAR_MIN_WIDTH, max);
                 if width != this.sidebar_width {
                     this.sidebar_width = width;
                     cx.notify();
@@ -1208,14 +1147,82 @@ impl NotesView {
     }
 }
 
+fn new_note_key() -> &'static str {
+    if cfg!(target_os = "macos") { "Cmd+N" } else { "Ctrl+N" }
+}
+
+/// The list's rows: the pinned notes (in the order they were pinned), then
+/// the others by when they changed.
+fn grouped(notes: &[Note], pinned: &[String], now: &jiff::Zoned) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let pins: Vec<usize> = pinned.iter().filter_map(|pin| notes.iter().position(|note| note.name == *pin)).collect();
+    if !pins.is_empty() {
+        rows.push(Row::Group("Pinned"));
+        rows.extend(pins.iter().map(|&index| Row::Note(index, None)));
+    }
+    let mut last = "";
+    for (index, note) in notes.iter().enumerate().filter(|(index, _)| !pins.contains(index)) {
+        let (group, _) = when(note.modified, now);
+        if group != last {
+            rows.push(Row::Group(group));
+            last = group;
+        }
+        rows.push(Row::Note(index, None));
+    }
+    rows
+}
+
+/// When a note changed: its group, and as it's written beside it (10:42,
+/// Mon, 12 Dec, 12 Dec 2025).
+fn when(modified: SystemTime, now: &jiff::Zoned) -> (&'static str, String) {
+    let Ok(modified) = jiff::Timestamp::try_from(modified) else { return ("Earlier", String::new()) };
+    let modified = modified.to_zoned(now.time_zone().clone());
+    let days = now.date().since(modified.date()).map_or(i32::MAX, |span| span.get_days());
+    match days {
+        ..=0 => ("Today", modified.strftime("%H:%M").to_string()),
+        1..=6 => ("This week", modified.strftime("%a").to_string()),
+        _ if modified.year() == now.year() => ("Earlier", modified.strftime("%-d %b").to_string()),
+        _ => ("Earlier", modified.strftime("%-d %b %Y").to_string()),
+    }
+}
+
+/// Where the words are in `text`, in order, not overlapping.
+fn matches(text: &str, words: &[String]) -> Vec<Range<usize>> {
+    let mut found: Vec<Range<usize>> = words.iter().flat_map(|word| find_word(text, word)).collect();
+    found.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+    let mut end = 0;
+    found.retain(|range| {
+        let apart = range.start >= end;
+        if apart {
+            end = range.end;
+        }
+        apart
+    });
+    found
+}
+
+/// `text` with the words marked.
+fn marked(text: &str, words: &[String]) -> StyledText {
+    let mark = HighlightStyle {
+        color: Some(chrome::text().into()),
+        background_color: Some(Hsla::from(chrome::accent()).opacity(0.35)),
+        ..Default::default()
+    };
+    let marks: Vec<_> = matches(text, words).into_iter().map(|range| (range, mark)).collect();
+    StyledText::new(text.to_string()).with_highlights(marks)
+}
+
+/// A long line, from a little before the first match, so that it's seen.
+fn near_match(line: &str, words: &[String]) -> String {
+    const BEFORE: usize = 16;
+    let first = matches(line, words).first().map_or(0, |range| range.start);
+    let start = line[..first].char_indices().rev().nth(BEFORE).map_or(0, |(index, _)| index);
+    if start == 0 { line.to_string() } else { format!("…{}", line[start..].trim_start()) }
+}
+
 /// Whether Zim is installed (on the `PATH`).
 pub fn zim_installed() -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|folder| folder.join("zim").is_file()))
-}
-
-/// When the file at `path` last changed.
-fn modified_time(path: &std::path::Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
 
 /// The notebook folder from the settings (`notebook = "~/Notebooks/Work"`),
@@ -1224,8 +1231,38 @@ pub fn notebook_root(setting: Option<&str>) -> PathBuf {
     match setting.map(str::trim).filter(|setting| !setting.is_empty()) {
         Some(path) => match path.strip_prefix("~/") {
             Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
-            None => PathBuf::from(path),
+            None => Path::new(path).to_path_buf(),
         },
         None => Notebook::default_root(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zoned(text: &str) -> jiff::Zoned {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn when_notes_changed() {
+        let now = zoned("2026-12-22T12:00:00[Europe/Rome]");
+        let at = |text: &str| when(zoned(text).timestamp().into(), &now);
+        assert_eq!(at("2026-12-22T10:42:00[Europe/Rome]"), ("Today", "10:42".into()));
+        assert_eq!(at("2026-12-21T23:59:00[Europe/Rome]"), ("This week", "Mon".into()));
+        assert_eq!(at("2026-12-16T08:00:00[Europe/Rome]"), ("This week", "Wed".into()));
+        assert_eq!(at("2026-12-12T08:00:00[Europe/Rome]"), ("Earlier", "12 Dec".into()));
+        assert_eq!(at("2026-10-01T08:00:00[Europe/Rome]"), ("Earlier", "1 Oct".into()));
+        assert_eq!(at("2025-12-12T08:00:00[Europe/Rome]"), ("Earlier", "12 Dec 2025".into()));
+    }
+
+    #[test]
+    fn matches_are_near_and_apart() {
+        let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(matches("the USB usbd", &words("usb usbd")), [4..7, 8..12]);
+        let line = "a long line with many words before the kernel";
+        assert_eq!(near_match(line, &words("kernel")), "…words before the kernel");
+        assert_eq!(near_match(line, &words("long")), line);
     }
 }
