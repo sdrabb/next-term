@@ -17,21 +17,28 @@ agents run side by side, and their sessions resume where you left them.
 **Code.** A file tree and an editor with Vim or VS Code keys, highlighting
 for about 200 languages (Yocto/BitBake, device trees and logs too), project
 search and a file finder. Click a git mark to see the change in the text
-itself. Files changed by other programs are shown in their new version.
+itself, or turn on blame to see who wrote each line. Files changed by other
+programs are shown in their new version.
 
 ![An AI agent beside the code, asked about the selected lines](docs/screenshots/agent.png)
 
 **An AI agent beside the code.** Select some lines and ask about them: the
 question goes to your agent, and you read the answer next to the file.
-Ctrl+click a file name in the answer to go there.
+Ctrl+click a file name in the answer to go there. The panel holds plain
+terminals too.
 
 ![Changes view: staging lines and committing](docs/screenshots/changes.png)
 
-![History view: a pull request, and an AI agent that reviews it](docs/screenshots/history.png)
-
 **Git.** A Changes view like git-cola (stage single lines, commit, pull,
-push) and a History view like gitk. Type a pull request's number to review
-it there, without checking it out, with an AI agent beside it.
+push) and a History view like gitk.
+
+![Reviewing a pull request: its files, the diff, and a comment under a line](docs/screenshots/history.png)
+
+**Pull request review.** Type a pull request's number to read it without
+checking it out: its files at the left, the diff beside them. Space marks a
+file reviewed and opens the next one. Write comments under the lines they're
+about, and ask an AI agent about them or about the whole pull request. Marks
+and comments stay on your computer, and you can go on later where you stopped.
 
 ![Notes view: folders of notes, and a page with a to-do list](docs/screenshots/notes.png)
 

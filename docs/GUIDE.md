@@ -483,7 +483,7 @@ If that spot has changed, History explains the fallback instead of jumping
 to a different line. **Remove** forgets only the shortcut, not the PR's
 reviewed marks or comments.
 
-![History: pull request 24, and the agent's review beside it](screenshots/history.png)
+![History: pull request 24, with two files reviewed and a comment under a line](screenshots/history.png)
 
 - Its files are at the left, folder by folder, with the lines added and
   removed; the diff of the selected one has the rest of the room. In an edited
