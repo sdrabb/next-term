@@ -48,6 +48,12 @@ pub struct TurnNetworkCard {
     pub sure: bool,
 }
 
+/// The change that wrote a line of the editor (from 0; `None`: the cursor's),
+/// in the History view (SPC g w).
+#[derive(Debug, Clone, PartialEq, gpui::Action)]
+#[action(namespace = editor, no_json)]
+pub struct ShowLineChange(pub Option<usize>);
+
 // Layout commands, handled by the workspace.
 actions!(
     workspace,
@@ -148,6 +154,7 @@ actions!(
     [
         Save,
         ToggleDiff,
+        ToggleBlame,   // who wrote each line, beside it (SPC g b)
         ToggleAnalyze, // Analyze mode: read the file through grep (SPC t a)
         ToggleWhitespace,
         ToggleLineNumbers,

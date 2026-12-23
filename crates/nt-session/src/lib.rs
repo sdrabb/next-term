@@ -18,6 +18,8 @@
 use std::path::{Path, PathBuf};
 
 mod recent;
+pub mod review_comments;
+pub mod recent_reviews;
 pub use recent::Recent;
 
 use anyhow::Context as _;
@@ -41,6 +43,9 @@ pub struct Session {
     pub active_view: ViewState,
     /// Whether the Code view's file tree was shown.
     pub file_tree_visible: bool,
+    /// Custom top-to-bottom order of the left bar's buttons.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub view_bar_order: Vec<String>,
     /// The file tree's width in pixels, if it was resized.
     pub file_tree_width: Option<f32>,
     /// The Notes view's page tree width in pixels, if it was resized.
@@ -494,6 +499,7 @@ mod tests {
             keymap: Some("vscode".into()),
             active_view: ViewState::Code,
             file_tree_visible: true,
+            view_bar_order: vec!["History".into(), "Code".into()],
             file_tree_width: Some(320.0),
             notes_tree_width: Some(360.0),
             tree_root: None,

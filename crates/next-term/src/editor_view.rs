@@ -22,11 +22,14 @@
 //!   files stay smooth.
 //! - **Diff view** (`SPC g d` or Ctrl+Shift+D): the whole file as a unified
 //!   diff against the last commit, removed lines in red, added in green.
+//! - **Blame** (`SPC g b`): who wrote each line, beside it (see `blame.rs`).
 //! - **Analyze mode** (`SPC t a` or Ctrl+Shift+A): the file read-only,
 //!   narrowed by `grep` commands (see `analyze.rs`).
 
 mod ask;
 pub use ask::ask_card;
+mod blame;
+pub use blame::LineOrigin;
 mod change;
 mod disk;
 mod rows;
@@ -72,8 +75,11 @@ pub enum EditorViewEvent {
     TitleChanged,
     /// Close this pane (`:q`, `:wq`, ...).
     Close,
-    /// Right-click at this window position: show the editor menu.
-    ContextMenu(Point<Pixels>),
+    /// Right-click at this window position, on this line of the text (if on
+    /// one): show the editor menu.
+    ContextMenu(Point<Pixels>, Option<usize>),
+    /// Show the commit that wrote a line in the History view.
+    ShowLineChange(LineOrigin),
     /// Something happened to the file (saved, copied, ...): say so.
     Notify(crate::toast::Toast),
     /// Paste with a picture (and no text) on the clipboard: the owner
@@ -206,6 +212,11 @@ pub struct EditorView {
     /// Background diffing in progress.
     changes_task: Option<Task<()>>,
 
+    /// Who wrote each line, while that's shown.
+    blame: Option<blame::BlameColumn>,
+    /// Looking for the commit that wrote a line.
+    _line_change: Option<Task<()>>,
+
     /// The diff view's rows while it's shown.
     diff_view: Option<Vec<DiffRow>>,
     /// Analyze mode, while it's on.
@@ -309,6 +320,8 @@ impl EditorView {
             line_changes: LineChanges::default(),
             changes_version: None,
             changes_task: None,
+            blame: None,
+            _line_change: None,
             diff_view: None,
             analyze: None,
             analyze_filters: Vec::new(),
@@ -344,6 +357,7 @@ impl EditorView {
         self.highlighted_version = None;
         self.path = path;
         self.display_path = display_path;
+        self.restart_blame(cx);
         self.refresh_background_work(cx);
         cx.emit(EditorViewEvent::TitleChanged);
         cx.notify();
@@ -531,15 +545,8 @@ impl EditorView {
                     .await;
                 let gone = this
                     .update(cx, |view, cx| {
-                        if view.git_base.as_deref() != base.as_ref() {
-                            view.close_change(cx);
-                            view.git_base = base.map(Arc::new);
-                            if view.git_base.is_none() {
-                                view.line_changes = LineChanges::default();
-                            }
-                            view.changes_version = None;
-                            view.refresh_line_changes(cx);
-                            cx.notify();
+                        if view.set_git_base(base, cx) {
+                            view.restart_blame(cx);
                         }
                     })
                     .is_err();
@@ -548,6 +555,25 @@ impl EditorView {
                 }
             }
         })
+    }
+
+    /// Compares the file with `base` from now on. Returns whether it's
+    /// another one than before.
+    fn set_git_base(&mut self, base: Option<String>, cx: &mut Context<Self>) -> bool {
+        if self.git_base.as_deref() == base.as_ref() {
+            return false;
+        }
+        self.close_change(cx);
+        self.git_base = base.map(Arc::new);
+        if self.git_base.is_none() {
+            self.line_changes = LineChanges::default();
+        }
+        // One being worked out is against the old version.
+        self.changes_task = None;
+        self.changes_version = None;
+        self.refresh_line_changes(cx);
+        cx.notify();
+        true
     }
 
     /// Starts re-highlighting and re-diffing if the text changed since the
@@ -764,8 +790,9 @@ impl EditorView {
             return;
         }
         // Re-read the committed version: there may have been a commit since.
-        self.git_base = git_head_text(&self.path).map(Arc::new);
-        self.changes_version = None;
+        if self.set_git_base(git_head_text(&self.path), cx) {
+            self.restart_blame(cx);
+        }
         match (&self.editor, &self.git_base) {
             (Some(editor), Some(base)) => {
                 self.diff_view = Some(diff_rows(base, &editor.buffer().to_text()));
@@ -794,7 +821,24 @@ impl EditorView {
     ) {
         window.focus(&self.focus_handle, cx);
         cx.emit(EditorViewEvent::Focused);
-        cx.emit(EditorViewEvent::ContextMenu(event.position));
+        cx.emit(EditorViewEvent::ContextMenu(event.position, self.line_at(event.position.y)));
+    }
+
+    /// The line of the text at window y-coordinate `y`, if there's one.
+    fn line_at(&self, y: Pixels) -> Option<usize> {
+        let editor = self.editor.as_ref()?;
+        if self.analyze.is_some() || self.diff_view.is_some() {
+            return None;
+        }
+        let scrolled = self.scroll.0.borrow().base_handle.offset().y;
+        let row = (f32::from(y - self.origin.get().y - scrolled) / f32::from(self.row_height)).floor();
+        if row < 0.0 {
+            return None;
+        }
+        match self.rows().get(row as usize) {
+            rows::Row::Line(line) if line < editor.buffer().line_count() => Some(line),
+            _ => None,
+        }
     }
 
     /// The text position under window x-coordinate `x` on line `line`.
@@ -994,14 +1038,7 @@ impl EditorView {
         let changed = !self.line_changes.is_empty() || editor.buffer().is_modified();
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
-            let folder = path.parent().unwrap_or(&path);
-            let repo = nt_git::Repository::discover(folder)
-                .ok_or_else(|| anyhow::anyhow!("not in a git repository"))?;
-            let relative = path
-                .strip_prefix(repo.root())
-                .map_err(|_| anyhow::anyhow!("outside the repository"))?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let (repo, relative) = nt_git::Repository::of_file(&path)?;
             repo.web_link(&relative, first, last)
         });
         cx.spawn(async move |this, cx| {
@@ -1550,8 +1587,14 @@ impl EditorView {
 
     // ----- Rendering ------------------------------------------------------------
 
-    /// Width of the gutter: change marker plus line numbers.
+    /// Width of what's left of the text: the blame column (if shown) and the
+    /// gutter.
     fn gutter_width(&self, metrics: CellMetrics) -> Pixels {
+        self.blame_width(metrics) + self.numbers_width(metrics)
+    }
+
+    /// Width of the gutter: change marker plus line numbers.
+    fn numbers_width(&self, metrics: CellMetrics) -> Pixels {
         let lines = self
             .editor
             .as_ref()
@@ -1581,7 +1624,11 @@ impl EditorView {
             return Vec::new();
         };
         let metrics = CellMetrics::measure(&self.font, window);
-        let gutter = self.gutter_width(metrics);
+        let gutter = self.numbers_width(metrics);
+        let blame = self.blame_width(metrics);
+        // The first row that's whole: the one above may be mostly hidden.
+        let scrolled = f32::from(-self.scroll.0.borrow().base_handle.offset().y);
+        let first_row = (scrolled / f32::from(self.row_height) - 0.1).ceil().max(0.0) as usize;
         let is_focused = self.focus_handle.is_focused(window);
         let buffer = editor.buffer();
         let cursor = editor.cursor();
@@ -1593,10 +1640,10 @@ impl EditorView {
 
         let rows = self.rows();
         range
-            .map(|row| {
-                let line = match rows.get(row) {
+            .map(|row_index| {
+                let line = match rows.get(row_index) {
                     rows::Row::Line(line) => line,
-                    other => return self.render_change_row(other, metrics, gutter, shift, cx),
+                    other => return self.render_change_row(other, metrics, gutter, blame, shift, cx),
                 };
                 let raw = buffer.line(line);
                 // One of the open change's lines: its changed words.
@@ -1711,6 +1758,7 @@ impl EditorView {
                     // the bottom of the text (`_`, `g`) out of it.
                     .line_height(metrics.height)
                     .whitespace_nowrap()
+                    .children(self.render_blame(line, row_index == first_row, metrics, cx))
                     .child(gutter_element)
                     .child(text_area)
                     // Clicking puts the cursor there; dragging selects.
@@ -2100,6 +2148,8 @@ impl Render for EditorView {
             )
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::toggle_blame))
+            .on_action(cx.listener(Self::show_line_change))
             .on_action(cx.listener(Self::toggle_analyze))
             .on_action(cx.listener(Self::toggle_whitespace))
             .on_action(cx.listener(Self::toggle_line_numbers))

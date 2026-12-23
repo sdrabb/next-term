@@ -145,6 +145,16 @@ impl LineChanges {
             .unwrap_or(LineStatus::Unchanged)
     }
 
+    /// Which line of the git version buffer line `line` is (both from 0), or
+    /// `None` if it was added or modified.
+    pub fn old_line(&self, line: usize) -> Option<usize> {
+        // The last change that starts at the line or above it.
+        let after = self.hunks.partition_point(|hunk| hunk.new_start <= line);
+        let Some(hunk) = after.checked_sub(1).map(|index| &self.hunks[index]) else { return Some(line) };
+        let below = line.checked_sub(hunk.new_start + hunk.new_len)?;
+        Some(hunk.old_start + hunk.old_lines.len() + below)
+    }
+
     /// Whether base lines were deleted just above buffer line `line`.
     pub fn has_deletion_before(&self, line: usize) -> bool {
         self.deleted_before.get(line).copied().unwrap_or(false)
@@ -253,6 +263,20 @@ fn committed_text(folder: &Path, file_name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_are_found_in_the_git_version() {
+        let old_lines = |base: &str, current: &str| {
+            let changes = LineChanges::compute(base, current);
+            (0..current.split('\n').count()).map(|line| changes.old_line(line)).collect::<Vec<_>>()
+        };
+        assert_eq!(old_lines("a\nb\n", "a\nb\n"), [Some(0), Some(1), Some(2)]);
+        assert_eq!(old_lines("a\nb\nc\n", "new\na\nB\nc\n"), [None, Some(0), None, Some(2), Some(3)]);
+        // Deleted lines: what's below has moved up.
+        assert_eq!(old_lines("a\nb\nc\nd\n", "a\nd\n"), [Some(0), Some(3), Some(4)]);
+        assert_eq!(old_lines("a\nb\n", "b\n"), [Some(1), Some(2)]);
+        assert_eq!(old_lines("", "a\n"), [None, Some(0)]);
+    }
 
     #[test]
     fn a_change_is_found_again_after_edits() {

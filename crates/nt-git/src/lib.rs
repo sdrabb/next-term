@@ -8,6 +8,7 @@
 //! - [`status`]: which files changed, split into staged and unstaged.
 //! - [`diff`]: one file's diff, split into hunks that can be staged or
 //!   unstaged one at a time.
+//! - [`blame`]: which commit each line of a file comes from.
 //! - [`log`]: the commit history and its graph, for the History view.
 //! - [`pull_request`]: pull requests: the merged ones in it, and fetching one
 //!   by its number.
@@ -23,6 +24,7 @@
 //!
 //! No UI code lives in this crate.
 
+pub mod blame;
 pub mod diff;
 pub mod log;
 pub mod ops;
@@ -37,6 +39,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, bail};
 
+pub use blame::{Blame, BlameCommit, BlameLine};
 pub use diff::{DiffLine, FileDiff, Hunk, LineKind};
 pub use log::{
     Commit, CommitDetails, CommitFile, GraphLine, GraphRow, LogFilter, LogOptions, RefKind, RefLabel, graph,
@@ -69,6 +72,15 @@ impl Repository {
         Some(Self {
             root: PathBuf::from(root.trim_end()),
         })
+    }
+
+    /// The repository `path` is in, and the file's path in it, as git writes
+    /// it.
+    pub fn of_file(path: &Path) -> anyhow::Result<(Self, String)> {
+        let repo = Self::discover(path.parent().unwrap_or(path)).context("not in a git repository")?;
+        let relative = path.strip_prefix(repo.root()).ok().context("outside the repository")?;
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        Ok((repo, relative))
     }
 
     /// The top folder of the working tree.

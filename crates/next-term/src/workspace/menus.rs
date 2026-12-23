@@ -21,7 +21,7 @@ use crate::actions::{
     DecreaseFontSize, DeleteLine, FindFile, FindInFile, GoToLine, IncreaseFontSize, NewTab,
     OpenFile, OpenFolder, OpenMenu, Paste, RecentFiles, RecentFilesEverywhere, Redo, ResetFontSize, ResetTerminal, ToggleLongLines,
     RevealInTree, SelectAll, SelectTheme, ShowInCode, SplitHorizontally, SplitVertically,
-    SwitchProject, ToggleAnalyze, ToggleComment, ToggleDiff, ToggleKeymap, ToggleMaximize, Undo,
+    SwitchProject, ShowLineChange, ToggleAnalyze, ToggleBlame, ToggleComment, ToggleDiff, ToggleKeymap, ToggleMaximize, Undo,
 };
 use crate::chrome;
 use crate::context_menu::{ContextMenu, ContextMenuEvent, MenuEntry};
@@ -86,8 +86,9 @@ impl Workspace {
     }
 
     /// The entries of an editor's menu, with the shortcuts of the current
-    /// keymap.
-    fn editor_menu_entries(&self) -> Vec<MenuEntry> {
+    /// keymap. `line`: the line that was clicked; `blame`: whether the blame
+    /// column is shown.
+    fn editor_menu_entries(&self, line: Option<usize>, blame: bool) -> Vec<MenuEntry> {
         // (VS Code shortcut, Vim key) for each command.
         let vscode = self.keymap == Keymap::VsCode;
         let key = |vscode_keys: &str, vim_keys: &str| {
@@ -102,7 +103,7 @@ impl Workspace {
         } else {
             "Switch to VS Code keys"
         };
-        vec![
+        let mut entries = vec![
             MenuEntry::item("Cut", key("Mod+X", "d (Visual)"), Cut),
             MenuEntry::item("Copy", key("Mod+C", "y (Visual)"), Copy),
             MenuEntry::item("Paste", key("Mod+V", "Ctrl+Shift+V"), Paste),
@@ -119,6 +120,7 @@ impl Workspace {
             MenuEntry::item("Go to line…", key("Ctrl+G", ":"), GoToLine),
             MenuEntry::Separator,
             MenuEntry::item("Diff against last commit", "SPC g d", ToggleDiff),
+            MenuEntry::item(if blame { "Hide blame" } else { "Blame (who wrote each line)" }, "SPC g b", ToggleBlame),
             MenuEntry::item("File history", "SPC g f", FileHistory),
             MenuEntry::item("Analyze (grep the file)", "SPC t a", ToggleAnalyze),
             MenuEntry::item("Show in file tree", "", RevealInTree),
@@ -129,7 +131,14 @@ impl Workspace {
             MenuEntry::Separator,
             MenuEntry::item(switch_label, "SPC t v", ToggleKeymap),
             MenuEntry::item("Close file", key("Mod+W", "SPC b d"), ClosePane),
-        ]
+        ];
+        if let Some(line) = line {
+            let entry = MenuEntry::item(format!("The change that wrote line {}", line + 1), "SPC g w", ShowLineChange(Some(line)));
+            let is_file_history = |entry: &MenuEntry| matches!(entry, MenuEntry::Item { label, .. } if label == "File history");
+            let at = entries.iter().position(is_file_history).unwrap_or(entries.len());
+            entries.insert(at, entry);
+        }
+        entries
     }
 
     /// Shows the menu for terminal pane `pane` at `position`.
@@ -153,15 +162,17 @@ impl Workspace {
         &mut self,
         pane: PaneId,
         position: Point<Pixels>,
+        line: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.editor_menu_entries();
+        let blame = self.editor(pane).is_some_and(|editor| editor.read(cx).shows_blame());
+        let entries = self.editor_menu_entries(line, blame);
         self.show_menu(Some(pane), entries, position, window, cx);
     }
 
     /// The entries of the bar's "Open" menu.
-    fn open_menu_entries(&self) -> Vec<MenuEntry> {
+    pub(super) fn open_menu_entries(&self) -> Vec<MenuEntry> {
         vec![
             MenuEntry::item("Open folder…", "SPC p o", OpenFolder),
             MenuEntry::item("Open file…", "SPC f o", OpenFile),

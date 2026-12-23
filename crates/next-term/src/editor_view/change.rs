@@ -224,7 +224,8 @@ impl EditorView {
             .unwrap_or(0);
         let digits = if self.show_line_numbers { buffer.line_count().to_string().len().max(3) + 2 } else { 1 };
         let text = f32::from(MARKER_WIDTH) + (columns + digits) as f32 * self.cell_width;
-        let free = self.area_width.get() - text - crate::scrollbar::WIDTH;
+        let blame = self.blame_columns() as f32 * self.cell_width;
+        let free = self.area_width.get() - blame - text - crate::scrollbar::WIDTH;
         if start < half || free < BUTTONS_WIDTH {
             self.keep_place(|this| {
                 if let Some(change) = &mut this.change {
@@ -289,14 +290,7 @@ impl EditorView {
         }
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
-            let folder = path.parent().unwrap_or(&path);
-            let repo = nt_git::Repository::discover(folder)
-                .ok_or_else(|| anyhow::anyhow!("not in a git repository"))?;
-            let relative = path
-                .strip_prefix(repo.root())
-                .map_err(|_| anyhow::anyhow!("outside the repository"))?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let (repo, relative) = nt_git::Repository::of_file(&path)?;
             repo.stage_lines_of_file(&relative, first, last)
         });
         let task = cx.spawn(async move |this, cx| {
@@ -335,6 +329,7 @@ impl EditorView {
         row: Row,
         metrics: CellMetrics,
         gutter: Pixels,
+        blame: Pixels,
         shift: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -364,7 +359,7 @@ impl EditorView {
                     this.close_change(cx);
                 }),
             );
-        let element = element.bg(syntax_theme::removed_background()).child(mark);
+        let element = element.bg(syntax_theme::removed_background()).child(div().w(blame).flex_shrink_0()).child(mark);
         let Row::Old(index) = row else {
             let hidden = hunk.old_lines.len() - OLD_SHOWN;
             return element

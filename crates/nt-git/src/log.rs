@@ -8,6 +8,8 @@
 //! - [`Repository::commit_details`], [`Repository::commit_file_diff`]: one
 //!   commit's message, files and per-file diff (against its first parent).
 
+use std::collections::HashMap;
+
 use anyhow::Context as _;
 
 use crate::{FileDiff, Repository};
@@ -155,6 +157,11 @@ pub struct CommitFile {
     pub path: String,
     /// The path before a rename or copy.
     pub old_path: Option<String>,
+    /// Resulting Git mode and object ID (both zero for a deletion).
+    pub version: String,
+    /// Lines added and removed, once counted (see
+    /// [`Repository::count_lines`]); `None` for a binary file too.
+    pub lines: Option<(usize, usize)>,
 }
 
 /// Everything shown about one commit.
@@ -238,12 +245,8 @@ impl Repository {
         let parents: Vec<String> = parents.split_whitespace().map(str::to_string).collect();
 
         // Files against the first parent (all files, for a root commit).
-        let listing = match parents.first() {
-            Some(parent) => self.git(&["diff-tree", "-r", "-M", "--name-status", "-z", parent, &id])?,
-            None => self.git(&["diff-tree", "-r", "--root", "--name-status", "-z", "--no-commit-id", &id])?,
-        };
         Ok(CommitDetails {
-            files: parse_name_status(&listing),
+            files: self.changed_files(parents.first().map(String::as_str), &id)?,
             id,
             parents,
             author,
@@ -260,9 +263,31 @@ impl Repository {
     /// Everything that changed from commit `base` to `head`, as if it were one
     /// commit: `head`'s authorship and message, on `base`.
     pub(crate) fn changes_between(&self, base: &str, head: &str) -> anyhow::Result<CommitDetails> {
-        let listing = self.git(&["diff-tree", "-r", "-M", "--name-status", "-z", base, head])?;
         let details = self.commit_details(head)?;
-        Ok(CommitDetails { files: parse_name_status(&listing), parents: vec![base.to_string()], ..details })
+        let mut details =
+            CommitDetails { files: self.changed_files(Some(base), head)?, parents: vec![base.to_string()], ..details };
+        self.count_lines(&mut details)?;
+        Ok(details)
+    }
+
+    fn changed_files(&self, base: Option<&str>, head: &str) -> anyhow::Result<Vec<CommitFile>> {
+        let mut args = vec!["diff-tree", "-r", "-M", "--raw", "--no-abbrev", "--no-commit-id", "-z"];
+        args.push(base.unwrap_or("--root"));
+        args.push(head);
+        Ok(parse_raw_files(&self.git(&args)?))
+    }
+
+    /// Counts the lines added and removed in each file of `details`. Not part
+    /// of [`Self::commit_details`]: git has to compare every file for it.
+    pub fn count_lines(&self, details: &mut CommitDetails) -> anyhow::Result<()> {
+        let mut args = vec!["diff-tree", "-r", "-M", "--numstat", "--no-commit-id", "-z"];
+        args.push(details.parents.first().map_or("--root", String::as_str));
+        args.push(&details.id);
+        let counts = parse_line_counts(&self.git(&args)?);
+        for file in &mut details.files {
+            file.lines = counts.get(&file.path).copied();
+        }
+        Ok(())
     }
 
     /// The diff of one file in a commit, against its first parent.
@@ -345,12 +370,15 @@ fn parse_refs(text: &str) -> Vec<RefLabel> {
     refs
 }
 
-/// Parses `git diff-tree --name-status -z` output.
-fn parse_name_status(text: &str) -> Vec<CommitFile> {
+/// Parses `git diff-tree --raw -z` output.
+fn parse_raw_files(text: &str) -> Vec<CommitFile> {
     let mut files = Vec::new();
     let mut parts = text.split('\0').filter(|part| !part.is_empty());
-    while let Some(status) = parts.next() {
-        let Some(letter) = status.chars().next() else { continue };
+    while let Some(header) = parts.next() {
+        let mut fields = header.split_ascii_whitespace();
+        let (Some(mode), Some(object), Some(status)) = (fields.nth(1), fields.nth(1), fields.next()) else { break };
+        let Some(letter) = status.chars().next() else { break };
+        let version = format!("{mode}:{object}");
         // Renames and copies are followed by the old path, then the new.
         if matches!(letter, 'R' | 'C') {
             let (Some(old), Some(new)) = (parts.next(), parts.next()) else { break };
@@ -358,12 +386,31 @@ fn parse_name_status(text: &str) -> Vec<CommitFile> {
                 status: letter,
                 path: new.to_string(),
                 old_path: Some(old.to_string()),
+                version,
+                lines: None,
             });
         } else if let Some(path) = parts.next() {
-            files.push(CommitFile { status: letter, path: path.to_string(), old_path: None });
+            files.push(CommitFile { status: letter, path: path.to_string(), old_path: None, version, lines: None });
         }
     }
     files
+}
+
+/// Parses `git diff-tree --numstat -z` output: added, removed, path; binary
+/// files (`-`) are left out. A renamed file has an empty path, then the old
+/// and the new one.
+fn parse_line_counts(text: &str) -> HashMap<String, (usize, usize)> {
+    let mut counts = HashMap::new();
+    let mut parts = text.split('\0');
+    while let Some(part) = parts.next() {
+        let mut fields = part.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        let path = if path.is_empty() { parts.nth(1).unwrap_or_default() } else { path };
+        if let (Ok(added), Ok(removed)) = (added.parse(), removed.parse()) {
+            counts.insert(path.to_string(), (added, removed));
+        }
+    }
+    counts
 }
 
 // ----- The graph ----------------------------------------------------------------------
@@ -518,8 +565,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_name_status_with_renames() {
-        let files = parse_name_status("M\0src/a.rs\0R100\0old.rs\0new.rs\0A\0b.rs\0");
+    fn parses_line_counts_with_renames_and_binary_files() {
+        let counts = parse_line_counts("3\t1\tsrc/a.rs\0-\t-\tlogo.png\x002\t0\t\0old.rs\0new.rs\x000\t5\tz.rs\0");
+        assert_eq!(counts.get("src/a.rs"), Some(&(3, 1)));
+        assert_eq!(counts.get("new.rs"), Some(&(2, 0)));
+        assert_eq!(counts.get("z.rs"), Some(&(0, 5)));
+        assert_eq!(counts.len(), 3);
+    }
+
+    #[test]
+    fn parses_raw_versions_and_renames() {
+        let files = parse_raw_files(":100644 100755 aaa aaa M\0src/a.rs\0:100644 100644 aaa aaa R100\0old.rs\0new.rs\0:000000 100644 000 bbb A\0b.rs\0");
+        assert_eq!(files[0].version, "100755:aaa");
+        assert_eq!(files[2].version, "100644:bbb");
         assert_eq!(files.len(), 3);
         assert_eq!(files[1].status, 'R');
         assert_eq!(files[1].path, "new.rs");
@@ -611,6 +669,10 @@ mod tests {
         let root = repo.commit_details(&head[1].id).unwrap();
         assert_eq!(root.files.len(), 1);
         assert_eq!(repo.commit_file_diff(&root, &root.files[0]).unwrap().hunks.len(), 1);
+        for (mut details, lines) in [(details, (1, 0)), (root, (1, 0))] {
+            repo.count_lines(&mut details).unwrap();
+            assert_eq!(details.files[0].lines, Some(lines));
+        }
 
         let found = repo.log_pickaxe(&LogOptions { all: true, ..LogOptions::default() }, "two").unwrap();
         assert_eq!(found.len(), 1);

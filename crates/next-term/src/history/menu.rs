@@ -9,7 +9,8 @@
 
 use std::path::PathBuf;
 
-use gpui::{ClipboardItem, Context, Pixels, Point};
+use gpui::{ClipboardItem, Context, Pixels, Point, Window};
+use nt_session::review_comments::Anchor;
 use nt_git::{Commit, CommitFile, RefKind, Repository, ResetMode};
 
 use crate::line_input::LineInput;
@@ -21,6 +22,7 @@ pub(super) enum Op {
     /// Put this text on the clipboard (the label says what it is).
     Copy(String, &'static str),
     CopySelection,
+    AddComment(Box<Anchor>),
     /// Ask the AI agent about what's selected or shown.
     Ask,
     OpenFile(PathBuf),
@@ -230,8 +232,11 @@ pub(super) fn file_menu(file: &CommitFile, root: &std::path::Path) -> Vec<MenuIt
 }
 
 /// The menu for the text panel.
-pub(super) fn text_menu(has_selection: bool, commit: Option<&Commit>) -> Vec<MenuItem> {
+pub(super) fn text_menu(has_selection: bool, commit: Option<&Commit>, anchor: Option<Anchor>) -> Vec<MenuItem> {
     let mut items = vec![MenuItem::new("Ask the AI agent…", Op::Ask)];
+    if let Some(anchor) = anchor {
+        items.insert(0, MenuItem::new("Add review comment…", Op::AddComment(Box::new(anchor))));
+    }
     if has_selection {
         items.push(MenuItem::new("Copy", Op::CopySelection));
     }
@@ -268,24 +273,25 @@ impl HistoryView {
     }
 
     /// Runs menu entry `index` and closes the menu.
-    pub(super) fn pick(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn pick(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let op = self
             .menu
             .take()
             .and_then(|menu| menu.items.into_iter().nth(index))
             .and_then(|item| item.op);
         if let Some(op) = op {
-            self.choose(op, cx);
+            self.choose(op, window, cx);
         }
         cx.notify();
     }
 
     /// Does `op`, or asks first (a question or a name) if it changes the
     /// repository.
-    pub(super) fn choose(&mut self, op: Op, cx: &mut Context<Self>) {
+    pub(super) fn choose(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
         let branch = self.current_branch.clone();
         let short = |id: &str| id[..id.len().min(8)].to_string();
         let question = match &op {
+            Op::AddComment(anchor) => return self.compose_comment((**anchor).clone(), None, window, cx),
             Op::Copy(text, what) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 self.message = Some((format!("Copied the {what}"), false));
@@ -305,7 +311,7 @@ impl HistoryView {
                 return;
             }
             Op::Ask => {
-                cx.emit(HistoryEvent::WantsAgent { review: false });
+                cx.emit(HistoryEvent::WantsAgent { review: false, question: None });
                 return;
             }
             Op::Review(0) => return self.choose_pull_request(cx),

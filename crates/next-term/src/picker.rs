@@ -801,6 +801,7 @@ impl Render for Picker {
         };
 
         div()
+            .occlude()
             .key_context({
                 // Always typing: Ctrl+V pastes into the query.
                 let mut context = gpui::KeyContext::default();

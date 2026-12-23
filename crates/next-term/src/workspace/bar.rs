@@ -14,7 +14,7 @@ use nt_workspace::{Tab, ViewKind};
 
 use super::rename::RenamePlace;
 use super::{PaneView, TabTooltip, Workspace};
-use crate::actions::{FindFile, NewTab, OpenMenu, ShowInvestments};
+use crate::actions::{FindFile, NewTab, ShowInvestments};
 use crate::icons::Icon;
 use crate::picker::{PickTarget, Picker, PickerItem, PickerKind};
 use crate::{chrome, syntax_theme};
@@ -22,9 +22,57 @@ use crate::{chrome, syntax_theme};
 /// The widest a tab gets; longer names are cut (the tooltip has it all).
 const TAB_MAX_WIDTH: f32 = 240.0;
 
+const BAR_BUTTONS: [&str; 7] = ["Terminals", "Code", "Changes", "History", "Notes", "Invest", "Open"];
+
+struct DraggedButton(&'static str);
+
+fn button_order(saved: &[String]) -> Vec<&'static str> {
+    let mut order = Vec::new();
+    for name in saved.iter().map(String::as_str).chain(BAR_BUTTONS) {
+        if let Some(&id) = BAR_BUTTONS.iter().find(|&&id| id == name)
+            && !order.contains(&id)
+        {
+            order.push(id);
+        }
+    }
+    order
+}
+
+fn move_button(saved: &mut Vec<String>, source: &str, target: &str) {
+    let mut order = button_order(saved);
+    let index = |name| order.iter().position(|&item| item == name);
+    if let (Some(from), Some(to)) = (index(source), index(target))
+        && from != to
+    {
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        *saved = if order == BAR_BUTTONS { Vec::new() } else { order.into_iter().map(str::to_owned).collect() };
+    }
+}
+
 /// "Alt+2", or "Cmd+2" on macOS: the key that goes to a view.
 fn view_key(number: u8) -> String {
     format!("{}+{number}", if cfg!(target_os = "macos") { "Cmd" } else { "Alt" })
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    #[test]
+    fn drops_move_to_the_target_slot_in_either_direction() {
+        let mut saved = Vec::new();
+        move_button(&mut saved, "Open", "Terminals");
+        assert_eq!(button_order(&saved), ["Open", "Terminals", "Code", "Changes", "History", "Notes", "Invest"]);
+        move_button(&mut saved, "Open", "Invest");
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn restored_order_keeps_each_known_button_once() {
+        let saved = ["Notes", "Unknown", "Code", "Notes"].map(str::to_owned);
+        assert_eq!(button_order(&saved), ["Notes", "Code", "Terminals", "Changes", "History", "Invest", "Open"]);
+    }
 }
 
 /// A small count at an icon's corner.
@@ -93,10 +141,17 @@ fn view_button(id: &'static str, icon: Icon, name: &'static str, shown: bool, na
 }
 
 impl Workspace {
-    /// The bar at the left: the views, in groups by what they're for.
+    /// The bar at the left: grouped by default, or in the user's order.
     pub(super) fn render_view_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let names = self.config.appearance.view_names;
-        div()
+        let order = button_order(&self.view_bar_order);
+        let mut buttons = self.render_view_buttons(cx);
+        buttons.push(("Open", view_button("open-menu", Icon::Folder, "Open", false, names, "Open a folder or file (Ctrl+Alt+O)".into())
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.show_menu(None, this.open_menu_entries(), event.position(), window, cx);
+            }))));
+        buttons.sort_by_key(|(id, _)| order.iter().position(|item| item == id));
+        let mut bar = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -104,17 +159,24 @@ impl Workspace {
             .h_full()
             .px(px(6.0))
             .py(px(8.0))
-            .gap(px(20.0))
-            .overflow_hidden()
-            .children(self.render_view_buttons(cx))
-            .child(div().flex_1())
-            // "Open": a folder (the project) or a file, with the mouse; its
-            // menu is the same as Ctrl+Alt+O's.
-            .child(
-                view_button("open-menu", Icon::Folder, "Open", false, names, "Open a folder or file (Ctrl+Alt+O)".into())
-                    .on_click(cx.listener(|this, _, window, cx| this.open_menu(&OpenMenu, window, cx))),
-            )
-            .into_any_element()
+            .gap_0p5()
+            .id("view-bar")
+            .overflow_y_scroll();
+        for (id, button) in buttons {
+            if id == "Open" && order.last() == Some(&id) {
+                bar = bar.child(div().flex_1());
+            } else if order == BAR_BUTTONS && matches!(id, "Changes" | "Notes") {
+                bar = bar.child(div().h(px(16.0)).flex_shrink_0());
+            }
+            bar = bar.child(button
+                .on_drag(DraggedButton(id), move |_, _, _, cx| cx.new(|_| TabTooltip(id.into())))
+                .drag_over::<DraggedButton>(|style, _, _, _| style.bg(chrome::divider()))
+                .on_drop(cx.listener(move |this, dragged: &DraggedButton, _, cx| {
+                    move_button(&mut this.view_bar_order, dragged.0, id);
+                    cx.notify();
+                })));
+        }
+        bar.into_any_element()
     }
 
     /// The row above the panes: the shown view's tabs.
@@ -151,11 +213,9 @@ impl Workspace {
 
     /// The views, with what needs attention in each: changed files,
     /// overdue tasks, the day's change and price alerts.
-    fn render_view_buttons(&self, cx: &mut Context<Self>) -> [Div; 3] {
+    fn render_view_buttons(&self, cx: &mut Context<Self>) -> Vec<(&'static str, Stateful<Div>)> {
         let names = self.config.appearance.view_names;
-        let group = || div().flex().flex_col().flex_shrink_0().gap_0p5();
-        // Where you work, the repository, and what's yours.
-        let (mut work, mut git, mut own) = (group(), group(), group());
+        let mut buttons = Vec::new();
         for kind in ViewKind::ALL {
             let shown = kind == self.views.active_kind() && !self.in_full_view();
             let (icon, tooltip) = match kind {
@@ -163,11 +223,11 @@ impl Workspace {
                 ViewKind::Code => (Icon::Code, format!("{} ({})", self.code_label(cx), view_key(2))),
             };
             let waits = self.view_waits(kind);
-            work = work.child(
+            buttons.push((kind.label(),
                 view_button(kind.label(), icon, kind.label(), shown, names, tooltip)
                     .when(waits, |button| button.child(chrome::attention_dot().absolute().top(px(5.0)).right(px(14.0))))
                     .on_click(cx.listener(move |this, _, window, cx| this.show_view(kind, window, cx))),
-            );
+            ));
         }
 
         // The Changes view (git), with how many files changed.
@@ -177,7 +237,7 @@ impl Workspace {
             1 => format!("Changes: 1 file ({}, F9)", view_key(3)),
             count => format!("Changes: {count} files ({}, F9)", view_key(3)),
         };
-        git = git.child(
+        buttons.push(("Changes",
             view_button("changes-view", Icon::Changes, "Changes", self.showing_changes, names, tooltip)
                 .when(changed > 0, |button| button.child(count_badge(changed.to_string())))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -187,10 +247,10 @@ impl Workspace {
                         this.show_changes(window, cx);
                     }
                 })),
-        );
+        ));
 
         // The History view (commits, like gitk).
-        git = git.child(
+        buttons.push(("History",
             view_button("history-view", Icon::History, "History", self.showing_history, names, "History (F10)".into())
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.showing_history {
@@ -199,10 +259,10 @@ impl Workspace {
                         this.show_history(None, window, cx);
                     }
                 })),
-        );
+        ));
 
         // The notebook (Zim).
-        own = own.child(
+        buttons.push(("Notes",
             view_button("notes-view", Icon::Notes, "Notes", self.showing_notes, names, format!("Notes ({}, F12)", view_key(4)))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.showing_notes {
@@ -211,13 +271,13 @@ impl Workspace {
                         this.show_notes(window, cx);
                     }
                 })),
-        );
+        ));
 
         // The Investments view, if on: today's change (a percentage only,
         // never an amount) and price alerts.
-        let Some(invest) = &self.invest else { return [work, git, own] };
+        let Some(invest) = &self.invest else { return buttons };
         let (day_change, alerts) = invest.read(cx).bar_status();
-        own = own.child(
+        buttons.push(("Invest",
             view_button(
                 "invest-view",
                 Icon::Invest,
@@ -242,8 +302,8 @@ impl Workspace {
                     this.invest_pill_menu(event.position, window, cx);
                 }),
             ),
-        );
-        [work, git, own]
+        ));
+        buttons
     }
 
     /// "Code", with the project's name.

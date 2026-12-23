@@ -19,11 +19,13 @@ Opening a file from the tree goes to the Code view.
 
 ![Terminals: splits with a shell, a diff and an agent](screenshots/terminals.png)
 
-**The bar at the left** has the views, in three groups: where you work
+**The bar at the left** starts with the views in three groups: where you work
 (Terminals, Code), the repository (Changes, History), and what's yours
 (Notes, Invest). Changes counts the changed files, and an amber dot on
 Terminals means one is waiting for you.
-**Open**, at the bottom, opens a folder or file. Hover anything for its
+**Open** starts at the bottom and opens a folder or file. Drag any icon
+onto another to move it into that position. The project remembers the order;
+keyboard shortcuts stay with their views. Hover anything for its
 shortcut. For a narrower bar without the names, set `view_names = false`
 under `[appearance]` in the settings.
 
@@ -169,13 +171,17 @@ website's lines may differ).
 **An AI agent beside the code:** press Ctrl+Shift+J (or **Agent** at the end
 of the tabs, or `SPC a s`) for a panel at the right with your agent, so that
 you see the code and the conversation at once. With no agent running, it
-offers to start one, or to go on with the last conversation. Ctrl+Shift+J
+offers to start one, to go on with the last conversation, or to open a plain
+**Terminal** in the project's folder. Ctrl+Shift+J
 goes back and forth between the code and the agent, and so do Alt+arrows.
 The panel stays while you change file or tab. It has a tab for each agent,
-with an amber dot when one waits for you, and **+** starts another. The
+with an amber dot when one waits for you, and **+** starts another, or a
+terminal. The
 button beside **×** puts it under the code; drag its edge to resize it
 (double-click: the usual size). They're the same sessions as in Terminals:
-**×** or Ctrl+Shift+W only hides the panel, and the agent goes on there.
+the **×** at the panel's corner only hides it, and they go on there. The
+**×** on a tab closes that one and ends what runs in it. Ctrl+Shift+W closes
+a plain terminal, and hides the panel if it shows an agent.
 
 ![The agent beside the code, asked about the selected lines](screenshots/agent.png)
 
@@ -412,7 +418,7 @@ Changes view does); F10, `q` or Escape go back.
   commits: origin/main, origin/fix (new)"); the new commits are in the list
   with **All branches** on. Your own branches and files don't change. A
   remote that can't be reached is named, and the others are still fetched.
-- **Filter (`f`):** type what to keep, like `author:alberto since:2w
+- **Filter (`f`):** type what to keep, like `author:ann since:2w
   fix crash`. Plain words (or `message:` / `m:`) are looked for in the
   message, all of them, in any case; `author:` / `a:` and `committer:` /
   `c:` match a name or email; `since:` / `until:` take `3h`, `2d`, `2w`,
@@ -443,7 +449,25 @@ Changes view does); F10, `q` or Escape go back.
 - **File history:** `SPC g f` (or "File history" in the editor's
   right-click menu) shows only the commits that changed the focused
   file (under its current name). Click the `file: …` button (or `F`) to see the
-  whole history again.
+  whole history again. In each commit that file is the one selected.
+- **Who wrote a line:** see [Blame](#blame-who-wrote-each-line).
+
+### Blame: who wrote each line
+
+`SPC g b` in an editor (or **Blame** in its right-click menu) shows, left of
+the line numbers, which commit each line comes from, its author and its age;
+again to hide it. The brighter the mark at the edge, the newer the change. The
+lines of the commit that wrote the cursor's line are lit.
+
+- **Click** on it to open that commit in History, at the line, among the
+  commits that changed the file. `q` goes back to the code.
+- **`SPC g w`** does the same for the cursor's line, without the column;
+  **The change that wrote line N** in the right-click menu, for the line you
+  clicked.
+- Lines you've changed say "Not committed yet". The column follows the text
+  while you edit, and is read again after a commit or a checkout.
+- If the file was renamed since, History shows it under the name it had. In a
+  narrow pane the commit ids are left out.
 
 ### Reviewing a pull request
 
@@ -451,12 +475,43 @@ Press `p` (or **Review PR…**) and type its number, like `12`, or paste its
 web page. It's fetched from the remote and shown here, open or merged: no
 branch is made, and your files and branches don't change.
 
+**Recent reviews** lists the last ten PRs reviewed in this repository,
+most recent first, with their last saved file and comment counts. Choose
+**Resume last review** or click a PR to fetch its latest changes and return
+to the commit (or **All changes**), file, and diff line you were reading.
+If that spot has changed, History explains the fallback instead of jumping
+to a different line. **Remove** forgets only the shortcut, not the PR's
+reviewed marks or comments.
+
 ![History: pull request 24, and the agent's review beside it](screenshots/history.png)
 
-- The list has only its commits. The bar above them, **PR 12 · All changes**,
-  shows everything it changes as one diff, with all its files at the right;
-  a commit shows only what that one changes. `k` on the first commit goes
-  back up to the bar.
+- Its files are at the left, folder by folder, with the lines added and
+  removed; the diff of the selected one has the rest of the room. In an edited
+  line, the words that differ are marked stronger. Drag the line between them
+  to resize.
+- **`Space`** (or **Reviewed, next file**) marks the file reviewed and goes to
+  the next one you haven't read; on a reviewed file it takes the mark off. A
+  click on a file's checkbox only marks it. The bar at the top counts them.
+  Marks are saved locally for this PR at once, and are there after a restart.
+  A changed file version still needs a new tick. (For commands, use
+  Ctrl+Space here: `Space` alone is for the marks.)
+- In the diff, `j` / `k` move a cursor line, `]` / `[` go to the next /
+  previous change, `J` / `K` to the next / previous file, `Tab` to the files
+  and back.
+- **All changes** shows everything the PR changes as one diff. Click it, or
+  press `s`, for the list of its commits: choose one to see only what that one
+  changes.
+- **Comment on a line:** point at it and click the **+**, or press `c` on the
+  cursor's line. For several lines, drag over them first. Write it there, under
+  the code: `Ctrl+Enter` saves, `Esc` cancels. If you look at another file
+  meanwhile, the box waits at the bottom.
+- Comments stay under their lines, where you can edit, resolve or delete them,
+  or **Ask the agent** about them. A file with open comments has a dot and
+  their number. If the lines have changed since, the comment is at the top of
+  its file with the lines as they were.
+- **Comments** are only on this computer: nothing is posted. The button lists
+  them all, the resolved ones too, to go to one or open it again; **Copy open
+  comments as Markdown** is there.
 - `r` (or **Refresh**) fetches it again, for commits pushed since. **Web
   page** opens it in the browser. **Close PR** (or `F`) goes back to the
   whole history.
@@ -475,9 +530,9 @@ panel as in the Code view, next to the history.
 - **Review with the agent** opens a box with a question ready: change it, or
   press Enter to send it. The agent is told which commits to read; it uses
   git for that, in its own terminal.
-- Ctrl+Shift+L (or **Ask the AI agent…** in the right-click menu) asks about
-  the lines you selected in the diff, or else about the commit or pull
-  request shown. This works for any commit, not only in a pull request.
+- Ctrl+Shift+L (or **Ask the AI agent…** in the right-click menu) includes
+  the highlighted text, its surrounding lines, and the commit or pull request
+  shown. With no selection, it asks about the commit or pull request alone.
 - Ctrl+click on a place in its answer (`src/main.rs:12`) shows that line in
   the diff here, selected: Ctrl+Shift+L then asks about it. A file that isn't
   among the changed ones opens in the Code view.
@@ -587,6 +642,8 @@ Keyboard › Keyboard Shortcuts › Input Sources, or pick another key.
 | `SPC l x` / `o` / `r` / `a` | Close the tab / the others / those to its right / all |
 | `SPC g c` | Changed files in the sidebar (also Ctrl+Shift+G) |
 | `SPC g d` | Diff against the last commit |
+| `SPC g b` | Blame: who wrote each line, beside it |
+| `SPC g w` | The change that wrote the cursor's line, in History |
 | `SPC t w` / `SPC t n` | Show/hide whitespace marks / line numbers |
 | `SPC w /` or `w v` / `SPC w -` or `w s` | Split right / below (with a terminal) |
 | `SPC w =` | Give all splits equal sizes |

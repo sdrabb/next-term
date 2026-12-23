@@ -200,6 +200,7 @@ pub struct Workspace {
     file_tree_visible: bool,
     /// The file tree's width in pixels (its edge can be dragged).
     sidebar_width: f32,
+    view_bar_order: Vec<String>,
     /// CPU, memory and network, at the right of the bar.
     system_monitor: Entity<SystemMonitor>,
     /// The network used for the internet, in the bar (see `route.rs`).
@@ -343,6 +344,7 @@ impl Workspace {
             file_tree,
             file_tree_visible: true,
             sidebar_width: SIDEBAR_WIDTH,
+            view_bar_order: Vec::new(),
             system_monitor: cx.new(|cx| SystemMonitor::new(route.clone(), cx)),
             route,
             _route_subscription: route_subscription,
@@ -475,9 +477,10 @@ impl Workspace {
                     EditorViewEvent::Focused => this.on_pane_clicked(id, cx),
                     EditorViewEvent::TitleChanged => cx.notify(),
                     EditorViewEvent::Close => this.close_pane(id, window, cx),
-                    EditorViewEvent::ContextMenu(position) => {
-                        this.show_editor_menu(id, *position, window, cx)
+                    EditorViewEvent::ContextMenu(position, line) => {
+                        this.show_editor_menu(id, *position, *line, window, cx)
                     }
+                    EditorViewEvent::ShowLineChange(origin) => this.show_line_change(origin, window, cx),
                     EditorViewEvent::Notify(toast) => this.show_toast(toast.clone(), cx),
                     EditorViewEvent::Ask { excerpt, question } => {
                         this.ask_agent(editor.clone(), excerpt.clone(), question.clone(), window, cx)
@@ -914,17 +917,28 @@ impl Workspace {
     /// quits (Terminator closes its window the same way). When the
     /// Terminals view empties, the Code view is shown instead.
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let in_panel = self.agent_panel_visible() && self.agent_panel.has(id);
+        let panel_focused = in_panel && self.agent_panel.focused;
         self.views.remove_pane(id);
         // Dropping the view ends its terminal session, if it has one.
         self.panes.remove(&id);
         self.waiting.retain(|waiting| waiting.pane != id);
-        if self.views.is_empty() {
+        // The last one closes the app, but not from the panel: that offers
+        // to start another.
+        if self.views.is_empty() && !in_panel {
             return cx.quit();
         }
         if self.views.active_tabs().is_none() && self.views.active_kind() == ViewKind::Terminals {
             self.views.show(ViewKind::Code);
         }
         self.focus_active_pane(window, cx);
+        if in_panel {
+            self.find_agents(cx);
+            if panel_focused {
+                // On to the panel's next one, if there is one.
+                self.focus_panel(window, cx);
+            }
+        }
     }
 
     // ----- Leader keys ----------------------------------------------------------
@@ -973,7 +987,7 @@ impl Workspace {
                 context.contains("vim_normal")
                     || context.contains("FileTree")
                     || context.contains("ChangesList")
-                    || context.contains("HistoryList")
+                    || (context.contains("HistoryList") && !context.contains("ReviewFiles"))
             });
             let space_starts = plain && keystroke.key == "space" && space_is_free;
             if self.picker.is_none() && (space_starts || second_leader.is_some()) {
@@ -1354,8 +1368,12 @@ impl Workspace {
     }
 
     fn close_focused_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
-        // Beside the code, the agent goes on without its panel.
+        // Beside the code, a terminal closes, but an agent goes on without
+        // its panel.
         if self.agent_panel_visible() && self.agent_panel.focused {
+            if let Some(pane) = self.panel_agent().filter(|pane| self.is_plain_terminal(*pane, cx)) {
+                return self.close_pane(pane, window, cx);
+            }
             return self.hide_agent_panel(window, cx);
         }
         let Some(focused) = self.views.focused_pane() else {
@@ -1782,7 +1800,7 @@ fn render_pane_title(title: &str, is_file: bool, lit: bool) -> AnyElement {
 
 /// A one-line tooltip: a tab's full path, a button's name and shortcut.
 /// Also what's under the mouse while a file is dragged.
-pub(super) struct TabTooltip(pub(super) String);
+pub(crate) struct TabTooltip(pub(crate) String);
 
 impl Render for TabTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

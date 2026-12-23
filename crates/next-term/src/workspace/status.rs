@@ -85,6 +85,15 @@ impl Workspace {
         if editor.is_some_and(|editor| editor.read(cx).shows_change()) && !self.agent_panel.focused && !self.in_full_view() {
             return row().child(chrome::key_hint("Close the change", "Esc")).into_any_element();
         }
+        if self.showing_history && self.history.read(cx).is_reviewing() {
+            return row()
+                .child(chrome::key_hint("Reviewed, next file", "Space"))
+                .child(chrome::key_hint("Next / previous change", "]  ["))
+                .child(chrome::key_hint("Comment", "c"))
+                .child(chrome::key_hint("Commits", "s"))
+                .child(chrome::key_hint("Ask the agent", "Ctrl+Shift+L"))
+                .into_any_element();
+        }
         if self.showing_history {
             return row()
                 .child(chrome::key_hint("Ask the agent", "Ctrl+Shift+L"))

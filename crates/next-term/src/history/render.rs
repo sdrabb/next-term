@@ -5,15 +5,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Bounds, Context, DragMoveEvent, FontWeight,
+    AnyElement, AppContext as _, Bounds, Context, Div, DragMoveEvent, FontWeight,
     HighlightStyle, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement as _, PathBuilder, Pixels, Render, Rgba,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Window, anchored, canvas, deferred,
+    Stateful, StatefulInteractiveElement as _, Styled as _, StyledText, Window, anchored, canvas, deferred,
     div, fill, point, px, size, uniform_list,
 };
 use nt_git::{GraphRow, RefKind};
 use nt_syntax::HighlightKind;
 
+use super::comments::DraftBox;
 use super::text::{self, TextStyle};
 use super::{Focus, HistoryView, SearchKind, ago, menu};
 use crate::font::CellMetrics;
@@ -46,6 +47,16 @@ fn ref_color(kind: RefKind) -> Rgba {
         RefKind::Remote => syntax_theme::color(HighlightKind::Type),
         RefKind::Tag => syntax_theme::color(HighlightKind::Number),
         RefKind::Stash => chrome::hint_text(),
+    }
+}
+
+/// The colour of a file's status letter.
+pub(super) fn status_color(status: char) -> Rgba {
+    match status {
+        'A' => syntax_theme::added(),
+        'D' => syntax_theme::removed(),
+        'R' | 'C' => syntax_theme::color(HighlightKind::Type),
+        _ => syntax_theme::modified(),
     }
 }
 
@@ -103,18 +114,9 @@ fn graph_cell(row: GraphRow, height: Pixels) -> impl IntoElement {
 
 
 impl HistoryView {
-    /// The line at the top: what's shown, the All branches switch, the
-    /// search being typed, hints.
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let project = self
-            .repo
-            .as_ref()
-            .and_then(|repo| repo.root().file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // Something to read, not only the hints.
-        let says = self.is_typing() || self.question.is_some() || self.search.is_some() || self.message.is_some();
-        let middle: AnyElement = if let Some(input) = &self.filter_input {
+    /// What's being typed or asked, or the last message, if there's any.
+    pub(super) fn render_says(&self) -> Option<AnyElement> {
+        Some(if let Some(input) = &self.filter_input {
             div()
                 .flex()
                 .gap_2()
@@ -174,6 +176,44 @@ impl HistoryView {
                 .child(text.clone())
                 .into_any_element()
         } else {
+            return None;
+        })
+    }
+
+    pub(super) fn filter_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        chrome::button("history-filter", if self.filter.is_active() {
+            format!("filter: {}  ×", self.filter_text)
+        } else {
+            "Filter…".to_string()
+        })
+        .when(self.filter.is_active(), |b| {
+            b.text_color(chrome::accent())
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.filter.is_active() {
+                this.clear_filter(cx);
+            } else {
+                this.filter_input = Some(crate::line_input::LineInput::default());
+                cx.notify();
+            }
+        }))
+        .into_any_element()
+    }
+
+    /// The line at the top: what's shown, the All branches switch, the
+    /// search being typed, hints. (A pull request has its own, in
+    /// `review.rs`.)
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let project = self
+            .repo
+            .as_ref()
+            .and_then(|repo| repo.root().file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let says = self.render_says();
+        // Something to read, not only the hints.
+        let width = px(if says.is_some() { 280.0 } else { 0.0 });
+        let middle = says.unwrap_or_else(|| {
             // Left out where only a word of it would fit: too wide for its
             // line, it's on the next one, out of sight.
             div()
@@ -186,7 +226,7 @@ impl HistoryView {
                 .child(div().w_full().max_w(px(1.0)).h_full())
                 .child(div().flex_1().min_w(px(180.0)).truncate().child("right-click: git · p review a PR · f filter · a all branches · U fetch all · / find · Tab files/diff · y copy · q leave"))
                 .into_any_element()
-        };
+        });
 
         div()
             .flex()
@@ -206,39 +246,19 @@ impl HistoryView {
             } else {
                 format!("History · {project}")
             }))
-            // A pull request has its own commits only.
-            .when(self.review.is_none(), |header| {
-                header.child(
-                    chrome::button("history-all", if self.all { "● All branches" } else { "○ All branches" })
-                        .when(self.all, |b| b.text_color(chrome::accent()))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
-                )
-            })
             .child(
-                chrome::button("history-filter", if self.filter.is_active() {
-                    format!("filter: {}  ×", self.filter_text)
-                } else {
-                    "Filter…".to_string()
-                })
-                .when(self.filter.is_active(), |b| {
-                    b.text_color(chrome::accent())
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.filter.is_active() {
-                        this.clear_filter(cx);
-                    } else {
-                        this.filter_input = Some(crate::line_input::LineInput::default());
-                        cx.notify();
-                    }
-                })),
+                chrome::button("history-all", if self.all { "● All branches" } else { "○ All branches" })
+                    .when(self.all, |b| b.text_color(chrome::accent()))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
             )
+            .child(self.filter_button(cx))
             .when_some(self.path.clone(), |header, path| {
                 header.child(
                     chrome::button("history-path", format!("file: {path}  ×"))
                         .on_click(cx.listener(|this, _, _, cx| this.clear_path(cx))),
                 )
             })
-            .child(div().flex_1().min_w(px(if says { 280.0 } else { 0.0 })).child(middle))
+            .child(div().flex_1().min_w(width).child(middle))
             .child(div().text_color(chrome::hint_text()).child(if self.load_task.is_some() {
                 "Loading…".to_string()
             } else {
@@ -254,6 +274,10 @@ impl HistoryView {
                             window.focus(&this.focus_handle, cx);
                             this.choose_pull_request(cx);
                         })),
+                )
+                .child(
+                    chrome::button("history-recent-reviews", "Recent reviews")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_recent_reviews(cx))),
                 )
                 .child(
                     chrome::button("history-fetch", if self.fetching { "Fetching…" } else { "Fetch all" })
@@ -272,7 +296,7 @@ impl HistoryView {
     }
 
     /// Commit rows `range`: graph, badges, subject, author, age.
-    fn render_commit_rows(
+    pub(super) fn render_commit_rows(
         &mut self,
         range: std::ops::Range<usize>,
         window: &mut Window,
@@ -280,6 +304,8 @@ impl HistoryView {
     ) -> Vec<AnyElement> {
         let height = self.font.row_height();
         let focused = self.focus_handle.is_focused(window) && self.focus == Focus::Commits;
+        // Beside the diff there's room for the message only.
+        let narrow = self.review.is_some();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_secs() as i64);
@@ -328,7 +354,7 @@ impl HistoryView {
                     .whitespace_nowrap()
                     .text_color(text)
                     .when_some(background, |d, color| d.bg(color))
-                    .child(graph_cell(graph.clone(), height))
+                    .map(|row| if narrow { row.pl_2() } else { row.child(graph_cell(graph.clone(), height)) })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -340,7 +366,7 @@ impl HistoryView {
                             .child(commit.short_id().to_string()),
                     )
                     .child(subject)
-                    .child(
+                    .when(!narrow, |row| row.child(
                         div()
                             .flex_shrink_0()
                             .w(px(140.0))
@@ -351,7 +377,7 @@ impl HistoryView {
                                 syntax_theme::line_number()
                             })
                             .child(commit.author.clone()),
-                    )
+                    ))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -367,7 +393,8 @@ impl HistoryView {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus_handle, cx);
-                            this.focus = Focus::Commits;
+                            // In a review, choosing one closes the list.
+                            this.focus = if this.review.is_some() { Focus::Files } else { Focus::Commits };
                             this.select(row, cx);
                         }),
                     )
@@ -404,47 +431,34 @@ impl HistoryView {
             return list.into_any_element();
         };
         for (index, file) in details.files.iter().enumerate() {
-            let selected = index == self.file;
-            let color = match file.status {
-                'A' => syntax_theme::added(),
-                'D' => syntax_theme::removed(),
-                'R' | 'C' => syntax_theme::color(HighlightKind::Type),
-                _ => syntax_theme::modified(),
-            };
+            let lit = index == self.file && focused;
             let name = match &file.old_path {
                 Some(old) => format!("{old} → {}", file.path),
                 None => file.path.clone(),
             };
+            let color = if lit { chrome::text_on_accent() } else { status_color(file.status) };
             list = list.child(
-                div()
-                    .id(("history-file", index))
-                    .flex()
-                    .gap_2()
-                    .px_2()
-                    .whitespace_nowrap()
-                    .when(selected, |d| {
-                        d.bg(if focused {
-                            chrome::accent()
-                        } else {
-                            syntax_theme::current_line()
-                        })
-                    })
-                    .text_color(if selected && focused {
-                        chrome::text_on_accent()
-                    } else {
-                        syntax_theme::text()
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(if selected && focused {
-                                chrome::text_on_accent()
-                            } else {
-                                color
-                            })
-                            .child(file.status.to_string()),
-                    )
-                    .child(div().truncate().child(name))
+                self.file_row(index, focused, cx)
+                    .child(div().flex_shrink_0().text_color(color).child(file.status.to_string()))
+                    .child(div().truncate().child(name)),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// The row of file `index`, to fill in: how it looks when selected, and
+    /// what clicks do.
+    pub(super) fn file_row(&self, index: usize, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let selected = index == self.file;
+        div()
+            .id(("history-file", index))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .whitespace_nowrap()
+            .text_color(if selected && focused { chrome::text_on_accent() } else { syntax_theme::text() })
+            .when(selected, |row| row.bg(if focused { chrome::accent() } else { syntax_theme::current_line() }))
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         window.focus(&this.focus_handle, cx);
                         this.focus = Focus::Files;
@@ -469,20 +483,20 @@ impl HistoryView {
                             };
                             this.open_menu(items, event.position, cx);
                         }),
-                    ),
-            );
-        }
-        list.into_any_element()
+                    )
     }
 
     /// Text panel rows `range`: details, message, diff; selectable.
     fn render_text_rows(
         &mut self,
         range: std::ops::Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let height = self.font.row_height();
+        let cell = CellMetrics::measure(&self.font, window).width;
+        let reviewing = self.review.is_some();
+        let cursor = self.cursor_row().filter(|_| self.focus == Focus::Diff);
         let shift = px(self.hscroll.offset());
         let selection = self
             .selection
@@ -491,6 +505,15 @@ impl HistoryView {
         range
             .filter_map(|index| Some((index, self.text.get(index)?)))
             .map(|(index, row)| {
+                if let Some(card) = row.card {
+                    return self
+                        .render_card_row(index, row, card, cell, cx)
+                        // Selecting goes on past it.
+                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                            this.drag_text(index, event, window, cx);
+                        }))
+                        .into_any_element();
+                }
                 let (background, color) = match row.style {
                     TextStyle::Added => (Some(syntax_theme::added_background()), syntax_theme::text()),
                     TextStyle::Removed => {
@@ -525,7 +548,19 @@ impl HistoryView {
                         )]
                     })
                     .unwrap_or_default();
+                // The words that differ, under the selection.
+                let words = if row.style == TextStyle::Added { syntax_theme::added() } else { syntax_theme::removed() };
+                let words = row.words.iter().map(|chars| {
+                    let mark = HighlightStyle {
+                        background_color: Some(Rgba { a: 0.32, ..words }.into()),
+                        ..HighlightStyle::default()
+                    };
+                    (text::byte_range(&row.text, chars.clone()), mark)
+                });
+                let highlights: Vec<_> = gpui::combine_highlights(words, highlights).collect();
                 div()
+                    .group("diff-row")
+                    .relative()
                     .w_full()
                     .flex()
                     .h(height)
@@ -533,6 +568,10 @@ impl HistoryView {
                     .whitespace_nowrap()
                     .text_color(color)
                     .when_some(background, |d, c| d.bg(c))
+                    .when(cursor == Some(index), |line| {
+                        line.when(background.is_none(), |line| line.bg(syntax_theme::current_line()))
+                            .child(div().absolute().left_0().top_0().w(px(3.0)).h_full().bg(chrome::accent()))
+                    })
                     .when(row.style == TextStyle::Title, |d| d.font_weight(FontWeight::BOLD))
                     .child(
                         div()
@@ -555,8 +594,44 @@ impl HistoryView {
                             this.press_text(index, event, window, cx);
                         }),
                     )
+                    // Pointed at: a + over its sign, to comment on it.
+                    .when(reviewing && row.line.is_some(), |line| line.child(
+                        div()
+                            .id(("diff-add-comment", index))
+                            .absolute()
+                            .top_0()
+                            .left(cell * 10.0)
+                            .w(cell * 3.0)
+                            .h_full()
+                            .flex()
+                            .justify_center()
+                            .rounded_sm()
+                            .bg(chrome::accent())
+                            .text_color(chrome::text_on_accent())
+                            .font_weight(FontWeight::BOLD)
+                            .cursor_pointer()
+                            .invisible()
+                            .group_hover("diff-row", |button| button.visible())
+                            .child("+")
+                            // Lines selected before stay so: it's about them.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(anchor) = this.comment_anchor(index) {
+                                    this.compose_comment(anchor, None, window, cx);
+                                }
+                            }))
+                    ))
                     .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
                         this.drag_text(index, event, window, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        let Some(anchor) = this.comment_anchor(index) else { return };
+                        cx.stop_propagation();
+                        window.focus(&this.focus_handle, cx);
+                        this.focus = Focus::Diff;
+                        let commit = this.selected_commit().filter(|_| this.whole().is_none());
+                        let items = menu::text_menu(this.selected_text().is_some(), commit, Some(anchor));
+                        this.open_menu(items, event.position, cx);
                     }))
                     .into_any_element()
             })
@@ -600,7 +675,7 @@ impl HistoryView {
                     })
                     .hover(|d| d.bg(chrome::divider()))
                     .child(item.label.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick(index, window, cx))),
             );
         }
         Some(
@@ -619,7 +694,7 @@ impl HistoryView {
 /// A line between two parts of the view, with a wider strip over it that
 /// can be dragged (`T` tells the drags apart). Horizontal: a line across,
 /// dragged up and down.
-fn split_handle<T: 'static>(
+pub(super) fn split_handle<T: 'static>(
     id: &'static str,
     horizontal: bool,
     value: T,
@@ -642,11 +717,15 @@ fn split_handle<T: 'static>(
 /// Dragging the line under the commit list.
 struct ListSplit;
 /// Dragging the line left of the files.
-struct FilesSplit;
+pub(super) struct FilesSplit;
 
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let text_focused = self.focus_handle.is_focused(window) && self.focus == Focus::Diff;
+        let cell = f32::from(CellMetrics::measure(&self.font, window).width);
+        if self.review.is_some() && self.text_width.get() > 0.0 {
+            self.set_card_columns((self.text_width.get() / cell.max(1.0)) as usize);
+        }
         let commits = uniform_list(
             "history-commits",
             self.commits.len(),
@@ -656,7 +735,6 @@ impl Render for HistoryView {
         .size_full();
         let (origin, width) = (self.text_origin.clone(), self.text_width.clone());
         let drawn_width = self.text_width.get();
-        let cell = f32::from(CellMetrics::measure(&self.font, window).width);
         self.hscroll.set_sizes(drawn_width, (self.widest + 2) as f32 * cell);
         let bar = scrollbar::horizontal_scrollbar("history-hscrollbar", &self.hscroll, px(0.0), px(0.0));
         let text_panel = div()
@@ -692,6 +770,7 @@ impl Render for HistoryView {
             } else {
                 let mut list = uniform_list("history-text", self.text.len(), cx.processor(Self::render_text_rows))
                     .track_scroll(&self.diff_scroll)
+                    .with_decoration(DraftBox(cx.entity()))
                     .size_full();
                 // A sideways swipe scrolls sideways (below), not down.
                 list.style().restrict_scroll_to_axis = Some(true);
@@ -715,65 +794,73 @@ impl Render for HistoryView {
                     let items = menu::text_menu(
                         has_selection,
                         this.commits.get(this.selected).filter(|_| this.whole().is_none()),
+                        None,
                     );
                     this.open_menu(items, event.position, cx);
                 }),
             );
 
-        // The bottom: text panel | files (the line between them drags).
-        let bottom = div()
-            .flex()
-            .flex_row()
-            .flex_grow(1.0 - self.list_share)
-            .flex_basis(px(0.0))
-            .min_h_0()
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<FilesSplit>, _, cx| {
-                let right = event.bounds.origin.x + event.bounds.size.width;
-                let width = f32::from(right - event.event.position.x);
-                let most = (f32::from(event.bounds.size.width) * 0.4).max(140.0);
-                this.files_width = width.clamp(140.0, most);
-                cx.notify();
-            }))
-            .child(text_panel)
-            .child(split_handle("history-files-split", false, FilesSplit))
-            .child(
-                div()
-                    .w(px(self.files_width))
-                    // Beside an agent, the text keeps most of the room.
-                    .max_w(gpui::relative(0.4))
-                    .flex_shrink_0()
-                    .h_full()
-                    .child(self.render_files(window, cx)),
-            );
+        let body = if self.review.is_some() {
+            self.render_review_body(text_panel.into_any_element(), window, cx)
+        } else {
+            // The bottom: text panel | files (the line between them drags).
+            let bottom = div()
+                .flex()
+                .flex_row()
+                .flex_grow(1.0 - self.list_share)
+                .flex_basis(px(0.0))
+                .min_h_0()
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<FilesSplit>, _, cx| {
+                    let right = event.bounds.origin.x + event.bounds.size.width;
+                    let width = f32::from(right - event.event.position.x);
+                    let most = (f32::from(event.bounds.size.width) * 0.4).max(140.0);
+                    this.files_width = width.clamp(140.0, most);
+                    cx.notify();
+                }))
+                .child(text_panel)
+                .child(split_handle("history-files-split", false, FilesSplit))
+                .child(
+                    div()
+                        .w(px(self.files_width))
+                        // Beside an agent, the text keeps most of the room.
+                        .max_w(gpui::relative(0.4))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(self.render_files(window, cx)),
+                );
 
-        // Commits above, the rest below (the line between them drags).
-        let body = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ListSplit>, _, cx| {
-                let height = f32::from(event.bounds.size.height).max(1.0);
-                let share = f32::from(event.event.position.y - event.bounds.origin.y) / height;
-                this.list_share = share.clamp(0.1, 0.9);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex_grow(self.list_share)
-                    .flex_basis(px(0.0))
-                    .min_h_0()
-                    .child(commits),
-            )
-            .child(split_handle("history-list-split", true, ListSplit))
-            .child(bottom);
+            // Commits above, the rest below (the line between them drags).
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ListSplit>, _, cx| {
+                    let height = f32::from(event.bounds.size.height).max(1.0);
+                    let share = f32::from(event.event.position.y - event.bounds.origin.y) / height;
+                    this.list_share = share.clamp(0.1, 0.9);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_grow(self.list_share)
+                        .flex_basis(px(0.0))
+                        .min_h_0()
+                        .child(commits),
+                )
+                .child(split_handle("history-list-split", true, ListSplit))
+                .child(bottom)
+                .into_any_element()
+        };
 
-        let history_focused = self.focus_handle.is_focused(window);
         let history = div()
             .key_context({
                 // Typing a search, filter or name: Ctrl+V pastes there.
                 let mut context = gpui::KeyContext::default();
                 context.add("HistoryList");
+                if self.review.is_some() && self.focus != Focus::Commits {
+                    context.add("ReviewFiles");
+                }
                 if self.is_typing() {
                     context.add("TextArea");
                 }
@@ -799,8 +886,8 @@ impl Render for HistoryView {
             .text_color(syntax_theme::text())
             .font_family(self.font.family.clone())
             .text_size(self.font.size)
-            .child(self.render_header(cx))
-            .children(self.render_review(history_focused, cx))
+            .child(self.render_review_header(cx).unwrap_or_else(|| self.render_header(cx)))
+            .children(self.render_recent_reviews(cx))
             .child(body)
             .children(self.render_menu(cx));
         // The box isn't in the history's key context: Space is text there.
@@ -810,6 +897,7 @@ impl Render for HistoryView {
             .size_full()
             .bg(chrome::window_background())
             .child(history)
+            .children(self.render_comments(cx))
             .children(self.render_ask())
     }
 }

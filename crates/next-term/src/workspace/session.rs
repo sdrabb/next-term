@@ -46,6 +46,7 @@ impl Workspace {
             self.project_root = root.to_path_buf();
         }
         self.file_tree_visible = session.file_tree_visible;
+        self.view_bar_order = session.view_bar_order.clone();
         if let Some(width) = session.file_tree_width {
             self.sidebar_width = width;
         }
@@ -135,6 +136,7 @@ impl Workspace {
                 ViewKind::Code => ViewState::Code,
             },
             file_tree_visible: self.file_tree_visible,
+            view_bar_order: self.view_bar_order.clone(),
             file_tree_width: (self.sidebar_width != super::SIDEBAR_WIDTH)
                 .then_some(self.sidebar_width),
             notes_tree_width: self.notes.read(cx).custom_sidebar_width(),
@@ -174,6 +176,7 @@ impl Workspace {
 
     /// Writes the session if it changed since the last write.
     pub(super) fn save_session(&mut self, cx: &mut Context<Self>) {
+        self.history.update(cx, |history, _| history.save_review_place());
         let Some(path) = self.session_path.clone() else {
             return;
         };

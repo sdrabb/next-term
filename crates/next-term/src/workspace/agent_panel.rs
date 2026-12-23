@@ -10,7 +10,8 @@
 //!
 //! - Ctrl+Shift+J goes between the code and the agent (showing the panel);
 //! - `SPC a s`, or "Agent" at the end of the tabs, shows and hides it;
-//! - with no agent running, it offers to start one.
+//! - with no agent running, it offers to start one, or a plain terminal
+//!   (`+` does too). That one stays in the panel as the agents do.
 
 use std::time::Duration;
 
@@ -52,11 +53,14 @@ pub(super) struct AgentPanel {
     pub below: bool,
     pub width: f32,
     pub height: f32,
-    /// The terminals it shows, one tab each, with the agents' names.
+    /// The terminals it shows, one tab each, with their names: those that
+    /// run an agent, and `terminals`.
     agents: Vec<(PaneId, String)>,
+    /// The terminals opened here without an agent.
+    terminals: Vec<PaneId>,
     /// The one shown.
     active: Option<PaneId>,
-    /// `+` was clicked: offers to start another agent.
+    /// `+` was clicked: offers to start another.
     choosing: bool,
     /// Whether it has the keyboard, as of this frame.
     pub focused: bool,
@@ -79,11 +83,17 @@ impl AgentPanel {
             width: WIDTH,
             height: HEIGHT,
             agents: Vec::new(),
+            terminals: Vec::new(),
             active: None,
             choosing: false,
             focused: false,
             _watcher: watcher,
         }
+    }
+
+    /// Whether it has a tab for `pane`.
+    pub fn has(&self, pane: PaneId) -> bool {
+        self.terminals.contains(&pane) || self.agents.iter().any(|(agent, _)| *agent == pane)
     }
 
     /// The state to save with the session; `None` if it was never used.
@@ -141,15 +151,41 @@ impl Workspace {
         Some(view.custom_title().map_or_else(|| agent.name.clone(), str::to_string))
     }
 
+    /// What a terminal opened in the panel is called, while it runs no
+    /// agent.
+    fn plain_terminal_name(&self, pane: PaneId, cx: &gpui::App) -> Option<String> {
+        if !self.agent_panel.terminals.contains(&pane) {
+            return None;
+        }
+        let Some(PaneView::Terminal(view)) = self.panes.get(&pane).map(|pane| &pane.view) else { return None };
+        Some(view.read(cx).custom_title().unwrap_or("terminal").to_string())
+    }
+
+    /// Whether `pane` was opened in the panel as a terminal, and runs no
+    /// agent now.
+    pub(super) fn is_plain_terminal(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        self.agent_panel.terminals.contains(&pane) && self.agent_name(pane, cx).is_none()
+    }
+
+    /// Offers to start an agent, when there's none to ask.
+    pub(super) fn offer_agents(&mut self, cx: &mut Context<Self>) {
+        self.agent_panel.shown = true;
+        self.find_agents(cx);
+        // A plain terminal there would hide the offer.
+        self.agent_panel.choosing = !self.agent_panel.agents.is_empty();
+        cx.notify();
+    }
+
     /// Brings the panel's tabs up to date with the agents that run in the
     /// Terminals view.
     pub(super) fn find_agents(&mut self, cx: &mut Context<Self>) {
         let panes = self.views.tabs(ViewKind::Terminals).map(|tabs| tabs.all_panes()).unwrap_or_default();
+        self.agent_panel.terminals.retain(|pane| panes.contains(pane));
         let old = &self.agent_panel.agents;
         let mut agents: Vec<(PaneId, String)> = panes
             .into_iter()
             .filter_map(|pane| {
-                let name = self.agent_name(pane, cx).or_else(|| {
+                let name = self.agent_name(pane, cx).or_else(|| self.plain_terminal_name(pane, cx)).or_else(|| {
                     // The one shown stays: it's starting, or has just
                     // ended, and what it said last may matter.
                     let shown = self.agent_panel.active == Some(pane);
@@ -236,14 +272,19 @@ impl Workspace {
         }
     }
 
-    /// Starts an agent: a new tab of the Terminals view, shown here.
-    fn start_agent(&mut self, name: String, command: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts an agent, or a plain terminal (no `agent`): a new tab of the
+    /// Terminals view, shown here. `agent`: its name and command.
+    fn start_in_panel(&mut self, agent: Option<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
         // Beside the history: in its repository.
         let folder = if self.showing_history { self.history.read(cx).root() } else { None };
-        let Some(pane) = self.spawn_terminal(folder.as_deref(), Some(command), window, cx) else { return cx.notify() };
+        let (name, command) = agent.unzip();
+        let Some(pane) = self.spawn_terminal(folder.as_deref(), command, window, cx) else { return cx.notify() };
         self.views.open_tab(ViewKind::Terminals, pane);
-        // Known by its name before it runs.
-        self.agent_panel.agents.push((pane, name));
+        match name {
+            // Known by its name before it runs.
+            Some(name) => self.agent_panel.agents.push((pane, name)),
+            None => self.agent_panel.terminals.push(pane),
+        }
         self.show_agent(pane, cx);
         self.focus_panel(window, cx);
     }
@@ -253,7 +294,7 @@ impl Workspace {
     /// The "Agent" button at the end of the tabs.
     pub(super) fn render_agent_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.agent_panel.shown;
-        let tooltip = if shown { "Hide the agent (SPC a s)" } else { "Show an AI agent beside the code (Ctrl+Shift+J)" };
+        let tooltip = if shown { "Hide the agent (SPC a s)" } else { "Show an AI agent or a terminal beside the code (Ctrl+Shift+J)" };
         div()
             .id("toggle-agent")
             .mr(px(3.0))
@@ -331,21 +372,45 @@ impl Workspace {
             let pane = *pane;
             let shown = !panel.choosing && panel.active == Some(pane);
             let waits = self.waiting.iter().any(|waiting| waiting.pane == pane);
+            // As on the tabs over the code: there on the one shown, and
+            // under the mouse.
+            let group = gpui::SharedString::from(format!("agent-tab-{}", pane.0));
+            let text = if shown { chrome::text() } else { chrome::hint_text() };
+            let close = div()
+                .id(("agent-tab-close", pane.0))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(px(16.0))
+                .rounded_sm()
+                .hover(|button| button.bg(chrome::hint_text()))
+                .when(!shown, |button| button.text_color(gpui::transparent_black()))
+                .group_hover(group.clone(), |button| button.text_color(text))
+                .child("×")
+                .tooltip(|_, cx| cx.new(|_| TabTooltip("Close: ends what runs in it".into())).into())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_pane(pane, window, cx);
+                }));
             tabs = tabs.child(
                 div()
                     .id(("agent-tab", pane.0))
+                    .group(group)
                     .flex()
                     .flex_shrink_0()
                     .items_center()
                     .gap_1p5()
                     .h(px(26.0))
-                    .px_2()
+                    .pl_2()
+                    .pr_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .text_color(if shown { chrome::text() } else { chrome::hint_text() })
+                    .text_color(text)
                     .when(shown, |tab| tab.bg(chrome::divider()))
                     .when(waits, |tab| tab.child(chrome::attention_dot()))
                     .child(name.clone())
+                    .child(close)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_agent(pane, cx);
                         this.focus_panel(window, cx);
@@ -370,7 +435,7 @@ impl Workspace {
                 header.child(div().px_2().text_color(chrome::text()).font_weight(FontWeight::MEDIUM).child("Agent"))
             })
             .when(!panel.agents.is_empty(), |header| {
-                header.child(button("agent-new", Icon::Plus, "Start another agent").on_click(cx.listener(
+                header.child(button("agent-new", Icon::Plus, "Start another agent, or a terminal").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.agent_panel.choosing = !this.agent_panel.choosing;
                         cx.notify();
@@ -383,13 +448,13 @@ impl Workspace {
                 cx.notify();
             })))
             .child(
-                button("agent-hide", Icon::Close, "Hide (the agent goes on in Terminals)")
+                button("agent-hide", Icon::Close, "Hide the panel (all goes on in Terminals)")
                     .on_click(cx.listener(|this, _, window, cx| this.hide_agent_panel(window, cx))),
             )
             .into_any_element()
     }
 
-    /// With no agent to show: the ones that can be started.
+    /// With nothing to show: what can be started.
     fn render_agent_choice(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div()
             .flex()
@@ -397,9 +462,29 @@ impl Workspace {
             .gap_1p5()
             .w_full()
             .max_w(px(420.0))
-            .child(div().pb_1().text_color(chrome::text()).font_weight(FontWeight::MEDIUM).child("Start an agent"));
+            .child(div().pb_1().text_color(chrome::text()).font_weight(FontWeight::MEDIUM).child("Start an agent or a terminal"));
         let root = if self.showing_history { self.history.read(cx).root() } else { None };
         let folder = root.as_ref().unwrap_or(&self.project_root).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let choice = |id: String, icon: AnyElement, label: String, detail: String| {
+            div()
+                .id(gpui::SharedString::from(id))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(chrome::bar_background())
+                .cursor_pointer()
+                .hover(|row| row.bg(chrome::divider()))
+                .child(icon)
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(div().truncate().text_color(chrome::text()).child(label))
+                        .child(div().truncate().text_xs().text_color(chrome::hint_text()).child(detail)),
+                )
+        };
         for agent in &self.installed_agents {
             let choices = [
                 ("continue", format!("Continue with {}", agent.name), format!("Last conversation in {folder}"), agent.resume.clone()),
@@ -408,26 +493,9 @@ impl Workspace {
             for (kind, label, detail, command) in choices {
                 let name = agent.name.clone();
                 list = list.child(
-                    div()
-                        .id(gpui::SharedString::from(format!("agent-{kind}-{name}")))
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(chrome::bar_background())
-                        .cursor_pointer()
-                        .hover(|row| row.bg(chrome::divider()))
-                        .child(Icon::Agent.draw(chrome::accent()))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .child(div().truncate().text_color(chrome::text()).child(label))
-                                .child(div().truncate().text_xs().text_color(chrome::hint_text()).child(detail)),
-                        )
+                    choice(format!("agent-{kind}-{name}"), Icon::Agent.draw(chrome::accent()).into_any_element(), label, detail)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_agent(name.clone(), command.clone(), window, cx);
+                            this.start_in_panel(Some((name.clone(), command.clone())), window, cx);
                         })),
                 );
             }
@@ -440,6 +508,15 @@ impl Workspace {
             );
             list = list.child(div().text_color(chrome::hint_text()).child(text));
         }
+        list = list.child(
+            choice(
+                "panel-terminal".into(),
+                Icon::Terminal.draw(chrome::accent()).into_any_element(),
+                "Terminal".into(),
+                format!("A shell in {folder}"),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.start_in_panel(None, window, cx))),
+        );
         div()
             .id("agent-choice")
             .size_full()

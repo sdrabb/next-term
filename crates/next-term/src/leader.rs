@@ -30,7 +30,7 @@ use crate::actions::{
     NewTab, NextTab, NextTheme, OpenFile, OpenFolder, OpenSettings, PreviousTab, ProjectBuffers, ProjectTerminal,
     ProjectTree, Quit, ShowInvestments, ChooseInternetRoute, ShowChangedFiles, CloseTab, CloseOtherTabs, CloseTabsToTheRight, CloseAllTabs, ToggleInvestmentsTab, ToggleAnalyze, RecentFiles, RecentFilesEverywhere, RefreshProject, Save, SearchBuffer, SearchProject, SelectTheme,
     ShowChanges, ShowHistory, FileHistory, SplitHorizontally, SplitVertically, SwitchBuffer, AlternateFile, SwitchProject, SwitchView,
-    SendToAgent, NextWaiting, ToggleAgentPanel, FocusAgent, AddToNotes, QuickNote, ShowNotes, ExportNotes, InsertDateTime, ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
+    SendToAgent, NextWaiting, ToggleAgentPanel, FocusAgent, AddToNotes, QuickNote, ShowNotes, ExportNotes, InsertDateTime, ShowLineChange, ToggleBlame, ToggleDiff, ToggleFileTree, ToggleKeymap, ToggleLineNumbers, ToggleLongLines, ToggleMaximize, ToggleWhitespace,
 };
 
 /// A key that starts a leader sequence besides Space, from the
@@ -173,6 +173,8 @@ pub const BINDINGS: &[Binding] = &[
     bind("fy", "copy file path (full)", || Box::new(CopyFilePath)),
     bind("fY", "copy file path (from the project folder)", || Box::new(CopyRelativeFilePath)),
     bind("ft", "file tree", || Box::new(ToggleFileTree)),
+    bind("gb", "blame: who wrote each line", || Box::new(ToggleBlame)),
+    bind("gw", "the change that wrote this line", || Box::new(ShowLineChange(None))),
     bind("gd", "diff against HEAD", || Box::new(ToggleDiff)),
     bind("gl", "history (log, all branches)", || Box::new(ShowHistory)),
     bind("go", "open the lines on the website", || Box::new(OpenOnRemote)),

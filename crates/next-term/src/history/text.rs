@@ -9,7 +9,8 @@
 
 use std::ops::Range;
 
-use nt_git::{Commit, CommitDetails, PullRequest};
+use nt_editor::{ChangeHunk, ChangedWords};
+use nt_git::CommitDetails;
 
 use super::{DiffRow, DiffRowKind};
 
@@ -27,6 +28,28 @@ pub(super) enum TextStyle {
     Removed,
 }
 
+/// A row that belongs to a review comment, shown under the lines it's about
+/// (see `comments.rs`). It isn't part of the text: it can't be selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Card {
+    /// Which comment; `None` for the one being written.
+    pub comment: Option<usize>,
+    pub part: CardPart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardPart {
+    Head,
+    Body,
+    Buttons,
+    /// The card's lower edge.
+    Foot,
+    /// The space under a card.
+    Gap,
+    /// Room for the text box, which is drawn over these rows.
+    Draft,
+}
+
 /// One row of the panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TextRow {
@@ -37,16 +60,26 @@ pub(super) struct TextRow {
     pub style: TextStyle,
     /// In a diff: the line's number in the file (a removed one's: before).
     pub line: Option<usize>,
+    /// The changed words of an edited line, as ranges of chars.
+    pub words: Vec<Range<usize>>,
+    pub card: Option<Card>,
 }
 
 impl TextRow {
-    fn new(prefix: impl Into<String>, text: impl Into<String>, style: TextStyle) -> Self {
+    pub fn new(prefix: impl Into<String>, text: impl Into<String>, style: TextStyle) -> Self {
         Self {
             prefix: prefix.into(),
             text: crate::analyze::display_text(&text.into(), &[]).0,
             style,
             line: None,
+            words: Vec::new(),
+            card: None,
         }
+    }
+
+    /// Whether the row is an added or removed line.
+    pub fn is_change(&self) -> bool {
+        self.line.is_some() && matches!(self.style, TextStyle::Added | TextStyle::Removed)
     }
 
     /// The row as a diff has it: a line of code after its sign.
@@ -97,22 +130,34 @@ pub(super) fn rows(details: &CommitDetails, file: Option<&str>, diff: &[DiffRow]
     rows
 }
 
-/// The rows of a pull request: where it goes, its commits, then the diff of
-/// `file`.
-pub(super) fn pull_request_rows(pr: &PullRequest, commits: &[Commit], file: Option<&str>, diff: &[DiffRow]) -> Vec<TextRow> {
-    let field = |name: &str, value: &str| TextRow::new(format!(" {name:<10}"), value, TextStyle::Plain);
-    let mut rows = vec![TextRow::new(" ", format!("Pull request {}", pr.number), TextStyle::Title)];
-    if let Some(target) = &pr.target {
-        rows.push(field("Into", target));
-    }
-    rows.push(field("From", &pr.base));
-    rows.push(field("To", &pr.head));
-    rows.push(TextRow::new("", "", TextStyle::Plain));
-    for commit in commits {
-        rows.push(TextRow::new(format!(" {}  ", commit.short_id()), commit.subject.clone(), TextStyle::Plain));
-    }
-    add_diff(&mut rows, file, diff);
+/// The diff alone, for a review: the file's name is above it already.
+pub(super) fn diff_only(diff: &[DiffRow]) -> Vec<TextRow> {
+    let mut rows = Vec::new();
+    add_diff(&mut rows, None, diff);
     rows
+}
+
+/// Marks the words that differ, where removed lines were replaced by
+/// similar ones.
+fn mark_words(rows: &mut [TextRow]) {
+    let run = |rows: &[TextRow], from: usize, style: TextStyle| {
+        rows[from..].iter().take_while(|row| row.line.is_some() && row.style == style).count()
+    };
+    let mut at = 0;
+    while at < rows.len() {
+        let removed = run(rows, at, TextStyle::Removed);
+        let added = run(rows, at + removed, TextStyle::Added);
+        if removed > 0 && added > 0 {
+            let text = |rows: &[TextRow]| rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>();
+            let (old, new) = (text(&rows[at..at + removed]), text(&rows[at + removed..at + removed + added]));
+            let hunk = ChangeHunk { new_start: 0, new_len: added, old_start: 0, old_lines: old };
+            let words = ChangedWords::of(&hunk, &new);
+            for (row, words) in rows[at..].iter_mut().zip(words.old.into_iter().chain(words.new)) {
+                row.words = words;
+            }
+        }
+        at += (removed + added).max(1);
+    }
 }
 
 fn add_diff(rows: &mut Vec<TextRow>, file: Option<&str>, diff: &[DiffRow]) {
@@ -138,6 +183,7 @@ fn add_diff(rows: &mut Vec<TextRow>, file: Option<&str>, diff: &[DiffRow]) {
         let prefix = format!(" {} {} {sign} ", number(row.old_line), number(row.new_line));
         rows.push(TextRow { line: row.new_line.or(row.old_line), ..TextRow::new(prefix, row.text.clone(), style) });
     }
+    mark_words(rows);
 }
 
 /// The selection between `anchor` and `head`, start first.
@@ -166,6 +212,9 @@ pub(super) fn selected_in_row(
 pub(super) fn selected_text(rows: &[TextRow], start: TextPosition, end: TextPosition) -> String {
     let mut text = String::new();
     for row in start.0..=end.0.min(rows.len().saturating_sub(1)) {
+        if rows[row].card.is_some() {
+            continue;
+        }
         let line = &rows[row].text;
         let length = rows[row].len();
         let from = if row == start.0 { start.1.min(length) } else { 0 };
@@ -214,6 +263,31 @@ mod tests {
         assert_eq!(selected_text(&rows, (0, 6), (0, 11)), "world");
         assert_eq!(selected_text(&rows, (0, 6), (2, 5)), "world\nsecond\nthird");
         assert_eq!(selected_text(&rows, (1, 0), (1, 99)), "second");
+    }
+
+    #[test]
+    fn comments_between_lines_are_not_copied() {
+        let mut rows = rows_of(&["first", "a comment", "second"]);
+        rows[1].card = Some(Card { comment: Some(0), part: CardPart::Body });
+        assert_eq!(selected_text(&rows, (0, 0), (2, 6)), "first\nsecond");
+    }
+
+    #[test]
+    fn the_words_that_differ_are_marked() {
+        let row = |kind, text: &str, old_line, new_line| DiffRow { kind, text: text.into(), old_line, new_line };
+        let rows = diff_only(&[
+            row(DiffRowKind::Context, "fn step() {", Some(1), Some(1)),
+            row(DiffRowKind::Removed, "\tlet next = old + step;", Some(2), None),
+            row(DiffRowKind::Added, "\tlet next = new + step;", None, Some(2)),
+            row(DiffRowKind::Added, "\tcompletely(different)", None, Some(3)),
+        ]);
+        let marked = |row: &TextRow| {
+            row.words.iter().map(|words| row.text[byte_range(&row.text, words.clone())].to_string()).collect::<Vec<_>>()
+        };
+        assert!(rows[0].words.is_empty());
+        assert_eq!(marked(&rows[1]), ["old"], "in the text with its tabs expanded");
+        assert_eq!(marked(&rows[2]), ["new"]);
+        assert!(rows[3].words.is_empty());
     }
 
     #[test]

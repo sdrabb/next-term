@@ -2,7 +2,7 @@
 //! words and `key:value` pairs, e.g.
 //!
 //! ```text
-//! author:alberto since:2w fix crash
+//! author:ann since:2w fix crash
 //! a:"Ann Lee" until:2026-01-31 merges:no
 //! changes:parse_refs path:crates/nt-git
 //! ```

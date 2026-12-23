@@ -142,7 +142,7 @@ impl Workspace {
     /// ask the agent about them.
     pub(super) fn send_to_agent(&mut self, _: &SendToAgent, window: &mut Window, cx: &mut Context<Self>) {
         if self.showing_history {
-            return self.ask_about_history(false, window, cx);
+            return self.ask_about_history(false, None, window, cx);
         }
         let editor = self.views.focused_pane().and_then(|id| self.editor(id)).filter(|_| !self.in_full_view());
         let Some(editor) = editor else {
@@ -150,8 +150,7 @@ impl Workspace {
         };
         let Some(agent) = self.agent_to_ask(cx).and_then(|pane| self.agent_name(pane, cx)) else {
             // The panel offers to start one.
-            self.agent_panel.shown = true;
-            self.find_agents(cx);
+            self.offer_agents(cx);
             return self.show_toast(Toast::failed("No AI agent is running: start one, then ask it"), cx);
         };
         if !editor.update(cx, |editor, cx| editor.open_ask(agent, window, cx)) {
@@ -161,13 +160,12 @@ impl Workspace {
 
     /// Opens the box in the History view: about the selected lines, or the
     /// commit or pull request shown (`review`: with what to ask for).
-    pub(super) fn ask_about_history(&mut self, review: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask_about_history(&mut self, review: bool, question: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(agent) = self.agent_to_ask(cx).and_then(|pane| self.agent_name(pane, cx)) else {
-            self.agent_panel.shown = true;
-            self.find_agents(cx);
+            self.offer_agents(cx);
             return self.show_toast(Toast::failed("No AI agent is running: start one, then ask it"), cx);
         };
-        if !self.history.update(cx, |history, cx| history.open_ask(agent, review, window, cx)) {
+        if !self.history.update(cx, |history, cx| history.open_ask(agent, review, question, window, cx)) {
             self.show_toast(Toast::failed("There's no commit to ask about"), cx);
         }
     }

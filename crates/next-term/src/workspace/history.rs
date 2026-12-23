@@ -7,6 +7,7 @@ use gpui::{Context, Entity, Focusable as _, Window};
 
 use super::{PaneView, Workspace};
 use crate::actions::{FileHistory, ShowHistory};
+use crate::editor_view::LineOrigin;
 use crate::history::{HistoryEvent, HistoryView};
 
 impl Workspace {
@@ -56,6 +57,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let root = match file.as_ref().and_then(|file| file.parent()) {
+            Some(folder) => nt_project::project_root_of(folder),
+            None => self.working_repository(cx),
+        };
+        self.enter_history(window, cx, |history, cx| history.show(&root, file.as_deref(), cx));
+    }
+
+    /// The commit that wrote a line, in the History view, at that line.
+    pub(super) fn show_line_change(&mut self, origin: &LineOrigin, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_history(window, cx, |history, cx| history.show_line_change(origin, cx));
+    }
+
+    fn enter_history(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        show: impl FnOnce(&mut HistoryView, &mut Context<HistoryView>),
+    ) {
         if self.showing_changes {
             self.showing_changes = false;
             self.changes
@@ -63,13 +82,8 @@ impl Workspace {
         }
         self.leave_investments();
         self.leave_notes(cx);
-        let root = match file.as_ref().and_then(|file| file.parent()) {
-            Some(folder) => nt_project::project_root_of(folder),
-            None => self.working_repository(cx),
-        };
         self.showing_history = true;
-        self.history
-            .update(cx, |history, cx| history.show(&root, file.as_deref(), cx));
+        self.history.update(cx, show);
         window.focus(&self.history.focus_handle(cx), cx);
         window.set_window_title("History");
         cx.notify();
@@ -99,7 +113,9 @@ impl Workspace {
             HistoryEvent::Ask { about, root, question } => {
                 self.ask_from_history(about.clone(), root.clone(), question.clone(), window, cx);
             }
-            HistoryEvent::WantsAgent { review } => self.ask_about_history(*review, window, cx),
+            HistoryEvent::WantsAgent { review, question } => {
+                self.ask_about_history(*review, question.clone(), window, cx);
+            }
             HistoryEvent::Close => self.hide_changes(window, cx),
         }
     }
